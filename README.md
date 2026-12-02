@@ -1,14 +1,11 @@
 # GNSS Sensitivity Test
 
-Windows + Root Android + Spirent GSS7000 (SimREPLAYplus) + R&S CMW500 自动化 GNSS 接收灵敏度测试系统。
+Windows + Root Android + Spirent GSS7000 + 真实 SIM 蜂窝网络 A-GPS 工程灵敏度测试系统。
 
-## 项目阶段
-- **一期 v1.0**：CMW500 建立 LTE 主频测试小区，GSS7000 提供静态 GNSS 场景；Windows 通过屏蔽箱 USB 滤波穿墙接口与手机 ADB 通信，实现完整自动化闭环。
-- **二期 v2.0**：保留两台仪器和全部测试算法，仅将手机数据通道替换为 CMW500 LTE 用户面 IP/TCP 通道；需现场验证 CMW500 选件和路由能力。
-- **重要**：一期 USB 是工程过渡方案，灵敏度正式结论必须评估 USB 影响；LTE 自身也可能影响 GNSS，二期同样需对照验证。
+## 当前唯一正式技术路线
+GSS7000 使用最新真实 GPS 广播星历、真实时间及测试地点 WGS84 坐标，固定 GPS 专用场景并核验八颗输出卫星。手机通过真实 SIM 获取网络辅助，Windows 通过屏蔽箱 USB 与手机通信。关闭其他星座，不使用强信号预热。CMW500、模拟基站、自建 SUPL 和 USB 反向联网不再作为开发目标。
 
-## 设备与连接
-Windows —LAN→ GSS7000/SimREPLAYplus；Windows —LAN→ CMW500（如有远控）；Windows —USB→ 屏蔽箱滤波穿墙接口 → Root Android 手机。GSS7000 GNSS RF 与 CMW500 LTE RF 分别经合规射频路径进入屏蔽箱。CMW500 **一期即参与 LTE 网络环境**，但一期定位数据不通过 CMW500 上传。
+当前 P4/P5 页面仍为 HOT 基线验证，辅助冷启动自动化尚未完成。旧文档及底层兼容模块仅作历史参考；以[新开发计划](docs/development-plan.md)为准。
 
 ## 默认测试规则
 - 初始功率 **-120 dBm**，每通过一档降低 **1 dB**；功率定义、校准平面、线损和硬件范围必须现场确认。
@@ -43,7 +40,7 @@ uv run --locked python -m desktop --mock
 uv run --locked python -m desktop
 ```
 
-Mock 默认跑完 3 档并在 `results/mock` 写入 SQLite、CSV、JSON、HTML。真机流程通过 USB ADB 连手机，SimREPLAYplus 与 CMW500 状态通过现场操作和证据确认。
+Mock 默认跑完 3 档并在 `results/mock` 写入 SQLite、CSV、JSON、HTML。真机流程通过 USB ADB 连手机，SimREPLAYplus 状态通过现场操作和证据确认。
 
 Windows 操作台包括运行监控、测试配置、历史与报告三个页面。运行时查看功率、TTFF、误差、解算卫星和档位进度。现场操作在表单中填写仪器读值与证据。Android APP 提供采集监控和设备诊断，基础采集使用系统定位权限。
 

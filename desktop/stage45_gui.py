@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 from .gss_calibration import GssCalibration
 from .stage4_fixed import FixedPowerPlan, run_fixed_power
 from .stage5_sweep import SweepPlan, run_sensitivity_sweep
-from .stage45_instruments import CmwLteAdapter, GssCalibratedAdapter
+from .stage45_instruments import GssCalibratedAdapter
 from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import export_stage45
 from .core import DeviceError, UserStop
@@ -48,9 +48,6 @@ class Stage45Worker(QThread):
             calibration = GssCalibration(
                 v["version"], float(v["measured"]), float(v["reference_db"]),
                 v["calibration"], v["plane"], float(v["range_min"]), float(v["range_max"]))
-            def cmw():
-                return (CmwLteAdapter(v["cmw_host"], int(v["cmw_port"]), self.log.emit)
-                        if v["test_mode"] == "GNSS_LTE" else None)
             def gss():
                 return GssCalibratedAdapter(
                     v["gss_host"], calibration, int(v["gss_port"]),
@@ -69,13 +66,13 @@ class Stage45Worker(QThread):
             if self.mode == "P4":
                 plan = FixedPowerPlan(-120.0, float(v["lat"]), float(v["lon"]),
                                       v["scenario"], v["calibration"])
-                result = run_fixed_power(plan, cmw(), gss(), phone(),
+                result = run_fixed_power(plan, None, gss(), phone(),
                                          self.directory / "fixed.json", self.stop, notify)
             else:
                 plan = SweepPlan(int(v["min_power"]), int(v["levels"]),
                                  float(v["lat"]), float(v["lon"]),
                                  v["scenario"], v["calibration"])
-                result = run_sensitivity_sweep(plan, cmw, gss, phone,
+                result = run_sensitivity_sweep(plan, None, gss, phone,
                                                self.directory, self.stop, notify)
             report_html, report_csv = export_stage45(self.directory)
             result["report_html"] = str(report_html)
@@ -94,16 +91,13 @@ class Stage45Page(QWidget):
                                   "GNSS-Sensitivity", "P4P5")
         gss = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                         "GNSS-Sensitivity", "GSS7000")
-        cmw = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                        "GNSS-Sensitivity", "CMW500")
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
-        layout.addWidget(QLabel("一期基线：GSS7000 + Android USB；P4 固定 20 次，P5 每档 -1 dB。"))
+        layout.addWidget(QLabel("真实网络路线：GSS7000 + Android USB；当前仅 HOT 基线验证，非正式冷启动。"))
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("测试模式"))
         self.test_mode = QComboBox()
-        self.test_mode.addItem("GNSS 独立模式（一期默认，无需 CMW500）", "GNSS_ONLY")
-        self.test_mode.addItem("GNSS + LTE 联合模式（CMW500 自动控制）", "GNSS_LTE")
+        self.test_mode.addItem("GPS 基线验证（无 CMW500，HOT）", "GNSS_ONLY")
         mode_index = self.test_mode.findData(str(self.settings.value("test_mode", "GNSS_ONLY")))
         self.test_mode.setCurrentIndex(max(0, mode_index))
         self.test_mode.currentIndexChanged.connect(self.save)
@@ -116,14 +110,12 @@ class Stage45Page(QWidget):
         self.fields = {}
         defaults = {
             "gss_host": str(gss.value("host", "")), "gss_port": str(gss.value("port", "15650")),
-            "cmw_host": str(cmw.value("host", "")), "cmw_port": str(cmw.value("port", "5025")),
             "scenario": str(gss.value("scenario_path", "")),
             "measured": "", "reference_db": "", "range_min": "", "range_max": "",
             "calibration": "", "plane": "DUT antenna input",
             "lat": "", "lon": "", "min_power": "-130", "levels": "11"}
         labels = {
             "gss_host": "GSS7000 IP", "gss_port": "GSS 端口",
-            "cmw_host": "CMW500 IP", "cmw_port": "CMW 端口",
             "scenario": "仪表场景路径", "measured": "校准实测输出 (dBm)",
             "reference_db": "对应 POW_LEV 参考值 (dB)",
             "range_min": "已校准下限 (dBm)", "range_max": "已校准上限 (dBm)",
@@ -161,7 +153,7 @@ class Stage45Page(QWidget):
         for button in (self.p4, self.p5, self.cancel, self.open_report):
             buttons.addWidget(button)
         layout.addLayout(buttons)
-        self.status = QLabel("待开始；需核对屏蔽环境与校准证据。LTE 联合模式另需 NAS 注册。")
+        self.status = QLabel("待开始；仅 HOT 基线验证，需核对屏蔽环境与校准证据。")
         layout.addWidget(self.status)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
@@ -170,9 +162,7 @@ class Stage45Page(QWidget):
         self.update_mode()
 
     def update_mode(self, *_):
-        enabled = self.test_mode.currentData() == "GNSS_LTE"
-        self.fields["cmw_host"].setEnabled(enabled and self.worker is None)
-        self.fields["cmw_port"].setEnabled(enabled and self.worker is None)
+        pass
 
     def save(self, *_):
         for key, edit in self.fields.items():
@@ -206,12 +196,10 @@ class Stage45Page(QWidget):
         v["test_mode"] = self.test_mode.currentData()
         try:
             required = ("gss_host", "scenario", "calibration", "plane")
-            if v["test_mode"] == "GNSS_LTE":
-                required += ("cmw_host",)
             for key in required:
                 if not v[key]:
                     raise ValueError(key + " 不能为空")
-            for key in (("gss_port", "cmw_port") if v["test_mode"] == "GNSS_LTE" else ("gss_port",)):
+            for key in ("gss_port",):
                 if not 1 <= int(v[key]) <= 65535:
                     raise ValueError(key + " 端口无效")
             calibration = GssCalibration(v["version"], float(v["measured"]),
@@ -227,7 +215,6 @@ class Stage45Page(QWidget):
                 calibration.to_reference_db(max(plan.minimum_dbm, -120-plan.maximum_levels+1))
             if QMessageBox.question(self, "确认真实 RF 测试",
                 "确认已在屏蔽环境内、校准证据真实且覆盖扫描范围。"
-                + ("CMW500 LTE NAS 注册已人工核对。" if v["test_mode"] == "GNSS_LTE" else "")
                 + "开始后将控制真实 RF 仪表，是否继续？"
                 ) != QMessageBox.StandardButton.Yes:
                 return
