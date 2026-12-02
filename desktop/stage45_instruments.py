@@ -3,6 +3,7 @@
 The GSS power verification callback MUST check independent RF measurement
 evidence. Remote XML status alone cannot prove absolute output power.
 """
+from math import isfinite
 from .core import DeviceError
 from .cmw_remote import CmwSession
 from .gss_remote import run_operation
@@ -49,10 +50,15 @@ class CmwLteAdapter:
 
 class GssCalibratedAdapter:
     def __init__(self, host, calibration: GssCalibration, port=15650,
-                 tx_end=b"\n", confirm_power=None, log=None):
+                 tx_end=b"\n", confirm_power=None, log=None,
+                 power_query=None, readback_tolerance_db=0.1):
         self.host, self.port, self.tx_end = host, port, tx_end
         self.calibration = calibration
         self.confirm_power = confirm_power
+        self.power_query = power_query
+        if not isfinite(readback_tolerance_db) or not 0 <= readback_tolerance_db <= 0.5:
+            raise ValueError("功率回读容差必须在 0–0.5 dB")
+        self.readback_tolerance_db = readback_tolerance_db
         self.log = log or (lambda *_: None)
         self.owned = False
         self.power = None
@@ -93,6 +99,17 @@ class GssCalibratedAdapter:
         if state != 5 or self.power != target:
             self.confirmed = False
             return False
+        if self.power_query is not None:
+            state, raw = self._run([self.power_query])
+            try:
+                actual = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise DeviceError("功率回读不是已核验的标量 dB") from exc
+            expected = self.calibration.to_reference_db(target)
+            self.log(f"仪表功率回读: {actual} dB; 预期: {expected} dB")
+            if state != 5 or not isfinite(actual) or abs(actual - expected) > self.readback_tolerance_db:
+                self.confirmed = False
+                return False
         if not self.confirmed:
             if self.confirm_power is None:
                 raise DeviceError("缺少独立 RF 功率核验证据；不能把 V6 设定值视为读回")
