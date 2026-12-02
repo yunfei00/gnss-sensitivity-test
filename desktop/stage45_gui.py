@@ -54,7 +54,8 @@ class Stage45Worker(QThread):
                     confirm_power=lambda target, c: self.evidence(
                         f"请独立核验 DUT 参考平面 GNSS 功率 {target:g} dBm。"
                         "核对仪表实际输出/功率计、线损与校准记录，填写本档核验证据编号。"),
-                    log=self.log.emit)
+                    log=self.log.emit, power_query=v['power_query'] or None,
+                    readback_tolerance_db=float(v['power_tolerance']))
             count = [0]
             def phone():
                 count[0] += 1
@@ -113,7 +114,8 @@ class Stage45Page(QWidget):
             "scenario": str(gss.value("scenario_path", "")),
             "measured": "", "reference_db": "", "range_min": "", "range_max": "",
             "calibration": "", "plane": "DUT antenna input",
-            "lat": "", "lon": "", "min_power": "-130", "levels": "11"}
+            "lat": "", "lon": "", "min_power": "-130", "levels": "11",
+            "power_query": "", "power_tolerance": "0.1"}
         labels = {
             "gss_host": "GSS7000 IP", "gss_port": "GSS 端口",
             "scenario": "仪表场景路径", "measured": "校准实测输出 (dBm)",
@@ -121,7 +123,8 @@ class Stage45Page(QWidget):
             "range_min": "已校准下限 (dBm)", "range_max": "已校准上限 (dBm)",
             "calibration": "校准证据编号", "plane": "功率参考平面",
             "lat": "场景纬度", "lon": "场景经度",
-            "min_power": "P5 最低功率 (dBm)", "levels": "P5 最大档数"}
+            "min_power": "P5 最低功率 (dBm)", "levels": "P5 最大档数",
+            "power_query": "已验证功率查询指令", "power_tolerance": "回读容差 (dB)"}
         for index, (key, default) in enumerate(defaults.items()):
             edit = QLineEdit(str(self.settings.value(key, default)))
             self.fields[key] = edit
@@ -195,6 +198,8 @@ class Stage45Page(QWidget):
         v["version"] = self.version.currentText()
         v["test_mode"] = self.test_mode.currentData()
         try:
+            if not 0 <= float(v['power_tolerance']) <= 0.5:
+                raise ValueError('回读容差必须在 0–0.5 dB')
             required = ("gss_host", "scenario", "calibration", "plane")
             for key in required:
                 if not v[key]:

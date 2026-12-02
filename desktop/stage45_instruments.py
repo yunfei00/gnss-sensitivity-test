@@ -4,6 +4,7 @@ The GSS power verification callback MUST check independent RF measurement
 evidence. Remote XML status alone cannot prove absolute output power.
 """
 from math import isfinite
+from dataclasses import dataclass
 from .core import DeviceError
 from .cmw_remote import CmwSession
 from .gss_remote import run_operation
@@ -48,14 +49,32 @@ class CmwLteAdapter:
         return True
 
 
+@dataclass(frozen=True)
+class RfControl:
+    off: str
+    on: str
+    query: str
+    off_value: str
+    on_value: str
+
+    def __post_init__(self):
+        for value in (self.off, self.on, self.query, self.off_value, self.on_value):
+            if not value.strip() or any(c in value for c in "\r\n"):
+                raise ValueError("RF 控制配置必须为非空单行")
+        if self.off == self.on or self.query in (self.off, self.on) or self.off_value == self.on_value:
+            raise ValueError("RF 开关及查询必须可区分")
+
+
 class GssCalibratedAdapter:
     def __init__(self, host, calibration: GssCalibration, port=15650,
                  tx_end=b"\n", confirm_power=None, log=None,
-                 power_query=None, readback_tolerance_db=0.1):
+                 power_query=None, readback_tolerance_db=0.1, rf_control=None):
         self.host, self.port, self.tx_end = host, port, tx_end
         self.calibration = calibration
         self.confirm_power = confirm_power
         self.power_query = power_query
+        self.rf_control = rf_control
+        self.rf_suppressed = None
         if not isfinite(readback_tolerance_db) or not 0 <= readback_tolerance_db <= 0.5:
             raise ValueError("功率回读容差必须在 0–0.5 dB")
         self.readback_tolerance_db = readback_tolerance_db
@@ -95,6 +114,8 @@ class GssCalibratedAdapter:
         self.log("设定目标: " + str(target) + " dBm；远程参考 dB 指令: " + command)
 
     def verify_power_dbm(self, target):
+        if self.rf_suppressed is True:
+            return False
         state, _ = self._run(["NULL"])
         if state != 5 or self.power != target:
             self.confirmed = False
@@ -119,6 +140,42 @@ class GssCalibratedAdapter:
             self.log("独立功率核验: " + evidence)
             self.confirmed = True
         return True
+
+    def _verify_rf(self, suppressed):
+        if self.rf_control is None:
+            raise DeviceError("未配置现场验证的 RF 开关指令")
+        state, data = self._run([self.rf_control.query])
+        expected = self.rf_control.off_value if suppressed else self.rf_control.on_value
+        if state != 5 or data != expected:
+            self.rf_suppressed = None
+            raise DeviceError("RF 状态回读不一致")
+        self.rf_suppressed = suppressed
+
+    def suppress_rf(self):
+        if not self.owned or self.rf_control is None:
+            raise DeviceError("RF 抑制未配置或场景不受本任务控制")
+        self.rf_suppressed = None
+        self._run([self.rf_control.off], 5)
+        self._verify_rf(True)
+
+    def restore_rf(self, target):
+        if not self.owned or self.rf_suppressed is not True:
+            raise DeviceError("未确认 RF 已抑制")
+        if self.power_query is None:
+            raise DeviceError("恢复 RF 前必须配置功率回读")
+        self.set_power_dbm(target)
+        state, data = self._run([self.power_query])
+        try:
+            actual = float(data)
+        except (ValueError, TypeError) as exc:
+            raise DeviceError("恢复前功率回读无效") from exc
+        if state != 5 or not isfinite(actual) or abs(actual - self.calibration.to_reference_db(target)) > self.readback_tolerance_db:
+            raise DeviceError("恢复前功率未核验")
+        self.rf_suppressed = None
+        self._run([self.rf_control.on], 5)
+        self._verify_rf(False)
+        if not self.verify_power_dbm(target):
+            raise DeviceError("恢复后功率未核验")
 
     def safe_stop(self):
         if not self.owned:
