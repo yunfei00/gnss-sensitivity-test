@@ -78,3 +78,41 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         while window.adb_monitor.isRunning() and monotonic() < deadline:
             app.processEvents()
             sleep(.01)
+
+
+def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("scenario", "stale scenario")
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert page.fields["scenario"].isReadOnly()
+        assert page.fields["scenario"].text() == ""
+        assert page.fields["ephemeris_path"].isReadOnly()
+        page.on_update("GSS", {"identity": "GSS7000", "scenario": ' "GPS static" ',
+                               "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})
+        assert page.fields["scenario"].text() == "GPS static"
+        assert "运行中" in page.gss_status.text()
+        assert "暂不支持远程回读" in page.check_time.text()
+        page.on_update("PHONE", {"model": "test", "android_version": "15", "app_version": "0.1.0",
+                                 "ready": True, "cellular_default_network": True, "wifi_connected": False})
+        assert "Android 15" in page.phone_status.text()
+        assert "LTE 制式待人工确认" in page.phone_status.text()
+        page.confirmed.setChecked(True)
+        page.fields["time"].setText("2026-12-07 00:00:00")
+        assert not page.confirmed.isChecked()
+        assert page.fields["scenario"].text() == "GPS static"
+        page.fields["host"].setText("example.invalid")
+        assert page.fields["scenario"].text() == ""
+        assert not page.established
+    finally:
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
