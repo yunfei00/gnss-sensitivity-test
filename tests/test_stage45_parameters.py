@@ -1,78 +1,7 @@
-"""Regression coverage for P4/P5 GUI startup and observation settings."""
-import csv
 import json
-
 import pytest
-
 from desktop.core import DeviceError
-from desktop.stage45_gui import build_plan
 from desktop.stage45_phone import UsbGnssAdapter
-from desktop.stage45_reports import export_stage45
-from desktop.stage4_fixed import run_fixed_power
-from desktop.stage5_sweep import run_sensitivity_sweep
-from test_stage4_fixed import Gss, Phone
-
-
-def values(**overrides):
-    return dict(lat="0", lon="0", scenario="real-scenario",
-                calibration="calibration-2026", min_power="-121", levels="2",
-                startup_mode="COLD", observation_s="45.5", **overrides)
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-def test_build_plan_propagates_settings(mode):
-    plan = build_plan(mode, values())
-    assert plan.startup_mode == "COLD"
-    assert plan.observation_s == 45.5
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-@pytest.mark.parametrize("key,value", [("startup_mode", "UNKNOWN"),
-                                       ("observation_s", "20"),
-                                       ("observation_s", "301"),
-                                       ("observation_s", "nan")])
-def test_build_plan_rejects_invalid_values(mode, key, value):
-    with pytest.raises(ValueError):
-        build_plan(mode, {**values(), key: value})
-
-
-class RecordingPhone(Phone):
-    def prepare(self, mode):
-        assert mode == "COLD"
-
-    def attempt(self, reference, observation_s):
-        assert observation_s == 45.5
-        return super().attempt(reference, observation_s)
-
-
-class SweepGss(Gss):
-    def set_power_dbm(self, value):
-        assert value in (-120, -121)
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-def test_parameters_reach_all_attempts_and_reports(tmp_path, mode):
-    plan = build_plan(mode, values())
-    if mode == "P4":
-        result = run_fixed_power(plan, None, Gss(), RecordingPhone(),
-                                 tmp_path / "fixed.json")
-        records = [result]
-    else:
-        result = run_sensitivity_sweep(plan, None, SweepGss, RecordingPhone, tmp_path)
-        records = [json.loads((tmp_path / item["file"]).read_text(encoding="utf-8"))
-                   for item in result["levels"]]
-        assert len(records) == 2
-    assert result["status"] == "FINISHED"
-    assert all(r["valid"] == 20 and r["passed"] == 20 for r in records)
-    assert all(r["plan"]["startup_mode"] == "COLD" and
-               r["plan"]["observation_s"] == 45.5 for r in records)
-    _, csv_path = export_stage45(tmp_path)
-    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 20 * len(records)
-    assert all(r["startup_mode"] == "COLD" and r["observation_s"] == "45.5"
-               for r in rows)
-
 
 class WirePhone:
     def __init__(self):
@@ -146,7 +75,7 @@ def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatc
     monkeypatch.setattr(stage45_phone, "run_adb", adb)
     usb = SimpleNamespace(device=SimpleNamespace(serial="locked-device"), check=lambda: None)
     adapter = UsbGnssAdapter(usb, "adb", tmp_path / "audit.sqlite", None,
-                             startup_mode=mode, observation_s=45.5)
+                             startup_mode=mode, observation_s=45.5, cold_evidence="device profile")
     adapter.phone = CellularPhone()
     adapter.transport = Transport()
     adapter.instance_id = "phone"
@@ -173,7 +102,7 @@ def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
     from threading import Event
     from desktop.core import UserStop
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, stop=Event(),
-                             startup_mode="AGPS")
+                             startup_mode="AGPS", cold_evidence="device profile")
     actions = []
     monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: actions.append((mode, cleanup)))
     def cancel(seconds):

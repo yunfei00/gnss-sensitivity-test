@@ -4,24 +4,18 @@ on:
   push:
     tags:
       - 'v*'
-    branches:
-      - main
-    paths:
-      - '.github/workflows/release.yml'
-      - 'scripts/build_windows_release.py'
   workflow_dispatch:
     inputs:
       tag:
         description: Existing version tag to build and publish
         required: true
         type: string
-        default: v0.1.0
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.1.0' }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +37,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
           else
-            tag="${INPUT_TAG:-v0.1.0}"
+            tag="$INPUT_TAG"
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
           commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"

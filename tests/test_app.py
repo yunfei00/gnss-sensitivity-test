@@ -60,7 +60,8 @@ def console(tmp_path, monkeypatch, app):
 
 def test_real_only_and_manual_refresh(console):
     window, _ = console
-    assert window.mode.count() == 1
+    assert window.mode.count() == 2
+    assert window.tabs.currentWidget() is window.stage45_page
     assert not window.mock_mode
     assert not window.start.isEnabled()
     window.search_usb.click()
@@ -98,49 +99,6 @@ def test_usb_discovery_selection_and_hotplug(app, console):
     publish(AdbSnapshot(error="ADB USB 扫描失败：命令超时"))
     wait_for(app, lambda: "超时" in window.usb_status.text())
     assert not window.start.isEnabled()
-
-
-def test_real_run_pins_selected_serial_and_reconnection_requires_resume(app, console):
-    window, publish = console
-    config = RunConfig(-120, 1, scenario_id="demo", scenario_hash="fixture",
-                       calibration_ref="fixture", scenario_signals="GPS L1", mock=False)
-    window.configuration.set_values(asdict(config))
-    target = AdbDevice("target", 1)
-    other = AdbDevice("other", 2)
-    third = AdbDevice("third", 3)
-    publish(AdbSnapshot((target,)))
-    wait_for(app, window.start.isEnabled)
-    window.start.click()
-    wait_for(app, lambda: window.confirmation_dialog is not None)
-    worker = window.worker
-    assert worker.usb.device == target and not window.serial.isEnabled()
-
-    publish(AdbSnapshot((target, other, third)))
-    wait_for(app, lambda: "3 台" in window.usb_status.text())
-    publish(AdbSnapshot((target, other)))
-    wait_for(app, lambda: "2 台" in window.usb_status.text())
-    assert window.worker is worker and not worker.usb.lost.is_set()
-    assert window.serial.currentData() == target
-
-    publish(AdbSnapshot((other,)))
-    wait_for(app, lambda: window.worker is None)
-    assert window.state.property("state") == "PAUSED" and "USB 通信异常" in window.state.text()
-    assert window.serial.isEnabled()
-    window.history.setCurrentCell(0, 0)
-    assert not window.resume.isEnabled()
-
-    reconnected = AdbDevice("target", 4)
-    publish(AdbSnapshot((other, reconnected)))
-    wait_for(app, lambda: window.serial.count() == 2)
-    assert window.worker is None and window.serial.currentData() == other
-    assert not window.resume.isEnabled()
-    window.serial.setCurrentIndex(1)
-    assert window.resume.isEnabled() and window.worker is None
-    window.resume.click()
-    wait_for(app, lambda: window.confirmation_dialog is not None)
-    assert window.worker.usb.device == reconnected
-    window.stop.click()
-    wait_for(app, lambda: window.worker is None)
 
 
 def test_real_config_requires_device(console):

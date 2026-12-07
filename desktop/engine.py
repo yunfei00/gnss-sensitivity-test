@@ -13,13 +13,12 @@ from .phone import PhoneSession
 class TestEngine:
     __test__ = False
 
-    def __init__(self, store, run_id, simulator, cellular, transport, stop=None, notify=None,
+    def __init__(self, store, run_id, simulator, transport, stop=None, notify=None,
                  prepare=None):
         self.db = store
         self.run = run_id
         self.config = store.config(run_id)
         self.sim = simulator
-        self.lte = cellular
         self.transport = transport
         self.stop = stop if stop is not None else Event()
         self.notify = notify if notify is not None else lambda *_: None
@@ -29,7 +28,7 @@ class TestEngine:
         self.link_touched = False
         self.phone_owned = False
         self.phone_instance = None
-        if any(device.mock is not self.config.mock for device in (simulator, cellular, transport)):
+        if any(device.mock is not self.config.mock for device in (simulator, transport)):
             raise ValueError("Mock 与现场设备不可混用")
         if not self.config.mock and prepare is None:
             raise ValueError("现场运行必须提供每轮启动准备证据")
@@ -50,21 +49,11 @@ class TestEngine:
             self._check_stop()
 
     def _device(self, adapter, operation, *args):
-        name = "GSS7000" if adapter is self.sim else "CMW500"
+        name = "GSS7000"
         return audited(self.db, self.run, name, operation, getattr(adapter, operation), *args)
 
     def _link(self, operation):
         return audited(self.db, self.run, "phone", operation, getattr(self.transport, operation))
-
-    def _lte(self):
-        status = self._device(self.lte, "verify_lte_environment")
-        previous = self.db.run(self.run)["evidence"].get("lte", {})
-        if status.get("registered") is not True:
-            raise DeviceError("CMW500 LTE 未注册")
-        if previous and any(previous.get(key) != status.get(key) for key in ("cell", "band", "dut")):
-            raise DeviceError("CMW500 小区或手机与既有证据不匹配")
-        self.db.evidence(self.run, lte=self._device(self.lte, "capture_evidence"))
-        self.notify("LTE", status)
 
     def _phone_ready(self, status, allow_idle_run=False):
         if status.get("local_stop") is True:
@@ -100,8 +89,6 @@ class TestEngine:
         if previous["evidence"].get("rf_safe") is False:
             self.sim_owned = True
         self._check_stop()
-        self._device(self.lte, "connect")
-        self._lte()
         self._check_stop()
         self.link_touched = True
         self._link("connect")
@@ -197,7 +184,6 @@ class TestEngine:
                 raise LinkError("同一试验收到多个最终结果")
             if results:
                 self._state("ATTEMPT_EVALUATE")
-                self._lte()
                 self._check_stop()
                 # Read back actual scenario and level after observing the phone.
                 current = self._device(self.sim, "get_state")
@@ -272,7 +258,6 @@ class TestEngine:
                         raise DeviceError(f"INVALID 重试超限: {result['reason']}")
                     if last_error:
                         self._recover_phone(attempt, reconnect=isinstance(last_error, LinkError))
-                        self._lte()
                 else:
                     invalid = 0
                     valid += 1

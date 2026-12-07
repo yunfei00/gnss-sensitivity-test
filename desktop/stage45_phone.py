@@ -18,12 +18,16 @@ ASSISTANCE_WAIT_S = 30.0
 
 class UsbGnssAdapter:
     def __init__(self, usb, adb, db_path, preparation, log=None, stop=None,
-                 *, startup_mode="HOT", observation_s=30.0):
+                 *, startup_mode="HOT", observation_s=30.0, cold_evidence="",
+                 location_off_s=LOCATION_OFF_S, assistance_wait_s=ASSISTANCE_WAIT_S):
         self.usb, self.adb = usb, adb
         self.db_path = Path(db_path)
         self.preparation = preparation
         self.startup_mode = startup_mode
         self.observation_s = observation_s
+        self.location_off_s = location_off_s
+        self.assistance_wait_s = assistance_wait_s
+        self.cold_evidence = cold_evidence
         self.stop = stop
         self.log = log or (lambda *_: None)
         self.transport = None
@@ -57,7 +61,8 @@ class UsbGnssAdapter:
                 raise DeviceError("手机已有其他活动试验")
             self.instance_id = hello["instance_id"]
             self.phone.command("CONFIGURE_RUN", payload={"startup_mode": self.startup_mode})
-            self.log("手机 HELLO: " + str(hello.get("device_id")))
+            self.log("手机 HELLO: " + str(hello.get("model")))
+            return hello
         except Exception:
             self.stop_run()
             raise
@@ -125,17 +130,19 @@ class UsbGnssAdapter:
         # This is the requested assisted-cold workflow, not a standalone RF-only cold start.
         if before.get("cellular_default_network") is not True or before.get("wifi_connected") is not False:
             raise DeviceError("辅助冷启动要求手机 SIM 蜂窝数据为默认网络且 Wi-Fi 未连接；请核查 APP 版本和网络")
+        if not self.cold_evidence.strip():
+            raise DeviceError("缺少目标手机和系统版本的冷启动清理验证证据")
         started = monotonic()
         evidence = {"procedure": "AUTO_" + mode, "attempt_id": attempt_id,
                     "started_utc": datetime.now(timezone.utc).isoformat(),
-                    "cellular_before": True, "location_off_s": LOCATION_OFF_S,
-                    "assistance_wait_s": ASSISTANCE_WAIT_S,
+                    "cellular_before": True, "location_off_s": self.location_off_s,
+                    "assistance_wait_s": self.assistance_wait_s, "field_cold_evidence": self.cold_evidence,
                     "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
         outcome = "ERROR"
         try:
             self.restore_location = True
             evidence["location_off_readback"] = self._location(0)
-            self._wait_preparation(LOCATION_OFF_S)
+            self._wait_preparation(self.location_off_s)
             evidence["location_on_readback"] = self._location(3)
             self.restore_location = False
             # Android may clean up the HAL when location is off. Send the deletion
@@ -143,8 +150,8 @@ class UsbGnssAdapter:
             self._idle_status(mode)
             self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
             evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
-            self.log("等待 SIM 网络辅助数据准备 30 秒；此阶段不计入 TTFF")
-            self._wait_preparation(ASSISTANCE_WAIT_S)
+            self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
+            self._wait_preparation(self.assistance_wait_s)
             after = self._idle_status(mode)
             if after.get("cellular_default_network") is not True or after.get("wifi_connected") is not False:
                 raise DeviceError("辅助准备后蜂窝网络状态无法确认")
@@ -208,18 +215,40 @@ class UsbGnssAdapter:
             "reference": reference,
             "observation_s": observation_s, "satellite_tolerance_ms": 2000})
         deadline = monotonic() + observation_s + 8
+        satellite_frames = []
         while monotonic() < deadline:
             if self.stop is not None and self.stop.is_set():
                 raise UserStop("USER_STOP")
             self.transport.check_connection()
             events = list(self.phone.drain(check=self.transport.check_connection))
+            for event in events:
+                if event["attempt_id"] != attempt_id or event["type"] != "SATELLITE_STATUS":
+                    continue
+                entries = event["payload"].get("satellites", [])
+                visible = {(item.get("constellation"), item.get("svid")) for item in entries
+                           if isinstance(item, dict) and item.get("cn0_db_hz", 0) > 0}
+                satellite_frames.append((event.get("monotonic_ns"), len(visible)))
             results = [event for event in events
                        if event["attempt_id"] == attempt_id and event["type"] == "ATTEMPT_RESULT"]
             if len(results) > 1:
                 raise LinkError("收到重复试验最终结果")
             if results:
-                payload = results[0]["payload"]
-                self.phone.command("PING")
+                payload = results[0]["payload"].copy()
+                status = self._idle_status(self.startup_mode)
+                if self.startup_mode in ("COLD", "AGPS") and (
+                    status.get("cellular_default_network") is not True or status.get("wifi_connected") is not False
+                ):
+                    raise DeviceError("定位后 SIM 蜂窝网络状态未通过核验")
+                if satellite_frames:
+                    associated = payload.get("satellite_elapsed_ns")
+                    payload["visible_satellites"] = next(
+                        (count for time, count in reversed(satellite_frames) if time == associated),
+                        satellite_frames[-1][1]
+                    )
+                    payload["visible_satellites_basis"] = (
+                        "ASSOCIATED_FRAME" if any(time == associated for time, _ in satellite_frames)
+                        else "LAST_STATUS_FRAME"
+                    )
                 return payload
             sleep(0.2)
         raise LinkError("未收到本轮 GNSS ATTEMPT_RESULT")
@@ -238,6 +267,7 @@ class UsbGnssAdapter:
                 self.phone.command("STOP_RUN")
                 status = self.phone.command("GET_STATUS")
                 ok = ok and status.get("active_attempt") is None
+                list(self.phone.drain())
         except Exception as exc:
             self.log("STOP_RUN 失败: " + str(exc))
             ok = False

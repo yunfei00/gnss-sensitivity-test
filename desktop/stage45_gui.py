@@ -1,99 +1,191 @@
-"""P4/P5 integrated hardware operator page. No simulated data in real runs."""
+"""Operator workbench. Each action runs on a worker with exclusive device ownership."""
 from datetime import datetime
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from uuid import uuid4
 
-from PySide6.QtCore import QThread, Signal, QSettings, QUrl
+from PySide6.QtCore import QSettings, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QPlainTextEdit, QInputDialog, QMessageBox,
-                               QFormLayout, QComboBox, QGridLayout, QScrollArea)
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
+    QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
+)
 
+from . import __version__
+from .core import DeviceError, PASS_COUNT, SAMPLES, UserStop
 from .gss_calibration import GssCalibration
-from .stage4_fixed import FixedPowerPlan, run_fixed_power
-from .stage5_sweep import SweepPlan, run_sensitivity_sweep
-from .stage45_instruments import CmwLteAdapter, GssCalibratedAdapter
+from .gss_remote import run_operation
+from .mock import WorkflowMock
+from .phone import PhoneSession
+from .presentation import quantity, reason_text
+from .stage4_fixed import TaskStop, TestPlan, run_task
+from .stage45_instruments import GssCalibratedAdapter
 from .stage45_phone import UsbGnssAdapter
-from .stage45_reports import export_stage45
-from .core import DeviceError, UserStop
+from .stage45_reports import MODES, export_stage45
+from .storage import Store
+from .transports import AdbTransport
+from .widgets import card, label, scroll, table
 
- 
-def build_plan(mode, v):
-    common = dict(reference_lat=float(v["lat"]), reference_lon=float(v["lon"]),
-                  scenario_id=v["scenario"], calibration_ref=v["calibration"],
-                  startup_mode=v["startup_mode"], observation_s=float(v["observation_s"]))
-    if mode == "P4":
-        return FixedPowerPlan(power_dbm=-120.0, **common)
-    if mode == "P5":
-        return SweepPlan(minimum_dbm=int(v["min_power"]),
-                         maximum_levels=int(v["levels"]), **common)
-    raise ValueError("未知测试阶段")
+ENV = {
+    "host": ("GSS7000 地址", ""), "port": ("TCP 端口", "15650"),
+    "scenario": ("仪表场景名称", ""), "ephemeris": ("星历文件及有效期", ""),
+    "time": ("场景时间与时区", ""), "cold": ("机型、系统及冷启动验证记录", ""),
+    "lat": ("参考纬度", ""), "lon": ("参考经度", ""),
+}
+QUICK = {"target": ("目标功率 (dBm)", "-120")}
+START = {"start": ("起始功率 (dBm)", "-120")}
+SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
+          "levels": ("最大档数", "25")}
+ADV = {
+    "measured": ("参考实测功率 (dBm)", ""), "reference": ("对应参考值 (dB)", ""),
+    "low": ("校准下限 (dBm)", ""), "high": ("校准上限 (dBm)", ""),
+    "calibration": ("校准证据", ""), "plane": ("功率参考平面", ""),
+    "query": ("经验证的标量 dB 查询（V10 可选）", ""),
+    "tolerance": ("功率核验容差 (dB)", "0.1"), "settle": ("功率稳定等待 (s)", "2"),
+    "observation": ("定位观察窗口 (s)", "30"), "off": ("定位关闭等待 (s)", "2"),
+    "assist": ("辅助数据等待 (s)", "30"),
+    "consecutive": ("连续 INVALID 上限", "3"), "invalid": ("单档 INVALID 上限", "8"),
+    "timeout": ("任务超时 (s)", "7200"), "folder": ("结果目录", "results/v0.2"),
+}
 
 
-class Stage45Worker(QThread):
-    log = Signal(str)
+def build_plan(mode, v, mock=False):
+    return TestPlan(float(v["target" if mode == "quick" else "start"]),
+                    float(v["lat"] or ("0" if mock else "")), float(v["lon"] or ("0" if mock else "")),
+                    v["scenario"] or ("Mock static" if mock else ""),
+                    v["calibration"] or ("Mock calibration" if mock else ""), mode=mode, mock=mock,
+                    minimum_dbm=int(v["min"]) if mode == "search" else -140,
+                    maximum_dbm=int(v["max"]) if mode == "search" else -110,
+                    maximum_levels=int(v["levels"]) if mode == "search" else 1,
+                    quick_count=int(v["count"]), observation_s=float(v["observation"]),
+                    settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
+                    consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
+
+
+class WorkflowWorker(QThread):
+    message = Signal(str, str)
+    update = Signal(str, object)
     completed = Signal(object)
     ask = Signal(object)
 
-    def __init__(self, mode, settings, usb, adb, directory):
+    def __init__(self, action, values, mock, usb, adb, directory, plan):
         super().__init__()
-        self.mode, self.values, self.usb, self.adb = mode, settings, usb, adb
-        self.directory = Path(directory)
-        self.stop = Event()
+        self.action, self.values, self.mock, self.usb, self.adb = action, values, mock, usb, adb
+        self.directory, self.plan = directory, plan
+        self.cancel = Event()
+        self.stop = TaskStop(self.cancel, plan.task_timeout_s if plan else 120)
 
-    def evidence(self, prompt):
-        ready = Event()
-        output = {}
-        self.ask.emit((prompt, ready, output))
+    def check(self):
+        self.stop.check()
+        if self.usb is not None:
+            self.usb.check()
+
+    def info(self, message):
+        self.message.emit("INFO", message)
+
+    def confirm(self, target, calibration):
+        reply, ready = {}, Event()
+        self.ask.emit((target, calibration.output_plane, ready, reply))
         while not ready.wait(0.1):
-            if self.stop.is_set():
-                raise UserStop("USER_STOP")
-        value = output.get("value", "")
-        if not value:
-            raise UserStop("OPERATOR_CANCELLED")
-        return value
+            self.check()
+        self.check()
+        if not reply:
+            raise UserStop("USER_STOP")
+        return reply["actual"], reply["evidence"]
+
+    def probe(self):
+        v = self.values
+        state, identity = run_operation(v["host"], int(v["port"]), b"\n", ["*IDN?"], None,
+                                        self.info, check=self.check, command_timeout=8)
+        state, scenario = run_operation(v["host"], int(v["port"]), b"\n", ["SC_NAME"], None,
+                                        self.info, check=self.check, command_timeout=8)
+        self.update.emit("GSS", {"identity": identity, "scenario": scenario, "state": state})
+        transport = AdbTransport(self.usb, self.adb)
+        with Store(":memory:") as store:
+            from .core import RunConfig
+            run = store.create_run(RunConfig(-120, 1))
+            try:
+                transport.connect()
+                phone = PhoneSession(transport, store, run, lambda *_: None).command("HELLO")
+                self.update.emit("PHONE", phone)
+            finally:
+                transport.disconnect()
+        return bool(identity and scenario and state in (2, 4, 5)
+                    and phone.get("ready") is True and phone.get("active_attempt") is None
+                    and phone.get("cellular_default_network") is True and phone.get("wifi_connected") is False)
 
     def run(self):
-        v = self.values
+        v, action = self.values, self.action
         try:
-            plan = build_plan(self.mode, v)
-            calibration = GssCalibration(
-                v["version"], float(v["measured"]), float(v["reference_db"]),
-                v["calibration"], v["plane"], float(v["range_min"]), float(v["range_max"]))
-            def cmw():
-                return (CmwLteAdapter(v["cmw_host"], int(v["cmw_port"]), self.log.emit)
-                        if v["test_mode"] == "GNSS_LTE" else None)
-            def gss():
-                return GssCalibratedAdapter(
-                    v["gss_host"], calibration, int(v["gss_port"]),
-                    confirm_power=lambda target, c: self.evidence(
-                        f"请独立核验 DUT 参考平面 GNSS 功率 {target:g} dBm。"
-                        "核对仪表实际输出/功率计、线损与校准记录，填写本档核验证据编号。"),
-                    log=self.log.emit)
-            count = [0]
-            def phone():
-                count[0] += 1
-                return UsbGnssAdapter(self.usb, self.adb,
-                    self.directory / f"phone_audit_{count[0]}.sqlite",
-                    None if plan.startup_mode != "WARM" else lambda mode: self.evidence(
-                        f"请完成本轮 {mode} 的真实启动状态准备，核实手机状态后填写证据。"
-                        "请确认实际温启动状态；无法确认请取消。"),
-                    self.log.emit, self.stop, startup_mode=plan.startup_mode,
-                    observation_s=plan.observation_s)
-            notify = lambda event, data: self.log.emit(event + ": " + str(data))
-            self.log.emit(f"测试模式: {v['test_mode']}；启动模式: {plan.startup_mode}；观察时间: {plan.observation_s:g} s")
-            if self.mode == "P4":
-                result = run_fixed_power(plan, cmw(), gss(), phone(),
-                                         self.directory / "fixed.json", self.stop, notify)
+            if action == "check":
+                self.completed.emit({"status": "CHECKED", "ready": self.mock or self.probe()})
+                return
+            if action == "rf_stop":
+                if not self.mock:
+                    control = (v["host"], int(v["port"]), b"\n")
+                    state, scenario = run_operation(*control, ["SC_NAME"], None, self.info, command_timeout=8)
+                    if scenario.strip().strip('"') != v["scenario"] or state not in (2, 4, 5, 7):
+                        raise DeviceError("无法核对待停止的场景，请在仪表本地停止 RF")
+                    if state != 2:
+                        run_operation(*control, ["-,EN,1"], 2, self.info, timeout=30, command_timeout=8)
+                self.completed.emit({"status": "RF_STOPPED"})
+                return
+            if self.mock:
+                gss, phone = WorkflowMock.build(self.stop, float(v["last"] or v["target"]))
             else:
-                result = run_sensitivity_sweep(plan, cmw, gss, phone,
-                                               self.directory, self.stop, notify)
-            report_html, report_csv = export_stage45(self.directory)
-            result["report_html"] = str(report_html)
-            result["report_csv"] = str(report_csv)
+                calibration = GssCalibration(v["version"], float(v["measured"]), float(v["reference"]),
+                                             v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
+                gss = GssCalibratedAdapter(v["host"], calibration, int(v["port"]), confirm_power=self.confirm,
+                                          log=self.info, power_query=v["query"] or None,
+                                          tolerance_db=float(v["tolerance"]), check=self.check)
+                if self.plan:
+                    off, assist = float(v["off"]), float(v["assist"])
+                    if not 0 < off <= 30 or not 0 <= assist <= 300:
+                        raise ValueError("冷启动等待配置超出范围")
+                    calibration.to_reference_db(self.plan.power_dbm)
+                    if self.plan.mode == "search":
+                        calibration.to_reference_db(self.plan.minimum_dbm)
+                        calibration.to_reference_db(self.plan.maximum_dbm)
+                    phone = UsbGnssAdapter(self.usb, self.adb, self.directory / "phone-audit.sqlite",
+                                           None, self.info, self.stop, startup_mode="COLD",
+                                           observation_s=self.plan.observation_s, cold_evidence=v["cold"],
+                                           location_off_s=off, assistance_wait_s=assist)
+            if self.plan:
+                evidence = {"ephemeris": v["ephemeris"], "scenario_time": v["time"], "gps_satellites": 8,
+                            "source": "MOCK" if self.mock else "OPERATOR_CONFIRMED",
+                            "network": "real SIM LTE (manual)" if not self.mock else "MOCK",
+                            "cold_profile": v["cold"], "location_off_s": v["off"], "assistance_wait_s": v["assist"]}
+                result = run_task(self.plan, gss, phone, self.directory, self.stop, self.update.emit, evidence)
+                result["report"] = export_stage45(self.directory)[0]
+            else:
+                self.check()
+                if action == "read":
+                    if not self.mock and gss.inspect()["scenario"] != v["scenario"]:
+                        raise DeviceError("当前场景与人工确认不一致")
+                    reading = gss.read_power_dbm()
+                else:
+                    target = float(v["target"])
+                    if not self.mock:
+                        calibration.to_reference_db(target)
+                        gss.use_operator_scenario(v["scenario"])
+                    try:
+                        gss.set_power_dbm(target)
+                        self.stop.wait(0 if self.mock else float(v["settle"]))
+                        self.check()
+                        if not gss.verify_power_dbm(target):
+                            raise DeviceError("设定功率未核验")
+                        reading = gss.power_evidence
+                    except Exception:
+                        if not self.mock:
+                            gss.owned = True
+                            if not gss.safe_stop():
+                                raise DeviceError("RF 安全停止未确认，请在仪表本地核验")
+                        raise
+                result = {"status": "POWER", "reading": reading}
             self.completed.emit(result)
         except Exception as exc:
+            self.message.emit("ERROR", str(exc))
             self.completed.emit({"status": "PAUSED", "reason": str(exc)})
 
 
@@ -101,217 +193,401 @@ class Stage45Page(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
-        self.worker = None
-        self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                                  "GNSS-Sensitivity", "P4P5")
-        gss = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                        "GNSS-Sensitivity", "GSS7000")
-        cmw = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                        "GNSS-Sensitivity", "CMW500")
-        layout = QVBoxLayout(self)
-        layout.setSpacing(6)
-        layout.addWidget(QLabel("一期基线：GSS7000 + Android USB；P4 固定 20 次，P5 每档 -1 dB。"))
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("测试模式"))
-        self.test_mode = QComboBox()
-        self.test_mode.addItem("GNSS 独立模式（一期默认，无需 CMW500）", "GNSS_ONLY")
-        self.test_mode.addItem("GNSS + LTE 联合模式（CMW500 自动控制）", "GNSS_LTE")
-        mode_index = self.test_mode.findData(str(self.settings.value("test_mode", "GNSS_ONLY")))
-        self.test_mode.setCurrentIndex(max(0, mode_index))
-        self.test_mode.currentIndexChanged.connect(self.save)
-        self.test_mode.currentIndexChanged.connect(self.update_mode)
-        mode_row.addWidget(self.test_mode, 1)
-        layout.addLayout(mode_row)
-        form = QGridLayout()
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(5)
+        self.worker = self.dialog = self.report = self.current_power = self.output = None
+        self.established = False
+        self.checked_device = None
+        self.logs = []
         self.fields = {}
-        defaults = {
-            "gss_host": str(gss.value("host", "")), "gss_port": str(gss.value("port", "15650")),
-            "cmw_host": str(cmw.value("host", "")), "cmw_port": str(cmw.value("port", "5025")),
-            "scenario": str(gss.value("scenario_path", "")),
-            "measured": "", "reference_db": "", "range_min": "", "range_max": "",
-            "calibration": "", "plane": "DUT antenna input",
-            "lat": "", "lon": "", "min_power": "-130", "levels": "11",
-            "observation_s": "30"}
-        labels = {
-            "gss_host": "GSS7000 IP", "gss_port": "GSS 端口",
-            "cmw_host": "CMW500 IP", "cmw_port": "CMW 端口",
-            "scenario": "仪表场景路径", "measured": "校准实测输出 (dBm)",
-            "reference_db": "对应 POW_LEV 参考值 (dB)",
-            "range_min": "已校准下限 (dBm)", "range_max": "已校准上限 (dBm)",
-            "calibration": "校准证据编号", "plane": "功率参考平面",
-            "lat": "场景纬度", "lon": "场景经度",
-            "min_power": "P5 最低功率 (dBm)", "levels": "P5 最大档数",
-            "observation_s": "观察时间 (s，20.3–300)"}
-        for index, (key, default) in enumerate(defaults.items()):
-            edit = QLineEdit(str(self.settings.value(key, default)))
-            self.fields[key] = edit
-            edit.textChanged.connect(self.save)
-            row, column = divmod(index, 2)
-            form.addWidget(QLabel(labels[key]), row, column * 2)
-            form.addWidget(edit, row, column * 2 + 1)
-        self.startup_mode = QComboBox()
-        for label, value in (("热启动 HOT", "HOT"), ("温启动 WARM", "WARM"),
-                             ("冷启动 COLD", "COLD"), ("辅助定位 AGPS", "AGPS")):
-            self.startup_mode.addItem(label, value)
-        startup_index = self.startup_mode.findData(str(self.settings.value("startup_mode", "HOT")))
-        self.startup_mode.setCurrentIndex(max(0, startup_index))
-        self.startup_mode.currentIndexChanged.connect(self.save)
-        form.addWidget(QLabel("启动模式"), 8, 0)
-        form.addWidget(self.startup_mode, 8, 1)
-        self.version = QComboBox()
-        self.version.addItems(["6.00.02", "10.02.00"])
-        self.version.setCurrentText(str(self.settings.value("version", gss.value("version", "6.00.02"))))
-        self.version.currentTextChanged.connect(self.save)
-        form.addWidget(QLabel("SimREPLAYplus 版本"), 9, 0)
-        form.addWidget(self.version, 9, 1)
-        layout.addLayout(form)
-        layout.addWidget(QLabel("HOT 每轮自动检查 PING 就绪、无活动试验，并由 Android 重新启动 GPS_PROVIDER 计时。"
-                                "COLD/AGPS 每轮自动关闭定位 2 秒、恢复定位、请求清辅助数据并等待 30 秒；使用 SIM 默认数据网络，实际注入须另行核验。WARM 仍需人工确认。"
-                                "校准须覆盖整个扫描范围；V6 每档需独立 RF 功率证据。"))
-        buttons = QHBoxLayout()
-        self.p4 = QPushButton("开始 P4 固定 20 次")
-        self.p5 = QPushButton("开始 P5 逐档扫描")
-        self.cancel = QPushButton("取消并安全停止")
-        self.open_report = QPushButton("打开本次报告")
-        self.open_report.setEnabled(False)
-        self.report_path = None
-        self.open_report.clicked.connect(self.show_report)
-        self.cancel.setEnabled(False)
-        self.p4.clicked.connect(lambda: self.begin("P4"))
-        self.p5.clicked.connect(lambda: self.begin("P5"))
-        self.cancel.clicked.connect(self.stop)
-        for button in (self.p4, self.p5, self.cancel, self.open_report):
-            buttons.addWidget(button)
-        layout.addLayout(buttons)
-        self.status = QLabel("待开始；需核对屏蔽环境与校准证据。LTE 联合模式另需 NAS 注册。")
-        layout.addWidget(self.status)
-        self.output = QPlainTextEdit()
-        self.output.setReadOnly(True)
-        self.output.setMaximumBlockCount(4000)
-        layout.addWidget(self.output, 1)
-        self.update_mode()
+        self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                                  "GNSS-Sensitivity", "Workflow-v0.2")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 5, 0, 0)
+        page = QWidget()
+        body = QVBoxLayout(page)
+        root.addWidget(scroll(page))
 
-    def update_mode(self, *_):
-        enabled = self.test_mode.currentData() == "GNSS_LTE"
-        self.fields["cmw_host"].setEnabled(enabled and self.worker is None)
-        self.fields["cmw_port"].setEnabled(enabled and self.worker is None)
+        panel, content = card("测试环境")
+        self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
+        self.phone_status = label("手机 USB ADB :18765 · 未验证", "muted", True)
+        content.addWidget(self.gss_status)
+        content.addWidget(self.phone_status)
+        self.add_fields(content, ENV, two=True)
+        self.confirmed = QCheckBox("已核对屏蔽箱、星历和场景时间、静态真值、仅 8 颗 GPS 卫星及真实 SIM LTE")
+        content.addWidget(self.confirmed)
+        controls = QHBoxLayout()
+        self.check_button = self.button("连接检查", lambda: self.begin("check"))
+        self.disconnect_button = self.button("清除连接状态", self.invalidate)
+        self.rf_stop = self.button("停止仪表 RF", lambda: self.begin("rf_stop"))
+        controls.addWidget(self.check_button)
+        controls.addWidget(self.disconnect_button)
+        controls.addWidget(self.rf_stop)
+        controls.addStretch()
+        content.addLayout(controls)
+        body.addWidget(panel)
 
-    def save(self, *_):
-        for key, edit in self.fields.items():
-            self.settings.setValue(key, edit.text())
-        self.settings.setValue("version", self.version.currentText())
-        self.settings.setValue("test_mode", self.test_mode.currentData())
-        self.settings.setValue("startup_mode", self.startup_mode.currentData())
+        lane = QHBoxLayout()
+        quick, q = card("快速测试")
+        self.power_label = label("功率未核验", "heading")
+        q.addWidget(self.power_label)
+        self.add_fields(q, QUICK)
+        opts = QFormLayout()
+        self.step = self.combo("step", ["1", "5"])
+        self.count = self.combo("count", ["1", "3", "5"])
+        opts.addRow("调整步长 (dB)", self.step)
+        opts.addRow("试验次数", self.count)
+        q.addLayout(opts)
+        buttons = QGridLayout()
+        self.quick_actions = []
+        for index, (title, action) in enumerate((
+            ("设置功率", lambda: self.begin("set")), ("读取功率", lambda: self.begin("read")),
+            ("增加功率", lambda: self.adjust(1)), ("降低功率", lambda: self.adjust(-1)),
+            ("开始快速测试", lambda: self.begin("quick")), ("用作正式起始功率", self.transfer),
+        )):
+            button = self.button(title, action)
+            self.quick_actions.append(button)
+            buttons.addWidget(button, index // 2, index % 2)
+        q.addLayout(buttons)
+        self.recent = label("最近快速结果 —", "muted", True)
+        q.addWidget(self.recent)
+        lane.addWidget(quick, 1)
+
+        formal, f = card("正式测试")
+        self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
+        f.addWidget(self.mode)
+        self.add_fields(f, START)
+        f.addWidget(label(f"每档 {SAMPLES} 个有效样本 · 至少 {PASS_COUNT} PASS"))
+        self.search_settings = QWidget()
+        search = QVBoxLayout(self.search_settings)
+        search.setContentsMargins(0, 0, 0, 0)
+        search.addWidget(label("搜索步长 1 dB"))
+        self.add_fields(search, SEARCH)
+        f.addWidget(self.search_settings)
+        self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
+        self.search_settings.setVisible(self.mode.currentIndex() == 1)
+        self.formal = self.button("开始正式测试", self.start_formal)
+        self.formal.setProperty("role", "primary")
+        self.stop_button = self.button("停止当前操作", self.stop)
+        self.stop_button.setProperty("role", "stop")
+        f.addWidget(self.formal)
+        f.addWidget(self.stop_button)
+        f.addStretch()
+        lane.addWidget(formal, 1)
+        body.addLayout(lane)
+
+        self.advanced, adv = card()
+        self.version = self.combo("version", ["6.00.02", "10.02.00"])
+        form = QFormLayout()
+        form.addRow("SimREPLAYplus 版本", self.version)
+        adv.addLayout(form)
+        self.add_fields(adv, ADV, two=True)
+        self.toggle(body, "高级参数", self.advanced)
+        body.addWidget(self.advanced)
+
+        result, r = card("实时试验结果")
+        self.status = label("待开始", "heading", True)
+        self.counts = label("", "muted")
+        self.elapsed = label("用时 0 s", "muted")
+        self.progress = QProgressBar()
+        self.progress.setRange(0, SAMPLES)
+        self.progress.setValue(0)
+        for widget in (self.status, self.counts, self.elapsed, self.progress):
+            r.addWidget(widget)
+        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "UTC"))
+        self.attempts.setMinimumHeight(250)
+        r.addWidget(self.attempts)
+        body.addWidget(result)
+
+        reports, rep = card("日志与报告")
+        files = QHBoxLayout()
+        self.open_report = self.button("打开导出报告", lambda: self.open_path(self.report))
+        self.open_folder = self.button("打开结果目录", lambda: self.open_path(self.output))
+        files.addWidget(self.open_report)
+        files.addWidget(self.open_folder)
+        files.addStretch()
+        rep.addLayout(files)
+        logs = QWidget()
+        log_layout = QVBoxLayout(logs)
+        self.log_filter = QComboBox()
+        self.log_filter.addItems(["全部日志", "仅错误"])
+        self.log_filter.currentIndexChanged.connect(self.render_logs)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMinimumHeight(150)
+        log_layout.addWidget(self.log_filter)
+        log_layout.addWidget(self.log_view)
+        self.toggle(rep, "显示日志", logs)
+        rep.addWidget(logs)
+        body.addWidget(reports)
+
+        self.clock = QTimer(self)
+        self.clock.setInterval(500)
+        self.clock.timeout.connect(lambda: self.elapsed.setText(f"用时 {monotonic() - self.started:.0f} s"))
+        for key in (*ENV, "calibration", "measured", "reference", "query", "plane", "low", "high", "tolerance"):
+            self.fields[key].textChanged.connect(self.invalidate)
+        self.version.currentIndexChanged.connect(self.invalidate)
+        self.reset_counts()
+        self.refresh(False)
+
+    @staticmethod
+    def button(text, action):
+        widget = QPushButton(text)
+        widget.clicked.connect(action)
+        return widget
+
+    def toggle(self, layout, text, content):
+        button = self.button(text, content.setVisible)
+        button.setCheckable(True)
+        layout.addWidget(button)
+        content.hide()
+
+    def combo(self, key, options):
+        widget = QComboBox()
+        widget.addItems(options)
+        widget.setCurrentText(str(self.settings.value(key, options[0])))
+        widget.currentTextChanged.connect(lambda value: self.settings.setValue(key, value))
+        return widget
+
+    def add_fields(self, layout, definitions, two=False):
+        grid = QGridLayout()
+        for index, (key, (name, default)) in enumerate(definitions.items()):
+            widget = QLineEdit(str(self.settings.value(key, default)))
+            widget.setAccessibleName(name)
+            widget.editingFinished.connect(lambda key=key, widget=widget: self.settings.setValue(key, widget.text()))
+            self.fields[key] = widget
+            row, column = divmod(index, 2 if two else 1)
+            grid.addWidget(label(name), row, column * 2)
+            grid.addWidget(widget, row, column * 2 + 1)
+        layout.addLayout(grid)
+
+    def invalidate(self, *_):
+        self.established = False
+        self.checked_device = None
+        self.current_power = None
+        self.confirmed.setChecked(False)
+        self.power_label.setText("功率未核验")
+        self.gss_status.setText(f"桌面 v{__version__} · GSS7000 未验证")
+        self.phone_status.setText("手机 USB ADB :18765 · 未验证")
+
+    def start_formal(self):
+        self.begin(("fixed", "search")[self.mode.currentIndex()])
+
+    def begin(self, action):
+        w = self.window
+        if self.worker or w.worker or w.gss_page.worker or w.debug_page.worker:
+            return
+        v = {key: field.text().strip() for key, field in self.fields.items()}
+        v.update(version=self.version.currentText(), count=self.count.currentText(),
+                 last="" if self.current_power is None else str(self.current_power))
+        mock, plan, usb = w.mock_mode, None, None
+        try:
+            if not mock:
+                device = w.serial.currentData()
+                if device is None and action != "rf_stop":
+                    raise DeviceError("请先选择在线 USB 手机")
+                if not v["host"] or not 1 <= int(v["port"]) <= 65535:
+                    raise ValueError("填写仪表地址和有效端口")
+                if action == "rf_stop" and not v["scenario"]:
+                    raise ValueError("填写需停止的仪表场景名称")
+                if action not in ("check", "rf_stop") and (not self.established or not self.confirmed.isChecked() or
+                                           self.checked_device != device or
+                                           not all(v[k] for k in ("scenario", "ephemeris", "time", "cold"))):
+                    raise DeviceError("先连接检查并填写、确认测试准备")
+            if action in MODES:
+                plan = build_plan(action, v, mock)
+            if not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5:
+                raise ValueError("功率稳定等待或核验容差无效")
+            if not mock and action != "rf_stop":
+                usb = w.adb_monitor.claim(device)
+        except (ValueError, DeviceError) as exc:
+            self.status.setText(str(exc))
+            self.add_log("ERROR", str(exc))
+            return
+        for key in self.fields:
+            self.settings.setValue(key, v[key])
         self.settings.sync()
+        directory = Path(v["folder"] or "results/v0.2") / str(uuid4())
+        self.worker = WorkflowWorker(action, v, mock, usb, w.adb, directory, plan)
+        if plan:
+            self.report, self.output = None, directory
+            self.attempts.setRowCount(0)
+            self.progress.setRange(0, plan.quick_count if action == "quick" else SAMPLES)
+            self.reset_counts()
+        self.worker.message.connect(self.add_log)
+        self.worker.update.connect(self.on_update)
+        self.worker.completed.connect(self.complete)
+        self.worker.ask.connect(self.ask)
+        self.worker.finished.connect(self.done)
+        self.status.setText("预检或仪表操作中")
+        self.started = monotonic()
+        self.clock.start()
+        w.set_busy(False)
+        self.worker.start()
 
-    def append(self, message):
-        line = datetime.now().isoformat(timespec="seconds") + " " + message
-        self.output.appendPlainText(line)
-        try:
-            path = Path("results/stage45/commands.log")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as out:
-                out.write(line + "\n")
-        except OSError as exc:
-            self.output.appendPlainText("日志保存失败: " + str(exc))
+    def adjust(self, step):
+        if self.current_power is None:
+            self.status.setText("请先设置或读取已核验功率")
+            return
+        self.fields["target"].setText(f"{self.current_power + step * int(self.step.currentText()):g}")
+        self.begin("set")
 
-    def begin(self, mode):
-        if self.worker is not None or self.window.worker is not None or (
-            self.window.debug_page.worker is not None or
-            self.window.gss_page.worker is not None or self.window.cmw_page.worker is not None):
-            return
-        device = self.window.serial.currentData()
-        if device is None:
-            self.append("FAIL: 请先选择在线 USB 手机")
-            return
-        v = {k: field.text().strip() for k, field in self.fields.items()}
-        v["version"] = self.version.currentText()
-        v["test_mode"] = self.test_mode.currentData()
-        v["startup_mode"] = self.startup_mode.currentData()
-        try:
-            plan = build_plan(mode, v)
-            required = ("gss_host", "scenario", "calibration", "plane")
-            if v["test_mode"] == "GNSS_LTE":
-                required += ("cmw_host",)
-            for key in required:
-                if not v[key]:
-                    raise ValueError(key + " 不能为空")
-            for key in (("gss_port", "cmw_port") if v["test_mode"] == "GNSS_LTE" else ("gss_port",)):
-                if not 1 <= int(v[key]) <= 65535:
-                    raise ValueError(key + " 端口无效")
-            calibration = GssCalibration(v["version"], float(v["measured"]),
-                                         float(v["reference_db"]), v["calibration"], v["plane"],
-                                         float(v["range_min"]), float(v["range_max"]))
-            if mode == "P4":
-                calibration.to_reference_db(-120)
-            else:
-                calibration.to_reference_db(-120)
-                calibration.to_reference_db(max(plan.minimum_dbm, -120-plan.maximum_levels+1))
-            if QMessageBox.question(self, "确认真实 RF 测试",
-                "确认已在屏蔽环境内、校准证据真实且覆盖扫描范围。"
-                + ("CMW500 LTE NAS 注册已人工核对。" if v["test_mode"] == "GNSS_LTE" else "")
-                + f"启动模式：{plan.startup_mode}；每轮观察时间：{plan.observation_s:g} s。"
-                + "开始后将控制真实 RF 仪表，是否继续？"
-                ) != QMessageBox.StandardButton.Yes:
-                return
-            usb = self.window.adb_monitor.claim(device)
-            directory = Path("results/stage45") / str(uuid4())
-            self.report_path = None
-            self.open_report.setEnabled(False)
-            self.worker = Stage45Worker(mode, v, usb, self.window.adb, directory)
-            self.worker.log.connect(self.append)
-            self.worker.ask.connect(self.ask)
-            self.worker.completed.connect(self.complete)
-            self.worker.finished.connect(self.done)
-            self.status.setText(mode + " 运行中；输出：" + str(directory))
-            self.window.set_busy(False)
-            self.worker.start()
-        except Exception as exc:
-            self.append("FAIL: " + str(exc))
+    def transfer(self):
+        if self.current_power is not None:
+            value = f"{self.current_power:g}"
+            self.fields["start"].setText(value)
+            self.settings.setValue("start", value)
 
     def ask(self, request):
-        prompt, event, output = request
-        value, ok = QInputDialog.getMultiLineText(self, "现场证据", prompt, "")
-        if ok and value.strip():
-            output["value"] = value.strip()
-        event.set()
+        power, plane, ready, reply = request
+        if not self.worker or self.worker.stop.is_set():
+            ready.set()
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("独立核验功率")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(f"目标 {quantity(power, 'dBm')} · 参考平面 {plane}", wrap=True))
+        form = QFormLayout()
+        actual, evidence = QLineEdit(), QLineEdit()
+        form.addRow("实测功率 (dBm)", actual)
+        form.addRow("证据编号", evidence)
+        layout.addLayout(form)
+        error = label("", "issue", True)
+        layout.addWidget(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
 
-    def stop(self):
-        if self.worker is not None:
-            self.worker.stop.set()
-            self.append("正在取消；等待 RF 安全停止确认")
+        def accept():
+            try:
+                measured = float(actual.text())
+                if not evidence.text().strip():
+                    raise ValueError
+            except ValueError:
+                error.setText("填写实测数值及证据编号")
+                return
+            reply.update(actual=measured, evidence=evidence.text().strip())
+            dialog.accept()
 
-    def show_report(self):
-        if self.report_path is not None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.report_path.resolve())))
+        def done(_):
+            ready.set()
+            self.dialog = None
+            dialog.deleteLater()
+
+        buttons.accepted.connect(accept)
+        buttons.rejected.connect(dialog.reject)
+        dialog.finished.connect(done)
+        self.dialog = dialog
+        dialog.show()
+
+    def add_log(self, level, message):
+        line = f"{datetime.now().isoformat(timespec='seconds')} {level} {message}"
+        self.logs.append((level, line))
+        if len(self.logs) > 4000:
+            self.logs.pop(0)
+        if not self.log_filter.currentIndex() or level == "ERROR":
+            self.log_view.appendPlainText(line)
+        if self.worker and self.worker.plan and self.worker.directory.exists():
+            try:
+                with (self.worker.directory / "commands.log").open("a", encoding="utf8") as stream:
+                    stream.write(line + "\n")
+            except OSError as exc:
+                self.log_view.appendPlainText(str(exc))
+
+    def render_logs(self, *_):
+        self.log_view.setPlainText("\n".join(line for level, line in self.logs
+                                            if not self.log_filter.currentIndex() or level == "ERROR"))
+
+    def reset_counts(self):
+        self.total = {"PASS": 0, "FAIL": 0, "INVALID": 0}
+        self.paint_counts()
+
+    def paint_counts(self):
+        p, f, i = (self.total[key] for key in ("PASS", "FAIL", "INVALID"))
+        rate = f"{p / (p + f):.1%}" if p + f else "—"
+        self.counts.setText(f"有效 {p + f} · PASS {p} · FAIL {f} · INVALID {i} · 成功率 {rate}")
+        self.progress.setValue(p + f + i if self.worker and self.worker.action == "quick" else p + f)
+
+    def on_update(self, kind, data):
+        if kind == "GSS":
+            self.gss_status.setText(f"{data['identity']} · 场景 {data['scenario']} · 状态 {data['state']}")
+        elif kind == "PHONE":
+            network = "蜂窝数据 · LTE 待人工确认" if data.get("cellular_default_network") else "蜂窝数据未验证"
+            self.phone_status.setText(f"{data.get('model', '手机')} · APP {data.get('app_version', '未知')} · {network}")
+        elif kind == "LEVEL":
+            self.reset_counts()
+        elif kind == "TRIAL":
+            self.status.setText(f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮")
+        elif kind == "POWER":
+            self.current_power = data["power_dbm"]
+            self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
+        elif kind == "ATTEMPT":
+            columns = ("number", "power_dbm", "ttff_s", "horizontal_error_m", "visible_satellites",
+                       "used_in_fix", "status", "reason", "utc")
+            row = self.attempts.rowCount()
+            self.attempts.insertRow(row)
+            for index, key in enumerate(columns):
+                value = reason_text(data.get(key)) if key == "reason" else quantity(data.get(key))
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.attempts.setItem(row, index, item)
+            self.attempts.scrollToBottom()
+            self.total[data["status"]] += 1
+            self.paint_counts()
+            if self.worker.action == "quick":
+                self.recent.setText(f"最近快速结果 {data['status']} · TTFF {quantity(data.get('ttff_s'), 's')}")
 
     def complete(self, result):
-        self.report_path = Path(result["report_html"]) if result.get("report_html") else None
-        self.open_report.setEnabled(self.report_path is not None and self.report_path.is_file())
-        self.status.setText("运行状态: " + result.get("status", "未知") +
-                            "；" + str(result.get("reason", result.get("verdict", ""))))
-        self.append("最终结果: " + str(result))
+        state = result["status"]
+        if state == "CHECKED":
+            self.established = result["ready"]
+            self.checked_device = self.worker.usb.device if self.established and self.worker.usb else None
+            self.status.setText("连接检查完成 · 等待人工确认" if self.established else "准备未就绪 · 查阅设备状态")
+        elif state == "POWER":
+            self.current_power = result["reading"]["actual_dbm"]
+            self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {result['reading']['source']}")
+            self.status.setText("功率操作完成 · 查看仪表当前 RF 状态")
+        elif state == "RF_STOPPED":
+            self.current_power = None
+            self.power_label.setText("RF 已停止")
+            self.status.setText("GSS7000 场景已停止并复位")
+        else:
+            self.report = result.get("report")
+            threshold = result.get("confirmed_threshold_dbm")
+            boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
+            verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
+            cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
+            self.status.setText(f"{state}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
+            if self.worker.action == "quick" and state == "FINISHED":
+                self.transfer()
+            if self.worker.plan:
+                self.power_label.setText(f"最近核验 {quantity(self.current_power, 'dBm')} · 任务已结束")
+
+    def stop(self):
+        if self.worker:
+            self.worker.cancel.set()
+            self.status.setText("正在安全停止")
+            if self.dialog:
+                self.dialog.reject()
 
     def done(self):
+        if self.dialog:
+            self.dialog.reject()
         worker, self.worker = self.worker, None
         worker.deleteLater()
-        self.window.adb_monitor.release()
-        self.window.update_usb(self.window.adb_monitor.snapshot)
-        self.window.set_busy(self.window.worker is not None)
+        self.clock.stop()
+        self.window.update_usb(self.window.adb_monitor.release())
+        self.window.set_busy(False)
         if self.window.closing:
             self.window.close()
 
+    @staticmethod
+    def open_path(path):
+        if path is not None and Path(path).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).resolve())))
+
     def refresh(self, busy):
-        running = self.worker is not None
-        self.p4.setEnabled(not busy and not running)
-        self.p5.setEnabled(not busy and not running)
-        self.cancel.setEnabled(running)
-        for edit in self.fields.values():
-            edit.setEnabled(not busy and not running)
-        self.version.setEnabled(not busy and not running)
-        self.test_mode.setEnabled(not busy and not running)
-        self.startup_mode.setEnabled(not busy and not running)
-        if not busy and not running:
-            self.update_mode()
+        ready = not busy and self.worker is None
+        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.confirmed,
+                       self.check_button, self.disconnect_button, self.rf_stop, self.formal, *self.quick_actions):
+            widget.setEnabled(ready)
+        self.stop_button.setEnabled(self.worker is not None)
+        self.open_report.setEnabled(self.report is not None)
+        self.open_folder.setEnabled(self.output is not None)

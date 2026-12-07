@@ -1,7 +1,7 @@
 # 手机—上位机通信协议 v1
 
 ## 传输
-一期 Android loopback TCP server :18765，Windows 经 adb forward tcp:18765 tcp:18765 连接；UTF-8 JSON Lines（每行一个 JSON）。二期保留同样应用层消息，改为 LTE IP TCP 传输，加入设备认证与加密。所有请求/事件含 protocol_version、run_id、attempt_id、message_id、seq、utc_timestamp、monotonic_ns（若适用）。
+一期 Android loopback TCP server :18765，Windows 经 adb forward tcp:18765 tcp:18765 连接；UTF-8 JSON Lines（每行一个 JSON）。手机 LTE 用于辅助信息。所有请求/事件含 protocol_version、run_id、attempt_id、message_id、seq、utc_timestamp、monotonic_ns（若适用）。
 
 ## 指令
 HELLO、GET_STATUS、CONFIGURE_RUN、PREPARE_ATTEMPT、START_ATTEMPT、STOP_ATTEMPT、STOP_RUN、FETCH_EVENTS、ACK、PING。控制命令按 message_id 幂等；重复命令不得重复启动定位。

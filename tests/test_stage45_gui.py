@@ -1,24 +1,70 @@
-import os
-from types import SimpleNamespace
+from time import monotonic, sleep
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings
 
-from desktop.stage45_gui import Stage45Page
+from desktop.adb import AdbSnapshot
+from desktop.app import MainWindow
+from test_app import app
 
 
-def test_stage45_page_has_real_hardware_fields(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    app = QApplication.instance() or QApplication([])
-    page = Stage45Page(SimpleNamespace())
+def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    window = MainWindow(tmp_path / "runs")
+    window.mode.setCurrentIndex(1)
+    page = window.stage45_page
+
+    def wait_for_worker():
+        limit = monotonic() + 12
+        while page.worker is not None and monotonic() < limit:
+            app.processEvents()
+            sleep(0.01)
+        assert page.worker is None
+
     try:
-        assert page.p4.text().startswith("开始 P4")
-        assert page.p5.text().startswith("开始 P5")
-        assert "gss_host" in page.fields
-        assert "cmw_host" in page.fields
-        assert "calibration" in page.fields
-        assert "reference_db" in page.fields
-        assert "range_min" in page.fields
-        assert page.cancel.isEnabled() is False
+        window.show()
+        assert window.tabs.currentWidget() is page
+        assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
+        assert not page.search_settings.isVisible() and not page.advanced.isVisible()
+        page.mode.setCurrentIndex(1)
+        assert page.search_settings.isVisible()
+        page.mode.setCurrentIndex(0)
+        page.fields["folder"].setText(str(tmp_path / "output"))
+        page.fields["target"].setText("-121")
+        page.count.setCurrentText("3")
+        page.begin("quick")
+        assert page.worker is not None
+        original = page.worker
+        assert not page.formal.isEnabled()
+        page.begin("fixed")
+        assert page.worker is original
+        wait_for_worker()
+        assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
+        assert page.fields["start"].text() == "-121"
+        report = page.report
+        assert report.is_file()
+        page.step.setCurrentText("5")
+        page.adjust(1)
+        wait_for_worker()
+        assert page.current_power == -116
+        page.adjust(-1)
+        wait_for_worker()
+        assert page.current_power == -121
+        page.start_formal()
+        wait_for_worker()
+        assert page.attempts.rowCount() == 20 and page.progress.value() == 20
+        assert report != page.report and report.is_file() and page.report.is_file()
+        page.settings.sync()
+        settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                             "GNSS-Sensitivity", "Workflow-v0.2")
+        assert settings.value("folder") == str(tmp_path / "output")
+        assert settings.value("start") == "-121"
     finally:
-        page.close()
+        page.stop()
+        wait_for_worker()
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)

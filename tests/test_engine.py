@@ -24,7 +24,7 @@ def run(ledger, faults=(), config=None, passing_through=-121):
     devices = mock_devices(config, Faults(faults), passing_through)
     result = TestEngine(ledger, run_id, *devices).execute()
     assert not devices[0].running or result["status"] == "PAUSED"
-    assert devices[2].active is None
+    assert devices[1].active is None
     return result, snapshot(ledger, run_id)
 
 
@@ -40,7 +40,6 @@ def test_mock_report_and_power_sweep(ledger):
     for detail in ("MOCK", "最后通过档", "运行摘要", "完整配置与设备证据", "report.csv", "report.json", "run.sqlite"):
         assert detail in report_html
     data = json.loads(html.with_suffix(".json").read_text(encoding="utf-8"))
-    assert data["run"]["evidence"]["lte"]["registered"] is True
     assert data["events"] and data["device_logs"]
     with html.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as file:
         rows = list(csv.DictReader(file))
@@ -80,7 +79,7 @@ def test_invalid_retry_and_replay(ledger, fault):
         assert any(log["operation"] == "reconnect" for log in report["device_logs"])
 
 
-@pytest.mark.parametrize("fault", ["gss_connect", "gss_set_power", "gss_readback", "lte_unregistered", "phone_connect"])
+@pytest.mark.parametrize("fault", ["gss_connect", "gss_set_power", "gss_readback", "phone_connect"])
 def test_unhealthy_device_never_counts_as_gnss_failure(ledger, fault):
     result, report = run(ledger, [fault])
     assert result["status"] == "PAUSED"
@@ -95,34 +94,11 @@ def test_retry_budget(ledger):
     assert report["levels"][0]["valid_count"] == 0
 
 
-def test_lte_drop_during_observation_invalidates_phone_timeout(ledger, monkeypatch):
-    config = RunConfig(-120, 1)
-    faults = Faults(["timeout"])
-    simulator, lte, phone = mock_devices(config, faults)
-    verify = lte.verify_lte_environment
-    checks = 0
-
-    def verify_lte():
-        nonlocal checks
-        checks += 1
-        if checks == 2:
-            faults.remaining["lte_unregistered"] = 1
-        return verify()
-
-    monkeypatch.setattr(lte, "verify_lte_environment", verify_lte)
-    run_id = ledger.create_run(config)
-    result = TestEngine(ledger, run_id, simulator, lte, phone).execute()
-    level = snapshot(ledger, run_id)["levels"][0]
-    assert result["status"] == "FINISHED"
-    assert level["attempts"][0]["status"] == "INVALID"
-    assert level["pass_count"] == 20
-
-
 def test_field_usb_loss_preserves_completed_attempts_and_requires_new_execution(ledger, monkeypatch):
     config = RunConfig(-120, 1, scenario_id="fixture", scenario_hash="fixture",
                        calibration_ref="fixture", scenario_signals="GPS L1", mock=False)
-    simulator, lte, phone = mock_devices(config)
-    simulator.mock = lte.mock = phone.mock = False
+    simulator, phone = mock_devices(config)
+    simulator.mock = phone.mock = False
     monkeypatch.setattr(simulator, "identify", lambda: {
         "model": "GSS7000", "software": "SimREPLAYplus", "version": "fixture",
         "min_power_dbm": -140, "max_power_dbm": -110,
@@ -155,7 +131,7 @@ def test_field_usb_loss_preserves_completed_attempts_and_requires_new_execution(
     monkeypatch.setattr(phone, "check_connection", usb.check)
     monkeypatch.setattr(phone, "send_command", disconnect_after_second_start)
     prepare = lambda *_: "fixture preparation"
-    result = TestEngine(ledger, run_id, simulator, lte, phone, prepare=prepare).execute()
+    result = TestEngine(ledger, run_id, simulator, phone, prepare=prepare).execute()
     level = snapshot(ledger, run_id)["levels"][0]
     assert result["status"] == "PAUSED" and "USB 通信异常" in result["reason"]
     assert [row["status"] for row in level["attempts"]] == ["PASS", "INVALID"]
@@ -167,7 +143,7 @@ def test_field_usb_loss_preserves_completed_attempts_and_requires_new_execution(
     assert ledger.run(run_id)["status"] == "PAUSED" and len(phone.started) == 2
     monkeypatch.setattr(phone, "check_connection", UsbRun(reconnected).check)
     monkeypatch.setattr(phone, "send_command", exchange)
-    result = TestEngine(ledger, run_id, simulator, lte, phone, prepare=prepare).execute(resume=True)
+    result = TestEngine(ledger, run_id, simulator, phone, prepare=prepare).execute(resume=True)
     assert result["status"] == "FINISHED"
     restored = snapshot(ledger, run_id)["levels"][0]
     assert restored["pass_count"] == 20 and restored["invalid_count"] == 1
@@ -192,8 +168,8 @@ def test_user_stop_and_resume_preserves_counts(ledger):
         if kind == "STATE" and data["state"] == "ATTEMPT_RUNNING" and recorded:
             stop.set()
 
-    simulator, lte, phone = mock_devices(config)
-    result = TestEngine(ledger, run_id, simulator, lte, phone, stop, notify).execute()
+    simulator, phone = mock_devices(config)
+    result = TestEngine(ledger, run_id, simulator, phone, stop, notify).execute()
     assert result["status"] == "STOPPED"
     assert len(phone.started) == 1
     assert not simulator.running
@@ -201,7 +177,7 @@ def test_user_stop_and_resume_preserves_counts(ledger):
     initial = snapshot(ledger, run_id)["levels"][0]["attempts"]
     assert [row["status"] for row in initial] == ["PASS", "INVALID"]
 
-    resumed = TestEngine(ledger, run_id, simulator, lte, phone).execute(resume=True)
+    resumed = TestEngine(ledger, run_id, simulator, phone).execute(resume=True)
     level = snapshot(ledger, run_id)["levels"][0]
     assert resumed["status"] == "FINISHED"
     assert level["pass_count"] == 20
@@ -211,14 +187,14 @@ def test_user_stop_and_resume_preserves_counts(ledger):
 def test_recover_after_host_interruption(ledger):
     config = RunConfig(-120, 1)
     run_id = ledger.create_run(config)
-    simulator, lte, phone = mock_devices(config)
+    simulator, phone = mock_devices(config)
     simulator.start()
     simulator.set_power(-120)
     level = ledger.level(run_id, -120)
     attempt = ledger.create_attempt(level["id"])
     ledger.state(run_id, "ATTEMPT_RUNNING")
     phone.active_run, phone.active = run_id, attempt
-    result = TestEngine(ledger, run_id, simulator, lte, phone).execute(resume=True)
+    result = TestEngine(ledger, run_id, simulator, phone).execute(resume=True)
     assert result["status"] == "FINISHED"
     details = snapshot(ledger, run_id)["levels"][0]
     assert details["invalid_count"] == 1
@@ -231,10 +207,10 @@ def test_resume_power_mismatch_is_paused(ledger):
     run_id = ledger.create_run(config)
     ledger.level(run_id, -120)
     ledger.state(run_id, "ATTEMPT_RUNNING")
-    simulator, lte, phone = mock_devices(config)
+    simulator, phone = mock_devices(config)
     simulator.start()
     simulator.set_power(-121)
-    result = TestEngine(ledger, run_id, simulator, lte, phone).execute(resume=True)
+    result = TestEngine(ledger, run_id, simulator, phone).execute(resume=True)
     assert result["status"] == "PAUSED"
     assert not phone.started
     assert not simulator.running

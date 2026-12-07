@@ -7,9 +7,9 @@ from geographiclib.geodesic import Geodesic
 from .core import DeviceError, LinkError
 from .protocol import envelope
 from .transports import PhoneTransport
-from .instruments import SimulatorAdapter, CellularAdapter
+from .instruments import SimulatorAdapter
 
-FAULTS = ("gss_connect", "gss_set_power", "gss_readback", "gss_stop", "lte_unregistered",
+FAULTS = ("gss_connect", "gss_set_power", "gss_readback", "gss_stop",
           "phone_connect", "phone_prepare", "phone_health", "no_satellite", "disconnect",
           "drop_ack", "hold_attempt", "late_fix", "position_error", "few_satellites", "timeout")
 
@@ -71,27 +71,6 @@ class MockSimulator(SimulatorAdapter):
             raise DeviceError("MOCK_GSS_STOP")
         self.running = False
         return {"running": False, "rf_off": True}
-
-
-class MockCellular(CellularAdapter):
-    mock = True
-
-    def __init__(self, faults):
-        self.faults = faults
-        self.evidence = None
-
-    def connect(self):
-        return {"control": "MOCK", "model": "Mock CMW500"}
-
-    def verify_lte_environment(self):
-        self.evidence = {"model": "Mock CMW500", "firmware": "1", "options": "MOCK",
-                         "registered": not self.faults.take("lte_unregistered"),
-                         "cell": "synthetic", "band": "synthetic", "dut": "synthetic",
-                         "evidence": "synthetic LTE registration"}
-        return self.evidence
-
-    def capture_evidence(self):
-        return self.evidence
 
 
 class MockPhone(PhoneTransport):
@@ -221,4 +200,50 @@ class MockPhone(PhoneTransport):
 
 def mock_devices(config, faults=None, passing_through=-121):
     faults = faults if faults is not None else Faults()
-    return MockSimulator(config, faults), MockCellular(faults), MockPhone(faults, passing_through)
+    return MockSimulator(config, faults), MockPhone(faults, passing_through)
+
+
+class WorkflowMock:
+    """Fixture for the same workflow runner used in the field."""
+    def __init__(self, stop, power):
+        self.stop, self.power = stop, power
+        self.power_evidence = None
+        self.phone = MockPhone(Faults())
+
+    @classmethod
+    def build(cls, stop, power):
+        fixture = cls(stop, power)
+        return fixture, fixture
+
+    def preflight(self):
+        return {"identity": "MOCK GSS7000", **self.phone.status()}
+
+    def start_scenario(self, _scenario):
+        self.stop.check()
+
+    def set_power_dbm(self, power):
+        self.power = power
+        self.power_evidence = None
+
+    def read_power_dbm(self):
+        return {"actual_dbm": self.power, "source": "MOCK"}
+
+    def verify_power_dbm(self, power):
+        self.power_evidence = self.read_power_dbm()
+        return self.power == power
+
+    def prepare(self, _mode):
+        self.stop.check()
+
+    def attempt(self, reference, observation_s):
+        self.phone._result("mock", str(uuid4()), {"power_dbm": self.power,
+                          "reference": reference, "observation_s": observation_s})
+        payload = dict(self.phone.events[-1]["payload"], visible_satellites=8)
+        self.phone.events.clear()
+        return payload
+
+    def stop_run(self):
+        return True
+
+    def safe_stop(self):
+        return True

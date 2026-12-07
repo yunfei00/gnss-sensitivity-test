@@ -1,59 +1,55 @@
 import pytest
+
 from desktop.core import DeviceError
 from desktop.gss_calibration import GssCalibration
-from desktop.stage45_instruments import GssCalibratedAdapter, CmwLteAdapter
+from desktop.stage45_instruments import GssCalibratedAdapter
 
 
-def calibration():
-    return GssCalibration("6.00.02", -120, 10.5, "meter-record", "DUT input", -125, -115)
-
-
-def test_gss_requires_independent_power_evidence(monkeypatch):
+def instrument(monkeypatch, *, version="6.00.02", remote=None, reading="-13",
+               external=lambda *_: (-121, "verified bench reading")):
     commands = []
-    def fake_run(host, port, tx, batch, expected, log):
-        commands.extend(batch)
-        return (expected if expected is not None else 5), ""
-    monkeypatch.setattr("desktop.stage45_instruments.run_operation", fake_run)
-    gss = GssCalibratedAdapter("127.0.0.1", calibration())
-    gss.start_scenario("scenario.scn")
-    gss.set_power_dbm(-121)
-    with pytest.raises(DeviceError, match="独立 RF"):
-        gss.verify_power_dbm(-121)
-    assert "POW_LEV,v1_a1,9.5" in " ".join(commands)
-    assert gss.safe_stop() is True
+    def execute(host, port, end, items, expected, log, **kwargs):
+        commands.extend(items)
+        if items == ["SC_NAME"]:
+            return 5, "loaded"
+        if items == ["*IDN?"]:
+            return 5, "fixture"
+        if items == [remote]:
+            return 5, reading
+        return expected or 5, ""
+    monkeypatch.setattr("desktop.stage45_instruments.run_operation", execute)
+    cal = GssCalibration(version, -120, -10, "evidence", "antenna", -150, -100)
+    return GssCalibratedAdapter("fixture", cal, confirm_power=external, power_query=remote), commands
 
 
-def test_gss_evidence_verified_once_per_level(monkeypatch):
-    states = [2, 5, 5, 5, 5]
-    def fake_run(host, port, tx, batch, expected, log):
-        if batch == ["NULL"]:
-            return states.pop(0), ""
-        return expected if expected is not None else 5, ""
-    monkeypatch.setattr("desktop.stage45_instruments.run_operation", fake_run)
-    calls = []
-    gss = GssCalibratedAdapter("127.0.0.1", calibration(),
-                              confirm_power=lambda value, c: calls.append(value) or "meter-001")
-    gss.start_scenario("scenario.scn")
-    gss.set_power_dbm(-120)
-    assert gss.verify_power_dbm(-120)
-    assert gss.verify_power_dbm(-120)
-    assert calls == [-120]
+def test_manually_loaded_scenario_never_reloaded_and_v6_uses_external_reading(monkeypatch):
+    adapter, commands = instrument(monkeypatch)
+    adapter.start_scenario("loaded")
+    adapter.set_power_dbm(-121)
+    assert adapter.verify_power_dbm(-121)
+    assert adapter.power_evidence["source"] == "MANUAL_INDEPENDENT_CHECK"
+    assert any("POW_LEV,v1_a1,-11" in cmd for cmd in commands)
+    assert not any(cmd.startswith("SC,") for cmd in commands)
+    assert adapter.safe_stop()
+    assert commands[-1] == "-,EN,1"
 
 
-def test_cmw_does_not_turn_off_preexisting_cell(monkeypatch):
-    class Fake:
-        def __init__(self, host, port, emit): pass
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def check(self): pass
-        def read(self, cmd): return "Rohde,CMW500,123"
-        def cell(self): return "ON"
-        def wait_connected(self): return "CONN"
-        def rrc(self): return "CONN"
-        def switch(self, value): raise AssertionError("must not alter already-on cell")
-    monkeypatch.setattr("desktop.stage45_instruments.CmwSession", Fake)
-    cmw = CmwLteAdapter("127.0.0.1")
-    cmw.preflight()
-    cmw.establish_lte()
-    assert cmw.rrc_connected()
-    assert cmw.safe_stop()
+def test_remote_readback_is_calibrated_and_mismatch_rejected(monkeypatch):
+    adapter, _ = instrument(monkeypatch, version="10.02.00", remote="approved-query")
+    adapter.start_scenario("loaded")
+    assert adapter.read_power_dbm()["actual_dbm"] == -123
+    adapter.set_power_dbm(-121)
+    with pytest.raises(DeviceError, match="读回不匹配"):
+        adapter.verify_power_dbm(-121)
+
+
+def test_wrong_scenario_cannot_be_started(monkeypatch):
+    adapter, commands = instrument(monkeypatch)
+    with pytest.raises(DeviceError, match="不一致"):
+        adapter.start_scenario("other")
+    assert "RU" not in commands and adapter.safe_stop()
+
+
+def test_v6_rejects_unusable_power_query(monkeypatch):
+    with pytest.raises(DeviceError):
+        instrument(monkeypatch, remote="unsupported")

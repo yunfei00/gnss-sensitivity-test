@@ -1,60 +1,33 @@
-# GNSS Sensitivity Test
+# GNSS 灵敏度自动化测试工具
 
-Windows + Root Android + Spirent GSS7000 (SimREPLAYplus) + R&S CMW500 自动化 GNSS 接收灵敏度测试系统。
+v0.2.0 候选版。Windows 控制 GSS7000（SimREPLAYplus），通过 USB ADB 接收 Android GNSS 遥测。手机使用真实 SIM/LTE 获取辅助信息。场景为静态，GSS7000 手动加载最新真实星历，并由操作员核对仅启用 8 颗 GPS 卫星。
 
-## 项目阶段
-- **一期 v1.0**：CMW500 建立 LTE 主频测试小区，GSS7000 提供静态 GNSS 场景；Windows 通过屏蔽箱 USB 滤波穿墙接口与手机 ADB 通信，实现完整自动化闭环。
-- **二期 v2.0**：保留两台仪器和全部测试算法，仅将手机数据通道替换为 CMW500 LTE 用户面 IP/TCP 通道；需现场验证 CMW500 选件和路由能力。
-- **重要**：一期 USB 是工程过渡方案，灵敏度正式结论必须评估 USB 影响；LTE 自身也可能影响 GNSS，二期同样需对照验证。
+1. **准备**：在仪表原厂界面加载星历和静态场景。核对场景时间、有效期、WGS84 真值、GPS 8 星、屏蔽环境和真实 SIM/LTE。在软件连接检查后填写人工证据。
+2. **快速定位临界区域**：调节功率，使用 1、3 或 5 次冷启动试验。将最近核验功率带入正式测试。
+3. **正式测试**：默认固定功率，也可从指定功率以 1 dB 双向搜索。每档保留完整的 20 个有效样本，至少 19 次 PASS。
 
-## 设备与连接
-Windows —LAN→ GSS7000/SimREPLAYplus；Windows —LAN→ CMW500（如有远控）；Windows —USB→ 屏蔽箱滤波穿墙接口 → Root Android 手机。GSS7000 GNSS RF 与 CMW500 LTE RF 分别经合规射频路径进入屏蔽箱。CMW500 **一期即参与 LTE 网络环境**，但一期定位数据不通过 CMW500 上传。
-
-## 默认测试规则
-- 初始功率 **-120 dBm**，每通过一档降低 **1 dB**；功率定义、校准平面、线损和硬件范围必须现场确认。
-- 每档 **20 次有效试验**，成功数 **≥19** 判 PASS；不满足则停止，下探前最后通过档为灵敏度阈值。初始档不通过则报告“未在起始档通过”，不可编造阈值。
-- 单次 PASS：TTFF ≤ **20.3 s**、首次有效定位水平误差 ≤ **101.3 m**、参与解算卫星数 ≥ **4**；必须有新鲜 GPS_PROVIDER GNSS fix。
-- 设备控制失败、缺少可靠卫星数、断链等标记 **INVALID**，不算 GNSS FAIL，不占 20 次有效样本；有限重试，超限安全停止。
-- 首次 fix 与卫星状态必须按单调时间戳关联；不能将 Android reported accuracy 当作与参考坐标的实际误差。
-- 观测超时建议初值 **30 s**（可配置），晚于 20.3 s 的 fix 仍判 TTFF FAIL。
-
-## 文档导航
-- [P0–P5 安装、运行、报告和现场交接](docs/phase-one.md)
-- [需求与范围](docs/requirements.md)
-- [系统架构](docs/architecture.md)
-- [设备连接与安全](docs/hardware.md)
-- [测试算法与状态机](docs/test-procedure.md)
-- [Android 采集规范](docs/android.md)
-- [通信协议](docs/protocol.md)
-- [仪器集成](docs/instruments.md)
-- [数据、报告和验收](docs/acceptance.md)
-- [开发计划](docs/development-plan.md)
-- [Codex 开发约束](AGENTS.md)
-
-## 开发原则
-Mock 与真实仪器驱动分离；未经确认的 SimREPLAYplus/CMW500 命令不得伪造为已验证；默认模拟模式不能冒充真实硬件测试。公开仓库不得包含设备密码、真实客户数据、商业手册原文或内网信息。
-
-## 无仪器快速验证
+## 启动与验证
 
 ```powershell
 uv sync --locked
 uv run --locked pytest -q
-uv run --locked python -m desktop --mock
 uv run --locked python -m desktop
+uv run --locked python -m desktop --workflow-mock search --output results/mock-v020
 ```
 
-Mock 默认跑完 3 档并在 `results/mock` 写入 SQLite、CSV、JSON、HTML。真机流程通过 USB ADB 连手机，SimREPLAYplus 与 CMW500 状态通过现场操作和证据确认。
+在工作台切到 MOCK 可无仪表试跑。正式结果和快速结果独立保存在各自任务目录，包含 `task.json`、`report.html`、`report.csv` 与可用的设备审计。
 
-Windows 操作台包括运行监控、测试配置、历史与报告三个页面。运行时查看功率、TTFF、误差、解算卫星和档位进度。现场操作在表单中填写仪器读值与证据。Android APP 提供采集监控和设备诊断，基础采集使用系统定位权限。
+## 构建与安装
 
-## USB 设备与 Android 调试 APK
+- Windows 候选 EXE 由 GitHub Actions 生成，文件名含桌面版本。正式发布从指定 Git Tag 构建 Windows x64 单文件 EXE，窗口和文件属性与 Tag 一致。使用 USB 仍需本机 ADB（PATH 或 `GNSS_ADB`）。
+- Android APK 版本独立，当前保留 0.1.0，使用原有 USB JSONL v1。本地运行 `.\android\build-debug.ps1`，或从 CI 下载 `android-debug`，再用 `adb -s SERIAL install -r app-debug.apk` 安装。覆盖安装要求签名一致。
+- 正式发布前须完成真实设备验收并确认打包与签名策略。
 
-现场模式从「ADB USB 设备」下拉框选择已授权、在线的 USB 手机。程序启动时扫描，后台每 10 秒刷新一次，并监听插拔事件。开始后锁定设备。当前手机掉线时，中断轮次记为 INVALID，重连后选择原手机和历史运行再点击「恢复选中运行」。
+## 文档
 
-在 Windows 仓库根目录运行 `.\android\build-debug.ps1`，或在 [GitHub Actions](https://github.com/yunfei00/gnss-sensitivity-test/actions/workflows/ci.yml?query=branch%3Acodex%2Fphase-1) 选择成功运行，从 **Artifacts → android-debug** 下载 `app-debug.apk`。这是调试签名安装包。构建环境、ADB 版本和安装步骤见 [一期使用说明](docs/phase-one.md)。
-
-## 版本发布与安装包
-
-Git Tag `vMAJOR.MINOR.PATCH` 表示上位机发布版本。Release workflow 从该 tag 对应的源码构建 Windows x64 单文件 EXE，文件名、窗口标题及 Windows 文件属性使用 tag 的版本；无需 Python 环境，USB 通信仍需要本机 ADB（PATH 或 GNSS_ADB）。Android APK 的版本独立取自 android/app/build.gradle.kts 的 versionName/versionCode，不随桌面 tag 自动递增。目前 APK 为 debug 签名，仅供实验室测试，不保证不同 CI 构建可覆盖安装；长期复用同一 APK、稳定签名及独立 Android 发布策略待确认。
-
-已有 tag 无需删除重打。Actions → Package and publish release → Run workflow，选择 main 并填写已有 tag 即可补齐缺失的 Release assets；不覆盖已有同名文件。首次合入发布 workflow 会自动补建 v0.1.0。发布不代表实机验收。
+- [测试工作台与现场操作](docs/phase-one.md)
+- [流程图与判定规则](docs/test-procedure.md)
+- [当前状态及验收边界](docs/STATUS.md)
+- [GSS7000 接口与校准](docs/instruments.md)
+- [真机验收清单](docs/stage-45-field-checklist.md)
+- [Android 与通信协议](docs/android.md)、[USB JSONL](docs/protocol.md)

@@ -1,42 +1,78 @@
-"""P4 fixed-power 20-attempt orchestration. No synthetic verdicts or power scan.
-
-Hardware adapters are injected; no RF command is issued until preflight succeeds.
-"""
-from dataclasses import dataclass
+"""Shared preparation and attempt loop for rapid, fixed and search workflows."""
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
+from time import monotonic
+from uuid import uuid4
 import json
 import math
-from uuid import uuid4
 
-from .core import DeviceError, UserStop, evaluate, SAMPLES, PASS_COUNT
+from . import __version__
+from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserStop, evaluate
+from .stage5_sweep import next_power
 
 
 @dataclass(frozen=True)
-class FixedPowerPlan:
+class TestPlan:
+    __test__ = False
     power_dbm: float
     reference_lat: float
     reference_lon: float
     scenario_id: str
     calibration_ref: str
-    startup_mode: str = "HOT"
-    observation_s: float = 30.0
-    max_invalid_retries: int = 2
+    mode: str = "fixed"
+    minimum_dbm: int = -140
+    maximum_dbm: int = -110
+    maximum_levels: int = 25
+    quick_count: int = 1
+    observation_s: float = 30
+    settle_s: float = 2
+    consecutive_invalid: int = 3
+    maximum_invalid: int = 8
+    task_timeout_s: float = 7200
+    mock: bool = False
 
     def __post_init__(self):
-        if not math.isfinite(self.power_dbm) or not -200 <= self.power_dbm <= 50:
-            raise ValueError("固定功率无效")
-        if not -90 <= self.reference_lat <= 90 or not -180 <= self.reference_lon <= 180:
-            raise ValueError("参考坐标无效")
-        if not self.scenario_id.strip() or not self.calibration_ref.strip():
-            raise ValueError("必须提供真实场景和校准依据")
-        if self.startup_mode not in ("HOT", "WARM", "COLD", "AGPS"):
-            raise ValueError("启动模式无效")
-        if not 20.3 <= self.observation_s <= 300:
-            raise ValueError("观察时间无效")
-        if not 0 <= self.max_invalid_retries <= 10:
-            raise ValueError("无效重试次数无效")
+        numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
+        if not all(math.isfinite(value) for value in numbers):
+            raise ValueError("功率和时间必须为有限值")
+        if self.mode not in {"quick", "fixed", "search"} or self.quick_count not in (1, 3, 5):
+            raise ValueError("测试模式或快速测试次数无效")
+        if self.mode == "search":
+            if not float(self.power_dbm).is_integer() or not self.minimum_dbm <= self.power_dbm <= self.maximum_dbm:
+                raise ValueError("自动搜索须从范围内的整数 dBm 开始")
+            if not 1 <= self.maximum_levels <= 200:
+                raise ValueError("最大搜索档数须在 1 到 200 之间")
+        if not 1 <= self.consecutive_invalid <= self.maximum_invalid or not 1 <= self.task_timeout_s or not 0 <= self.settle_s <= 300:
+            raise ValueError("时间或 INVALID 限制无效")
+        self.evaluation_config()
+
+    def evaluation_config(self):
+        return RunConfig(-200, 1, scenario_id=self.scenario_id, scenario_hash=self.scenario_id,
+                         reference_lat=self.reference_lat, reference_lon=self.reference_lon,
+                         calibration_ref=self.calibration_ref, startup_mode="COLD",
+                         observation_s=self.observation_s, scenario_signals="8 GPS",
+                         power_definition="calibrated DUT reference plane dBm", mock=self.mock)
+
+
+class TaskStop:
+    def __init__(self, event, timeout):
+        self.event = event
+        self.deadline = monotonic() + timeout
+
+    def is_set(self):
+        return self.event.is_set() or monotonic() >= self.deadline
+
+    def check(self):
+        if self.event.is_set():
+            raise UserStop("USER_STOP")
+        if monotonic() >= self.deadline:
+            raise UserStop("TASK_TIMEOUT")
+
+    def wait(self, seconds):
+        self.event.wait(max(0, min(seconds, self.deadline - monotonic())))
+        return self.is_set()
 
 
 def _now():
@@ -44,124 +80,168 @@ def _now():
 
 
 def _persist(path, record):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    temp.replace(path)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(path)
 
 
-def run_fixed_power(plan, cmw, gss, phone, output, stop=None, notify=None):
-    """Run against verified adapters.
-
-    cmw: optional; None means GNSS_ONLY and skips all LTE operations.
-         Otherwise preflight(), establish_lte(), rrc_connected(), safe_stop()
-    gss: preflight(), start_scenario(scenario_id), set_power_dbm(dbm),
-         verify_power_dbm(dbm), safe_stop()
-    phone: preflight(), prepare(mode), attempt(reference, observation_s),
-           stop_run(). attempt returns *raw* Android telemetry payload for
-           core.evaluate; it must not supply a precomputed PASS verdict.
-    """
-    stop = stop or Event()
-    notify = notify or (lambda event, data: None)
-    output = Path(output)
-    if output.exists():
-        raise FileExistsError("拒绝覆盖已有测试结果")
-    run_id = str(uuid4())
-    record = {"run_id": run_id, "phase": "P4", "mode": "REAL_HARDWARE",
-              "started_utc": _now(), "plan": vars(plan).copy(),
-              "status": "RUNNING", "test_mode": "GNSS_ONLY" if cmw is None else "GNSS_LTE",
-              "attempts": [], "valid": 0, "passed": 0}
-    _persist(output, record)
-    touched = []
+def _attempt(config, power, gss, phone, stop):
+    """Return the verdict, raw telemetry and any fault requiring immediate stop."""
+    raw = None
+    gss_operation = True
     try:
-        for name, device in (("CMW500", cmw), ("GSS7000", gss), ("USB", phone)):
-            if device is None:
-                continue
-            if stop.is_set():
-                raise UserStop("USER_STOP")
-            if name == "USB":
-                touched.append(("phone", phone))  # USB preflight may already own a live session.
-            device.preflight()
-            notify("PREFLIGHT", {"device": name})
-        if cmw is not None:
-            touched.append(("cmw", cmw))
-            cmw.establish_lte()
-            if not cmw.rrc_connected():
-                raise DeviceError("LTE RRC 未连接")
-        touched.append(("gss", gss))
+        stop.check()
+        if not gss.verify_power_dbm(power):
+            raise DeviceError("本轮采集前功率未核验")
+        gss_operation = False
+        phone.prepare("COLD")
+        stop.check()
+        raw = phone.attempt(config.reference, config.observation_s)
+        stop.check()
+        gss_operation = True
+        if not gss.verify_power_dbm(power):
+            raise DeviceError("本轮采集后场景或功率异常")
+        gss_operation = False
+        if not isinstance(raw, dict):
+            raise DeviceError("手机未返回有效的原始遥测")
+        try:
+            json.dumps(raw, allow_nan=False)
+        except (ValueError, TypeError) as exc:
+            raw = None
+            raise DeviceError("手机原始遥测无法归档") from exc
+        return evaluate(config, raw), raw, None
+    except (DeviceError, OSError, ValueError, TypeError, UserStop) as exc:
+        fatal = exc if gss_operation or isinstance(exc, (LinkError, OSError, UserStop)) else None
+        return {"status": "INVALID", "reason": str(exc)}, raw, fatal
+
+
+def _statistics(level):
+    for prefix, key in (("ttff", "ttff_s"), ("error", "horizontal_error_m")):
+        values = [item[key] for item in level["attempts"]
+                  if item["status"] in {"PASS", "FAIL"} and item.get(key) is not None]
+        if values:
+            level[prefix + "_statistics"] = {
+                "min": min(values), "max": max(values), "mean": sum(values) / len(values),
+            }
+    level["success_rate"] = level["passed"] / level["valid"] if level["valid"] else None
+
+
+def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None):
+    """Each trial is journaled before progressing, including interrupted attempts."""
+    stop = stop if isinstance(stop, TaskStop) else TaskStop(stop or Event(), plan.task_timeout_s)
+    notify = notify or (lambda *_: None)
+    directory = Path(directory)
+    if directory.exists() and any(directory.iterdir()):
+        raise FileExistsError("任务目录非空，禁止覆盖原始记录")
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "task.json"
+    record = {"run_id": str(uuid4()), "started_utc": _now(), "software_version": __version__,
+              "mode": plan.mode, "mock": plan.mock, "status": "RUNNING", "plan": asdict(plan),
+              "environment": evidence or {}, "levels": [], "confirmed_threshold_dbm": None}
+    config = plan.evaluation_config()
+    _persist(path, record)
+    gss_touched = phone_touched = False
+    power = plan.power_dbm
+    try:
+        stop.check()
+        record["instrument"] = gss.preflight()
+        stop.check()
+        phone_touched = True
+        record["phone"] = phone.preflight()
+        _persist(path, record)
+        stop.check()
+        gss_touched = True
         gss.start_scenario(plan.scenario_id)
-        gss.set_power_dbm(plan.power_dbm)
-        if gss.verify_power_dbm(plan.power_dbm) is not True:
-            raise DeviceError("GNSS 固定功率未核验；禁止生成正式结果")
-        # evaluate expects the same real-data contract as the existing engine.
-        from .core import RunConfig
-        config = RunConfig(min_power_dbm=-200, max_levels=1,
-                           scenario_id=plan.scenario_id, scenario_hash="field-verified",
-                           calibration_ref=plan.calibration_ref,
-                           reference_lat=plan.reference_lat,
-                           reference_lon=plan.reference_lon,
-                           startup_mode=plan.startup_mode, observation_s=plan.observation_s,
-                           power_definition="calibrated RF output dBm",
-                           scenario_signals="field GNSS", mock=False)
-        invalid = 0
-        while record["valid"] < SAMPLES:
-            if stop.is_set():
-                raise UserStop("USER_STOP")
-            if cmw is not None and not cmw.rrc_connected():
-                raise DeviceError("LTE RRC 连接丢失")
-            if gss.verify_power_dbm(plan.power_dbm) is not True:
-                raise DeviceError("本轮开始前 GNSS 功率未核验")
-            notify("ATTEMPT_PREPARE", {"number": len(record["attempts"]) + 1,
-                                       "startup_mode": plan.startup_mode})
-            phone.prepare(plan.startup_mode)
-            if stop.is_set():
-                raise UserStop("USER_STOP")
-            if (cmw is not None and not cmw.rrc_connected()) or gss.verify_power_dbm(plan.power_dbm) is not True:
-                raise DeviceError("准备后 LTE（若启用）或 GNSS 功率状态未核验")
-            notify("ATTEMPT_RUNNING", {"number": len(record["attempts"]) + 1,
-                                       "observation_s": plan.observation_s})
-            payload = phone.attempt(config.reference, plan.observation_s)
-            if not isinstance(payload, dict):
-                raise DeviceError("手机未返回有效原始遥测")
-            if stop.is_set():
-                raise UserStop("USER_STOP")
-            if (cmw is not None and not cmw.rrc_connected()) or gss.verify_power_dbm(plan.power_dbm) is not True:
-                raise DeviceError("采集后 LTE（若启用）或 GNSS 功率状态变化，不能计入有效试验")
-            verdict = evaluate(config, payload)
-            item = {"number": len(record["attempts"]) + 1, "utc": _now(), **verdict}
-            record["attempts"].append(item)
-            if verdict["status"] == "INVALID":
-                invalid += 1
-                if invalid > plan.max_invalid_retries:
-                    raise DeviceError("INVALID 超过允许重试次数")
-            else:
-                invalid = 0
-                record["valid"] += 1
-                record["passed"] += int(verdict["status"] == "PASS")
-            _persist(output, record)
-            notify("ATTEMPT", item)
-        record["success_rate"] = record["passed"] / SAMPLES
+        completed = {}
+        while power is not None:
+            stop.check()
+            level = {"power_dbm": power, "status": "RUNNING", "valid": 0,
+                     "passed": 0, "failed": 0, "invalid": 0, "attempts": []}
+            record["levels"].append(level)
+            _persist(path, record)
+            notify("LEVEL", level.copy())
+            try:
+                gss.set_power_dbm(power)
+                stop.wait(plan.settle_s)
+                stop.check()
+                verified = gss.verify_power_dbm(power)
+                if verified is not True:
+                    raise DeviceError("设定功率未核验")
+                level["power_evidence"] = getattr(gss, "power_evidence", None)
+                notify("POWER", {"power_dbm": power, "evidence": level["power_evidence"]})
+            except (DeviceError, OSError, ValueError, UserStop) as exc:
+                item = {"number": 1, "utc": _now(), "power_dbm": power, "elapsed_s": 0,
+                        "status": "INVALID", "reason": str(exc)}
+                level["attempts"].append(item)
+                level["invalid"] += 1
+                _persist(path, record)
+                notify("ATTEMPT", item)
+                raise
+            consecutive = 0
+            while (len(level["attempts"]) < plan.quick_count if plan.mode == "quick" else level["valid"] < SAMPLES):
+                stop.check()
+                started = monotonic()
+                number = len(level["attempts"]) + 1
+                notify("TRIAL", {"power_dbm": power, "number": number})
+                verdict, raw, fault = _attempt(config, power, gss, phone, stop)
+                item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
+                        "elapsed_s": round(monotonic() - started, 3), "raw": raw,
+                        "visible_satellites": raw.get("visible_satellites") if isinstance(raw, dict) else None}
+                level["attempts"].append(item)
+                if verdict["status"] == "INVALID":
+                    consecutive += 1
+                    level["invalid"] += 1
+                else:
+                    consecutive = 0
+                    level["valid"] += 1
+                    level["passed"] += int(verdict["status"] == "PASS")
+                    level["failed"] += int(verdict["status"] == "FAIL")
+                _statistics(level)
+                _persist(path, record)
+                notify("ATTEMPT", item)
+                if fault is not None:
+                    raise fault
+                if consecutive >= plan.consecutive_invalid or level["invalid"] >= plan.maximum_invalid:
+                    raise DeviceError("INVALID_LIMIT")
+            level["status"] = "FINISHED"
+            if plan.mode != "quick":
+                level["verdict"] = "PASS" if level["passed"] >= PASS_COUNT else "FAIL"
+                completed[power] = level["verdict"]
+            _persist(path, record)
+            if plan.mode != "search":
+                record["reason"] = "QUICK_COMPLETE" if plan.mode == "quick" else "FIXED_COMPLETE"
+                break
+            power, reason = next_power(completed, power, plan.minimum_dbm, plan.maximum_dbm, plan.maximum_levels)
+            record["reason"] = reason
+        passes = [power for power, verdict in completed.items() if verdict == "PASS"]
+        record["weakest_tested_pass_dbm"] = min(passes, default=None)
+        if record.get("reason") == "ADJACENT_BOUNDARY":
+            record["confirmed_threshold_dbm"] = record["weakest_tested_pass_dbm"]
+        if plan.mode == "fixed":
+            record["verdict"] = record["levels"][0]["verdict"]
         record["status"] = "FINISHED"
-        record["verdict"] = "PASS" if record["passed"] >= PASS_COUNT else "FAIL"
-    except (Exception, UserStop) as exc:
-        record["status"] = "STOPPED" if isinstance(exc, UserStop) else "PAUSED"
-        record["reason"] = str(exc)
+    except Exception as exc:
+        reason = "TASK_TIMEOUT" if isinstance(exc, UserStop) and not stop.event.is_set() and stop.is_set() else str(exc)
+        record["status"] = "STOPPED" if isinstance(exc, UserStop) and reason == "USER_STOP" else "PAUSED"
+        record["reason"] = reason
+        if record["levels"] and record["levels"][-1]["status"] == "RUNNING":
+            record["levels"][-1]["status"] = record["status"]
     finally:
         issues = []
-        for name, device in reversed(touched):
+        for name, touched, cleanup in (("phone", phone_touched, phone.stop_run),
+                                       ("GSS7000", gss_touched, gss.safe_stop)):
+            if not touched:
+                continue
             try:
-                confirmed = device.stop_run() if name == "phone" else device.safe_stop()
-                if confirmed is not True:
+                if cleanup() is not True:
                     raise DeviceError("安全停止未确认")
             except Exception as exc:
-                issues.append(name + ": " + str(exc))
+                issues.append(f"{name}: {exc}")
         if issues:
             record["status"] = "PAUSED"
-            record.pop("verdict", None)
             record["shutdown_issues"] = issues
-        if record["status"] != "FINISHED":
             record.pop("verdict", None)
+            record["confirmed_threshold_dbm"] = None
         record["finished_utc"] = _now()
-        _persist(output, record)
-        notify("DONE", record)
+        _persist(path, record)
     return record

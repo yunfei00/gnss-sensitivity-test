@@ -18,12 +18,11 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QHBoxLa
 from . import __version__
 from .usb_debug import UsbDebugPage
 from .gss_debug import GssDebugPage
-from .cmw_debug import CmwDebugPage
 from .stage45_gui import Stage45Page
 from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .core import SAMPLES, DeviceError, LinkError, RunConfig, UserStop
 from .engine import TestEngine
-from .instruments import Cmw500Manual, SimReplayPlusManual
+from .instruments import SimReplayPlusManual
 from .mock import Faults, mock_devices
 from .presentation import quantity, reason_text, state_text
 from .reports import export
@@ -130,7 +129,7 @@ class RunWorker(QThread):
                     if not resume:
                         store.evidence(self.run_id, usb_serial=serial)
                     devices = (SimReplayPlusManual(self.confirmation),
-                               Cmw500Manual(self.confirmation), AdbTransport(self.usb, self.adb))
+                               AdbTransport(self.usb, self.adb))
 
                 def notify(kind, payload):
                     if self.usb is not None and kind == "PHONE":
@@ -206,8 +205,9 @@ class MainWindow(QMainWindow):
         toolbar = QHBoxLayout()
         self.mode = QComboBox()
         self.mode.addItem("现场 · USB ADB")
+        self.mode.addItem("MOCK · 合成环境")
         self.mode.setAccessibleName("测试模式")
-        self.mode.hide()
+        toolbar.addWidget(self.mode)
         self.serial = QComboBox()
         self.serial.setPlaceholderText("正在扫描 USB 设备…")
         self.serial.setAccessibleName("ADB USB 设备")
@@ -235,8 +235,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.debug_page, "设备调试")
         self.gss_page = GssDebugPage(self)
         self.tabs.addTab(self.gss_page, "GSS7000 调试")
-        self.cmw_page = CmwDebugPage(self)
-        self.tabs.addTab(self.cmw_page, "CMW500 调试")
+        self.tabs.setCurrentWidget(self.stage45_page)
 
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.serial.currentIndexChanged.connect(lambda: self.set_busy(self.worker is not None))
@@ -317,7 +316,7 @@ class MainWindow(QMainWindow):
 
     def build_stage45(self):
         self.stage45_page = Stage45Page(self)
-        self.tabs.addTab(self.stage45_page, "P4 / P5 联合测试")
+        self.tabs.addTab(self.stage45_page, "测试工作台")
 
     def build_history(self):
         page = QWidget()
@@ -358,7 +357,7 @@ class MainWindow(QMainWindow):
         self.banner.style().polish(self.banner)
 
     def change_mode(self, *_):
-        mock = False
+        mock = self.mode.currentIndex() == 1
         if self.mock_mode is not None:
             self.drafts[self.mock_mode] = self.configuration.draft()
         defaults = asdict(RunConfig(-122, 3))
@@ -368,6 +367,7 @@ class MainWindow(QMainWindow):
                 defaults[key] = None
         self.configuration.set_values(self.drafts.get(mock, defaults))
         self.mock_mode = mock
+        self.stage45_page.invalidate()
         self.fault_group.setVisible(mock)
         self.config_issue.clear()
         self.show_mode(mock)
@@ -387,6 +387,13 @@ class MainWindow(QMainWindow):
         self.usb_status.setToolTip(f"ADB: {shutil.which(self.adb) or self.adb}\n{snapshot.diagnostic}")
         if hasattr(self, 'debug_page') and self.debug_page.worker is not None:
             self.usb_status.setText(snapshot.description)
+            return
+        if self.stage45_page.worker is not None:
+            usb = self.stage45_page.worker.usb
+            if usb is not None and usb.lost.is_set():
+                self.usb_status.setText(usb.reason)
+                if self.stage45_page.dialog is not None:
+                    self.stage45_page.dialog.reject()
             return
         if self.worker is not None:
             self.usb_status.show()
@@ -424,37 +431,28 @@ class MainWindow(QMainWindow):
         self.set_busy(False)
 
     def resume_allowed(self, run):
-        if run["status"] == "FINISHED":
-            return False
-        if run["config"]["mock"]:
-            return False
-        selected = self.serial.currentData()
-        recorded = run["evidence"].get("usb_serial")
-        return selected is not None and (not recorded or selected.serial == recorded)
+        return run["config"]["mock"] and run["status"] != "FINISHED"
 
     def set_busy(self, busy):
-        for widget in (self.mode, self.configuration, self.history, self.faults):
-            widget.setEnabled(not busy)
         selection = self.selected()
         real_history = selection is not None and not selection[1]["config"]["mock"]
         debugging = hasattr(self, 'debug_page') and self.debug_page.worker is not None
         gss_busy = hasattr(self, 'gss_page') and self.gss_page.worker is not None
-        cmw_busy = hasattr(self, 'cmw_page') and self.cmw_page.worker is not None
         stage45_busy = hasattr(self, "stage45_page") and self.stage45_page.worker is not None
-        self.serial.setEnabled(not busy and not debugging and not gss_busy and not cmw_busy and not stage45_busy and (not self.mock_mode or real_history or (hasattr(self, 'debug_page') and self.tabs.currentWidget() is self.debug_page)) and self.serial.count() > 0)
+        self.serial.setEnabled(not busy and not debugging and not gss_busy and not stage45_busy and (not self.mock_mode or real_history or (hasattr(self, 'debug_page') and self.tabs.currentWidget() is self.debug_page)) and self.serial.count() > 0)
         if hasattr(self, 'debug_page'):
-            self.debug_page.refresh(busy or gss_busy or cmw_busy or stage45_busy)
+            self.debug_page.refresh(busy or gss_busy or stage45_busy)
         if hasattr(self, 'gss_page'):
-            self.gss_page.refresh(busy or debugging or cmw_busy or stage45_busy)
-        if hasattr(self, 'cmw_page'):
-            self.cmw_page.refresh(busy or debugging or gss_busy or stage45_busy)
+            self.gss_page.refresh(busy or debugging or stage45_busy)
         if hasattr(self, "stage45_page"):
-            self.stage45_page.refresh(busy or debugging or gss_busy or cmw_busy)
-        busy = busy or debugging or gss_busy or cmw_busy or stage45_busy
+            self.stage45_page.refresh(busy or debugging or gss_busy)
+        busy = busy or debugging or gss_busy or stage45_busy
+        for widget in (self.mode, self.configuration, self.history, self.faults):
+            widget.setEnabled(not busy)
         self.search_usb.setEnabled(not busy)
         self.manual_usb.setEnabled(not busy)
         self.start.setEnabled(not busy and (self.mock_mode or self.serial.currentData() is not None))
-        self.stop.setEnabled((self.worker is not None and not self.stop_signal.is_set()) or debugging)
+        self.stop.setEnabled((self.worker is not None and not self.stop_signal.is_set()) or debugging or stage45_busy)
         self.resume.setEnabled(not busy and selection is not None and self.resume_allowed(selection[1]))
         recorded = selection[1]["evidence"].get("usb_serial") if real_history else None
         self.resume.setToolTip(f"选择原 USB 设备 {recorded} 后点击恢复" if recorded else "")
@@ -522,6 +520,10 @@ class MainWindow(QMainWindow):
         self.set_busy(False)
 
     def start_run(self):
+        if not self.mock_mode or self.tabs.currentWidget() is self.stage45_page:
+            self.tabs.setCurrentWidget(self.stage45_page)
+            self.stage45_page.start_formal()
+            return
         try:
             config = RunConfig(**self.configuration.config_values(), mock=self.mock_mode)
             self.begin(self.root / str(uuid4()) / "run.sqlite", config=config)
@@ -543,7 +545,7 @@ class MainWindow(QMainWindow):
 
     def begin(self, path, config, run=None):
         if (self.worker is not None or self.debug_page.worker is not None
-                or self.gss_page.worker is not None or self.cmw_page.worker is not None
+                or self.gss_page.worker is not None
                 or self.stage45_page.worker is not None):
             return
         if config.mock:
@@ -575,7 +577,7 @@ class MainWindow(QMainWindow):
             self.update_attempt(item)
         for value in self.metric_labels.values():
             value.setText("—")
-        for key in ("手机", "CMW500 LTE", "GSS7000"):
+        for key in ("手机", "GSS7000"):
             self.devices.setProperty(key, None)
         self.live.setText("等待遥测 · TTFF、经纬度与卫星关联")
         self.devices.setText("等待设备预检")
@@ -613,6 +615,9 @@ class MainWindow(QMainWindow):
         dialog.show()
 
     def stop_run(self):
+        if self.stage45_page.worker is not None:
+            self.stage45_page.stop()
+            return
         if self.debug_page.worker is not None:
             self.debug_page.stop()
             return
@@ -642,8 +647,8 @@ class MainWindow(QMainWindow):
             if self.metrics.get("attempt_id") == item["attempt_id"]:
                 self.metrics.update(item)
                 self.paint_metrics()
-        elif kind in {"PHONE", "LTE", "POWER"}:
-            key = {"PHONE": "手机", "LTE": "CMW500 LTE", "POWER": "GSS7000"}[kind]
+        elif kind in {"PHONE", "POWER"}:
+            key = {"PHONE": "手机", "POWER": "GSS7000"}[kind]
             if kind == "POWER":
                 self.current_power = item["power_dbm"]
                 self.metric_labels["power"].setText(quantity(self.current_power, "dBm"))
@@ -653,7 +658,7 @@ class MainWindow(QMainWindow):
                 value = item.get("model" if kind == "PHONE" else "cell") or "—"
             self.devices.setProperty(key, str(value))
             self.devices.setText("   |   ".join(f"{name} {self.devices.property(name) or '—'}"
-                                                for name in ("手机", "CMW500 LTE", "GSS7000")))
+                                                for name in ("手机", "GSS7000")))
         elif kind in {"LOCATION_UPDATE", "FIRST_FIX", "SATELLITE_STATUS", "ATTEMPT_RESULT"}:
             if self.metrics.get("attempt_id") != item["attempt_id"]:
                 self.metrics = {"attempt_id": item["attempt_id"]}
@@ -733,7 +738,7 @@ class MainWindow(QMainWindow):
         elif self.stage45_page.worker is not None:
             self.stage45_page.stop()
             event.ignore()
-        elif self.gss_page.worker is not None or self.cmw_page.worker is not None:
+        elif self.gss_page.worker is not None:
             event.ignore()
         elif self.adb_monitor.isRunning():
             self.adb_monitor.stop.set()

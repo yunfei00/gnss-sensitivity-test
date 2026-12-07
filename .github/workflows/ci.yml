@@ -1,4 +1,4 @@
-name: Phase 1 CI
+name: GNSS CI
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -16,10 +16,34 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked pytest -q
       - run: uv run --locked python -m desktop --mock --output results/ci
+      - run: uv run --locked python -m desktop --workflow-mock quick --quick-count 5 --output results/workflow-quick
+      - run: uv run --locked python -m desktop --workflow-mock fixed --output results/workflow-fixed
+      - run: uv run --locked python -m desktop --workflow-mock search --output results/workflow-search
+      - name: Build and smoke-test Windows candidate
+        shell: pwsh
+        run: |
+          uv pip install --python .venv/Scripts/python.exe "pyinstaller==6.16.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = & .venv/Scripts/python.exe -c 'from desktop import __version__; print("v" + __version__)'
+          & .venv/Scripts/python.exe scripts/build_windows_release.py $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item "dist/GNSS-Sensitivity-Test-$version-windows-x64.exe"
+          if ($exe.VersionInfo.ProductVersion -ne $version.Substring(1)) { throw "EXE version mismatch" }
+          $process = Start-Process -FilePath $exe.FullName -ArgumentList @("--workflow-mock", "search", "--output", "results/candidate-smoke") -PassThru -WindowStyle Hidden
+          if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "Candidate smoke timed out" }
+          if ($process.ExitCode -ne 0 -or -not (Test-Path "results/candidate-smoke/task.json")) { throw "Candidate smoke failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-candidate
+          path: dist/*.exe
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: mock-report
-          path: results/ci
+          path: |
+            results/ci
+            results/workflow-*
+            results/candidate-smoke
   android:
     runs-on: ubuntu-24.04
     defaults:

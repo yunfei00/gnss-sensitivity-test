@@ -1,113 +1,110 @@
-"""Real instrument adapters for P4/P5, with explicit safety and calibration gates.
+"""SimREPLAYplus control for a manually loaded, operator-verified scenario."""
+import math
 
-The GSS power verification callback MUST check independent RF measurement
-evidence. Remote XML status alone cannot prove absolute output power.
-"""
-from .core import DeviceError
-from .cmw_remote import CmwSession
+from .core import DeviceError, verified_readback
 from .gss_remote import run_operation
-from .gss_calibration import GssCalibration
-
-
-class CmwLteAdapter:
-    def __init__(self, host, port=5025, log=None):
-        self.host, self.port = host, port
-        self.log = log or (lambda *_: None)
-        self.owned = False
-
-    def _call(self, method, *args):
-        with CmwSession(self.host, self.port, self.log) as session:
-            session.check()
-            return getattr(session, method)(*args)
-
-    def preflight(self):
-        identity = self._call("read", "*IDN?")
-        if "CMW" not in identity.upper():
-            raise DeviceError("连接的仪表不是已核对的 CMW500: " + identity)
-        self.log("CMW500 身份: " + identity)
-
-    def establish_lte(self):
-        state = self._call("cell")
-        if state == "OFF":
-            self.owned = True  # Set before RF-changing command for cleanup.
-            self._call("switch", "ON")
-        elif state != "ON":
-            raise DeviceError("CMW500 小区状态未知: " + state)
-        self._call("wait_connected")
-        self.log("CMW500 RRC CONN；NAS 注册仍需现场独立核对")
-
-    def rrc_connected(self):
-        return self._call("rrc") == "CONN"
-
-    def safe_stop(self):
-        if self.owned:
-            result = self._call("switch", "OFF")
-            self.owned = False
-            return result == "OFF"
-        return True
+from .gss_versions import DIALECTS
 
 
 class GssCalibratedAdapter:
-    def __init__(self, host, calibration: GssCalibration, port=15650,
-                 tx_end=b"\n", confirm_power=None, log=None):
+    def __init__(self, host, calibration, port=15650, tx_end=b"\n",
+                 confirm_power=None, log=None, *, power_query=None, tolerance_db=0.1,
+                 check=lambda: None):
         self.host, self.port, self.tx_end = host, port, tx_end
         self.calibration = calibration
         self.confirm_power = confirm_power
         self.log = log or (lambda *_: None)
+        self.check = check
+        if power_query and not DIALECTS[calibration.version].read_power:
+            raise DeviceError("此版本须使用独立仪器或原厂显示核对功率")
+        self.power_query = power_query
+        self.tolerance_db = tolerance_db
         self.owned = False
         self.power = None
-        self.confirmed = False
+        self.power_evidence = None
 
-    def _run(self, commands, expected=None):
-        return run_operation(self.host, self.port, self.tx_end, commands,
-                             expected, self.log)
+    def _run(self, commands, expected=None, cleanup=False):
+        return run_operation(self.host, self.port, self.tx_end, commands, expected, self.log,
+                             check=None if cleanup else self.check, command_timeout=8, timeout=30)
+
+    def inspect(self):
+        state, identity = self._run(["*IDN?"])
+        state, scenario = self._run(["SC_NAME"])
+        if not identity.strip() or not scenario.strip() or state not in (2, 4, 5):
+            raise DeviceError("仪表未返回可用身份或已加载场景")
+        return {"identity": identity, "scenario": scenario.strip().strip('"'), "state": state,
+                "version": self.calibration.version, "host": self.host, "port": self.port,
+                "calibration": vars(self.calibration).copy(),
+                "satellite_count_source": "MANUAL_CONFIRMATION_REQUIRED"}
 
     def preflight(self):
-        state, _ = self._run(["NULL"])
-        if state not in (0, 2, 4, 5, 7):
-            raise DeviceError("GSS7000 尚未加载就绪场景")
+        return self.inspect()
 
     def start_scenario(self, scenario_id):
-        if not scenario_id or any(c in scenario_id for c in '\r\n"'):
-            raise DeviceError("场景路径无效")
-        # Stop a previous run and load the exact scenario supplied by operator.
+        status = self.inspect()
+        if status["scenario"] != scenario_id:
+            raise DeviceError("仪表当前场景与人工确认名称不一致，请在原厂软件核对")
         self.owned = True
-        state, _ = self._run(["NULL"])
-        if state in (4, 5, 7):
-            self._run(["-,EN,1"], 2)
-        self._run(['SC,"' + scenario_id + '"'], 2)
-        self._run(["TR,0", "RU"], 5)
+        self.scenario = scenario_id
+        if status["state"] != 5:
+            self._run(["TR,0", "RU"], 5)
+
+    def use_operator_scenario(self, scenario_id):
+        """Accept RF already started by the operator, without starting or reloading it."""
+        status = self.inspect()
+        if status["state"] != 5 or status["scenario"] != scenario_id:
+            raise DeviceError("请在原厂软件运行已核对的场景后再调功率")
+        self.scenario = scenario_id
 
     def set_power_dbm(self, target):
         command = self.calibration.command(target)
-        self.confirmed = False
-        self.power = None
+        self.power = self.power_evidence = None
+        state, _ = self._run(["NULL"])
+        if state != 5:
+            raise DeviceError("请先运行已核验的静态场景")
         state, _ = self._run([command])
         if state != 5:
-            raise DeviceError("GSS7000 未处于运行状态")
+            raise DeviceError("GSS7000 未保持运行状态")
         self.power = target
-        self.log("设定目标: " + str(target) + " dBm；远程参考 dB 指令: " + command)
+        self.log(f"目标 {target:g} dBm；指令参考值 {self.calibration.to_reference_db(target):g} dB")
+
+    def read_power_dbm(self, target=None):
+        if self.power_query:
+            state, raw = self._run([self.power_query])
+            try:
+                db = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise DeviceError("查询未返回已核实的单个参考 dB 值") from exc
+            if state != 5 or not math.isfinite(db):
+                raise DeviceError("仪表运行状态或参考 dB 读回无效")
+            actual = self.calibration.measured_output_dbm + db - self.calibration.command_reference_db
+            return {"actual_dbm": actual, "reference_db": db, "source": "REMOTE_REFERENCE_DB_CALIBRATED"}
+        if self.confirm_power is None:
+            raise DeviceError("当前版本缺少已验证的远程功率回读，需要独立功率证据")
+        state, _ = self._run(["NULL"])
+        if state != 5:
+            raise DeviceError("请先运行已核验的静态场景")
+        actual, evidence = self.confirm_power(target, self.calibration)
+        self.calibration.to_reference_db(actual)
+        if not evidence.strip():
+            raise DeviceError("独立功率核验证据为空")
+        return {"actual_dbm": actual, "source": "MANUAL_INDEPENDENT_CHECK", "evidence": evidence}
 
     def verify_power_dbm(self, target):
-        state, _ = self._run(["NULL"])
-        if state != 5 or self.power != target:
-            self.confirmed = False
+        state, scenario = self._run(["SC_NAME"])
+        if state != 5 or self.power != target or scenario.strip().strip('"') != self.scenario:
+            self.power_evidence = None
             return False
-        if not self.confirmed:
-            if self.confirm_power is None:
-                raise DeviceError("缺少独立 RF 功率核验证据；不能把 V6 设定值视为读回")
-            evidence = self.confirm_power(target, self.calibration)
-            if not isinstance(evidence, str) or not evidence.strip():
-                raise DeviceError("外部 RF 功率核验证据为空")
-            self.log("独立功率核验: " + evidence)
-            self.confirmed = True
+        if self.power_query or self.power_evidence is None:
+            reading = self.read_power_dbm(target)
+            verified_readback(reading["actual_dbm"], target, self.tolerance_db)
+            self.power_evidence = reading
         return True
 
     def safe_stop(self):
         if not self.owned:
             return True
-        state, _ = self._run(["-,EN,1"], 2)
+        state, _ = self._run(["-,EN,1"], 2, cleanup=True)
         self.owned = False
-        self.power = None
-        self.confirmed = False
+        self.power = self.power_evidence = None
         return state == 2

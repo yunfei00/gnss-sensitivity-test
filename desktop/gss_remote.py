@@ -71,11 +71,16 @@ def checked_response(raw):
     return status & 15, (root.findtext("data") or "").strip()
 
 
-def run_operation(host, port, tx_end, commands, expected, emit, timeout=120):
+def run_operation(host, port, tx_end, commands, expected, emit, timeout=120, *, check=None, command_timeout=30):
     from time import monotonic, sleep
     def send(command):
+        if check is not None:
+            check()
         emit("发送: " + command)
-        raw = exchange(host, port, command, tx_end, XML_END)
+        if command_timeout == 30:
+            raw = exchange(host, port, command, tx_end, XML_END)
+        else:
+            raw = exchange(host, port, command, tx_end, XML_END, timeout=command_timeout)
         emit("响应: " + raw)
         emit(describe_response(raw))
         return checked_response(raw)
