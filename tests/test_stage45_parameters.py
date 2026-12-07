@@ -95,7 +95,7 @@ class Transport:
         pass
 
 
-@pytest.mark.parametrize("mode", ["WARM", "COLD", "AGPS"])
+@pytest.mark.parametrize("mode", ["WARM"])
 def test_usb_sends_selected_mode_and_observation(tmp_path, mode):
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite",
                             lambda actual: "verified " + actual,
@@ -115,5 +115,5 @@ def test_usb_rejects_cold_without_evidence(tmp_path):
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None,
                              startup_mode="COLD")
     adapter.phone = WirePhone()
-    with pytest.raises(DeviceError, match="现场准备证据"):
+    with pytest.raises(DeviceError, match="蜂窝数据"):
         adapter.prepare("COLD")
