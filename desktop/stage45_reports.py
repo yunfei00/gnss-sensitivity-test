@@ -34,6 +34,9 @@ def export_stage45(directory):
     threshold = task.get("confirmed_threshold_dbm")
     threshold_text = "未确认" if threshold is None else f"{threshold:g} dBm"
     sample_info = "快速试验独立记录" if task["mode"] == "quick" else "每档 20 个有效样本，至少 19 PASS"
+    qualification = ("<p>底层 GNSS HAL 冷启动清理效果及实际辅助数据注入尚未实机核验；"
+                     "以下 PASS/FAIL 仅为测量指标判定，不代表正式冷启动条件已验收。</p>"
+                     if task.get("environment", {}).get("cold_reset_verification") == "NOT_VERIFIED" else "")
     html = f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>GNSS · {heading}</title><style>
@@ -45,7 +48,7 @@ th{{background:#e6eef7;white-space:nowrap}}pre{{white-space:pre-wrap;overflow-wr
 </style><header><h1>GNSS 灵敏度测试 · {heading}</h1>
 <p>{'MOCK 合成数据' if task['mock'] else '现场测试'} · {sample_info} · {escape(task['run_id'])}</p></header>
 <main><section><strong>{escape(task['status'])}</strong> · {explanation} · 确认临界点 {threshold_text}
-<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
+{qualification}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
 <section><h2>档位汇总</h2><table><thead>{cells(powers, 'th')}</thead><tbody>{power_rows}</tbody></table></section>
 <section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC'), 'th')}</thead>
 <tbody>{''.join(cells(reason_text(row.get(k)) if k == 'reason' else row.get(k) for k in COLUMNS) for row in rows)}</tbody></table></section>

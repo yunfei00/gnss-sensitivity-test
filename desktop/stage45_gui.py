@@ -33,7 +33,6 @@ CONNECTION = {"host": ("GSS7000 地址", ""), "scenario": ("当前仪表场景�
 MANUAL_ENV = {
     "time": ("场景时间 UTC（可选记录）", ""),
     "lat": ("参考纬度 (WGS84)", ""), "lon": ("参考经度 (WGS84)", ""),
-    "cold": ("目标手机冷启动核验依据", ""),
 }
 ENV = {**CONNECTION, "ephemeris_path": ("本地星历文件（可选）", ""), **MANUAL_ENV,
        "port": ("TCP 端口", "15650")}
@@ -176,7 +175,7 @@ class WorkflowWorker(QThread):
                         calibration.to_reference_db(self.plan.maximum_dbm)
                     phone = UsbGnssAdapter(self.usb, self.adb, self.directory / "phone-audit.sqlite",
                                            None, self.info, self.stop, startup_mode="COLD",
-                                           observation_s=self.plan.observation_s, cold_evidence=v["cold"],
+                                           observation_s=self.plan.observation_s,
                                            location_off_s=off, assistance_wait_s=assist)
             if self.plan:
                 evidence = {"ephemeris": v["ephemeris_path"] or None,
@@ -191,7 +190,8 @@ class WorkflowWorker(QThread):
                             "network": "real SIM LTE (manual)" if not self.mock else "MOCK",
                             "connection_check": v.get("connection_check"),
                             "phone_check": v.get("phone_check"),
-                            "cold_profile": v["cold"], "location_off_s": v["off"], "assistance_wait_s": v["assist"]}
+                            "cold_reset_verification": "MOCK" if self.mock else "NOT_VERIFIED",
+                             "location_off_s": v["off"], "assistance_wait_s": v["assist"]}
                 result = run_task(self.plan, gss, phone, self.directory, self.stop, self.update.emit, evidence)
                 result["report"] = export_stage45(self.directory)[0]
             else:
@@ -239,6 +239,7 @@ class Stage45Page(QWidget):
         self.fields = {}
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                                   "GNSS-Sensitivity", "Workflow-v0.2")
+        self.settings.remove("cold")
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 5, 0, 0)
         page = QWidget()
@@ -339,8 +340,7 @@ class Stage45Page(QWidget):
         adv.addLayout(form)
         self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True)
         self.fields["time"].setPlaceholderText("可选：从仪表记录 UTC")
-        self.fields["cold"].setPlaceholderText("当前机型及系统的冷启动清理核验依据")
-        adv.addWidget(label("参考坐标用于水平误差计算；冷启动核验依据可复用，逐轮执行日志自动记录。", "muted", True))
+        adv.addWidget(label("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。", "muted", True))
         self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
         body.addWidget(self.advanced)
 
@@ -518,7 +518,7 @@ class Stage45Page(QWidget):
                                            not v["scenario"]):
                     raise DeviceError("先连接检查并确认现场准备")
                 if action in MODES:
-                    missing = [MANUAL_ENV[k][0] for k in ("lat", "lon", "cold") if not v[k]]
+                    missing = [MANUAL_ENV[k][0] for k in ("lat", "lon") if not v[k]]
                     if missing:
                         self.advanced_toggle.setChecked(True)
                         self.advanced.show()
@@ -738,7 +738,9 @@ class Stage45Page(QWidget):
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
             verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
-            self.set_action_status(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
+            qualification = (" · HAL 冷启动清理待实机验证"
+                             if result.get("environment", {}).get("cold_reset_verification") == "NOT_VERIFIED" else "")
+            self.set_action_status(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}{qualification}")
             if self.worker.plan:
                 self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}" +
                                        (" · " + reason_text(result.get("reason")) if result.get("reason") else ""))

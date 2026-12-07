@@ -18,7 +18,7 @@ ASSISTANCE_WAIT_S = 30.0
 
 class UsbGnssAdapter:
     def __init__(self, usb, adb, db_path, preparation, log=None, stop=None,
-                 *, startup_mode="HOT", observation_s=30.0, cold_evidence="",
+                 *, startup_mode="HOT", observation_s=30.0,
                  location_off_s=LOCATION_OFF_S, assistance_wait_s=ASSISTANCE_WAIT_S):
         self.usb, self.adb = usb, adb
         self.db_path = Path(db_path)
@@ -27,7 +27,6 @@ class UsbGnssAdapter:
         self.observation_s = observation_s
         self.location_off_s = location_off_s
         self.assistance_wait_s = assistance_wait_s
-        self.cold_evidence = cold_evidence
         self.stop = stop
         self.log = log or (lambda *_: None)
         self.transport = None
@@ -130,13 +129,11 @@ class UsbGnssAdapter:
         # This is the requested assisted-cold workflow, not a standalone RF-only cold start.
         if before.get("cellular_default_network") is not True or before.get("wifi_connected") is not False:
             raise DeviceError("辅助冷启动要求手机 SIM 蜂窝数据为默认网络且 Wi-Fi 未连接；请核查 APP 版本和网络")
-        if not self.cold_evidence.strip():
-            raise DeviceError("缺少目标手机和系统版本的冷启动清理验证证据")
         started = monotonic()
         evidence = {"procedure": "AUTO_" + mode, "attempt_id": attempt_id,
                     "started_utc": datetime.now(timezone.utc).isoformat(),
                     "cellular_before": True, "location_off_s": self.location_off_s,
-                    "assistance_wait_s": self.assistance_wait_s, "field_cold_evidence": self.cold_evidence,
+                    "assistance_wait_s": self.assistance_wait_s, "cold_reset_verification": "NOT_VERIFIED",
                     "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
         outcome = "ERROR"
         try:

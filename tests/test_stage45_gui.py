@@ -105,7 +105,8 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         assert page.fields["scenario"].text() == ""
         assert page.fields["ephemeris_path"].isReadOnly()
         assert page.advanced.isAncestorOf(page.fields["lat"])
-        assert page.advanced.isAncestorOf(page.fields["cold"])
+        assert "cold" not in page.fields
+        assert not page.settings.contains("cold")
         assert "18765" not in page.phone_status.text()
         page.on_update("GSS", {"identity": "GSS7000", "scenario": ' "GPS static" ',
                                "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})

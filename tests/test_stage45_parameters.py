@@ -40,7 +40,7 @@ def test_usb_sends_selected_mode_and_observation(tmp_path, mode):
     assert commands["START_ATTEMPT"]["observation_s"] == 45.5
 
 
-def test_usb_rejects_cold_without_evidence(tmp_path):
+def test_usb_rejects_cold_without_cellular_network(tmp_path):
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None,
                              startup_mode="COLD")
     adapter.phone = WirePhone()
@@ -75,7 +75,7 @@ def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatc
     monkeypatch.setattr(stage45_phone, "run_adb", adb)
     usb = SimpleNamespace(device=SimpleNamespace(serial="locked-device"), check=lambda: None)
     adapter = UsbGnssAdapter(usb, "adb", tmp_path / "audit.sqlite", None,
-                             startup_mode=mode, observation_s=45.5, cold_evidence="device profile")
+                             startup_mode=mode, observation_s=45.5)
     adapter.phone = CellularPhone()
     adapter.transport = Transport()
     adapter.instance_id = "phone"
@@ -96,13 +96,15 @@ def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatc
         assert evidence["procedure"] == "AUTO_" + mode
         assert evidence["aid_deletion"] == "REQUEST_SENT_HAL_UNVERIFIED"
         assert evidence["aid_download"] == "NOT_VERIFIED"
+        assert evidence["cold_reset_verification"] == "NOT_VERIFIED"
+        assert "field_cold_evidence" not in evidence
 
 
 def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
     from threading import Event
     from desktop.core import UserStop
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, stop=Event(),
-                             startup_mode="AGPS", cold_evidence="device profile")
+                             startup_mode="AGPS")
     actions = []
     monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: actions.append((mode, cleanup)))
     def cancel(seconds):
