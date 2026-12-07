@@ -107,6 +107,17 @@ class WorkflowWorker(QThread):
         scenario = normalize_scenario(scenario)
         self.update.emit("GSS", {"identity": identity, "scenario": scenario, "state": state,
                                  "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        self.update.emit("PHONE_CHECKING", None)
+        try:
+            phone = self.probe_phone()
+        except Exception as exc:
+            self.update.emit("PHONE_ERROR", str(exc))
+            raise
+        return bool(identity and scenario and state in (2, 4, 5)
+                    and phone.get("ready") is True and phone.get("active_attempt") is None
+                    and phone.get("cellular_default_network") is True and phone.get("wifi_connected") is False)
+
+    def probe_phone(self):
         transport = AdbTransport(self.usb, self.adb)
         with Store(":memory:") as store:
             from .core import RunConfig
@@ -121,12 +132,10 @@ class WorkflowWorker(QThread):
                 except DeviceError as exc:
                     self.info("Android 版本读取失败: " + str(exc))
                 self.check()
-                self.update.emit("PHONE", phone)
             finally:
                 transport.disconnect()
-        return bool(identity and scenario and state in (2, 4, 5)
-                    and phone.get("ready") is True and phone.get("active_attempt") is None
-                    and phone.get("cellular_default_network") is True and phone.get("wifi_connected") is False)
+        self.update.emit("PHONE", phone)
+        return phone
 
     def run(self):
         v, action = self.values, self.action
@@ -135,7 +144,7 @@ class WorkflowWorker(QThread):
                 if self.mock:
                     self.update.emit("GSS", {"identity": "MOCK · GSS7000", "scenario": "Mock static",
                                              "state": 2, "checked_utc": None})
-                    self.update.emit("PHONE", {"model": "MOCK", "app_version": "模拟",
+                    self.update.emit("PHONE", {"model": "MOCK", "app_version": "模拟", "ready": True,
                                                "cellular_default_network": True, "wifi_connected": False})
                 self.completed.emit({"status": "CHECKED", "ready": self.mock or self.probe()})
                 return
@@ -224,6 +233,8 @@ class Stage45Page(QWidget):
         self.established = False
         self.checked_device = None
         self.gss_snapshot = self.phone_snapshot = None
+        self.phone_checked_device = None
+        self.phone_check_error = False
         self.logs = []
         self.fields = {}
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
@@ -236,7 +247,8 @@ class Stage45Page(QWidget):
 
         panel, content = card("测试环境")
         self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
-        self.phone_status = label("手机 USB ADB :18765 · 未验证", "muted", True)
+        self.phone_status = label("手机：USB 待检测", "muted", True)
+        self.phone_status.setToolTip("USB 设备发现与手机采集服务 HELLO 检查是两个独立状态；APP 端口 18765 由程序自动转发。")
         self.add_fields(content, CONNECTION, two=True)
         content.addWidget(self.gss_status)
         content.addWidget(self.phone_status)
@@ -254,15 +266,6 @@ class Stage45Page(QWidget):
         content.addWidget(self.ephemeris_status)
         self.ephemeris_summary()
         content.addWidget(label("无法远程回读的条件：在仪表核对；本地文件选择不代表已经加载。", "muted", True))
-        manual = QWidget()
-        manual_layout = QVBoxLayout(manual)
-        manual_layout.setContentsMargins(0, 0, 0, 0)
-        self.add_fields(manual_layout, MANUAL_ENV, two=True)
-        self.fields["time"].setPlaceholderText("从仪表界面记录 UTC，未记录可留空")
-        self.fields["cold"].setPlaceholderText("已验证当前机型及系统的冷启动清理依据")
-        manual_layout.addWidget(label("参考坐标用于误差计算；冷启动核验依据首次录入后可复用，每轮准备日志自动记录。", "muted", True))
-        self.toggle(content, "现场参数 / 核验依据", manual)
-        content.addWidget(manual)
         self.confirmed = QCheckBox("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
         content.addWidget(self.confirmed)
         controls = QHBoxLayout()
@@ -330,8 +333,11 @@ class Stage45Page(QWidget):
         form = QFormLayout()
         form.addRow("SimREPLAYplus 版本", self.version)
         adv.addLayout(form)
-        self.add_fields(adv, {"port": ENV["port"], **ADV}, two=True)
-        self.toggle(body, "高级参数", self.advanced)
+        self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True)
+        self.fields["time"].setPlaceholderText("可选：从仪表记录 UTC")
+        self.fields["cold"].setPlaceholderText("当前机型及系统的冷启动清理核验依据")
+        adv.addWidget(label("参考坐标用于水平误差计算；冷启动核验依据可复用，逐轮执行日志自动记录。", "muted", True))
+        self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
         body.addWidget(self.advanced)
 
         result, r = card("实时试验结果")
@@ -398,6 +404,7 @@ class Stage45Page(QWidget):
         button.setCheckable(True)
         layout.addWidget(button)
         content.hide()
+        return button
 
     def combo(self, key, options):
         widget = QComboBox()
@@ -447,11 +454,22 @@ class Stage45Page(QWidget):
         self.established = False
         self.checked_device = None
         self.gss_snapshot = self.phone_snapshot = None
+        self.phone_checked_device = None
+        self.phone_check_error = False
         self.fields["scenario"].clear()
         self.invalidate_confirmation()
         self.gss_status.setText(f"桌面 v{__version__} · GSS7000 未验证")
-        self.phone_status.setText("手机 USB ADB :18765 · 未验证")
+        self.show_usb_pending()
         self.check_time.setText("连接检查时间 — · 仪表仿真时间暂不支持远程回读")
+
+    def show_usb_pending(self):
+        device = self.window.serial.currentData()
+        if self.window.mock_mode:
+            self.phone_status.setText("手机：MOCK 模拟模式")
+        elif device is None:
+            self.phone_status.setText("手机：USB 未连接或未授权，请连接并允许 USB 调试")
+        else:
+            self.phone_status.setText(f"手机：USB 已连接 · {device.model or device.serial} · 采集服务待检查")
 
     def start_formal(self):
         self.begin(("fixed", "search")[self.mode.currentIndex()])
@@ -481,7 +499,9 @@ class Stage45Page(QWidget):
                                            not v["scenario"]):
                     raise DeviceError("先连接检查并确认现场准备")
                 if action in MODES and not all(v[k] for k in ("lat", "lon", "cold")):
-                    raise DeviceError("在「现场参数 / 核验依据」填写参考经纬度及当前手机冷启动核验依据")
+                    self.advanced_toggle.setChecked(True)
+                    self.advanced.show()
+                    raise DeviceError("请在「高级参数」首次填写参考经纬度及当前手机冷启动核验依据")
             if action in MODES:
                 plan = build_plan(action, v, mock)
             if not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5:
@@ -604,16 +624,26 @@ class Stage45Page(QWidget):
             self.fields["scenario"].setText(normalize_scenario(data["scenario"]))
             self.gss_status.setText(f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'} · 仪表仿真时间暂不支持远程回读")
+        elif kind == "PHONE_CHECKING":
+            self.phone_status.setText("手机：USB 已连接 · 正在检查采集服务…")
+        elif kind == "PHONE_ERROR":
+            self.phone_check_error = True
+            self.phone_checked_device = self.window.serial.currentData()
+            self.phone_status.setText("手机：采集服务检查失败 · " + str(data))
         elif kind == "PHONE":
+            self.phone_check_error = False
+            self.phone_checked_device = self.window.serial.currentData()
             self.phone_snapshot = {key: data.get(key) for key in
                                    ("model", "android_version", "app_version", "ready", "active_attempt",
                                     "cellular_default_network", "wifi_connected")}
             network = "蜂窝默认网络 · LTE 制式待人工确认" if data.get("cellular_default_network") else "蜂窝数据未验证"
             wifi = {True: "已连接", False: "未连接"}.get(data.get("wifi_connected"), "未知")
-            service = "就绪" if data.get("ready") is True else "待确认"
+            service = ("已有活动试验" if data.get("active_attempt") is not None else
+                       "已就绪" if data.get("ready") is True else "未就绪")
+            connection = "MOCK" if data.get("model") == "MOCK" else "USB 已连接"
             self.phone_status.setText(
-                f"{data.get('model') or '手机'} · Android {data.get('android_version') or '未知'} · "
-                f"APP {data.get('app_version') or '未知'} · 采集服务 {service} · {network} · Wi-Fi {wifi}")
+                f"手机：{connection} · {data.get('model') or '手机'} · Android {data.get('android_version') or '未知'} · "
+                f"APP {data.get('app_version') or '未知'} · 采集服务{service} · {network} · Wi-Fi {wifi}")
         elif kind == "LEVEL":
             self.reset_counts()
         elif kind == "TRIAL":
@@ -704,8 +734,13 @@ class Stage45Page(QWidget):
 
     def refresh(self, busy):
         ready = not busy and self.worker is None
-        if ready and self.established and self.checked_device is not None and self.window.serial.currentData() != self.checked_device:
-            self.invalidate()
+        if ready:
+            current = self.window.serial.currentData()
+            if ((self.checked_device is not None and current != self.checked_device)
+                    or (self.phone_checked_device is not None and current != self.phone_checked_device)):
+                self.invalidate()
+            if self.phone_snapshot is None and not self.phone_check_error:
+                self.show_usb_pending()
         for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_clear,
                        self.check_button, self.disconnect_button, self.rf_stop, self.formal, *self.quick_actions):

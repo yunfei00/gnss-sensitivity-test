@@ -94,6 +94,9 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         assert page.fields["scenario"].isReadOnly()
         assert page.fields["scenario"].text() == ""
         assert page.fields["ephemeris_path"].isReadOnly()
+        assert page.advanced.isAncestorOf(page.fields["lat"])
+        assert page.advanced.isAncestorOf(page.fields["cold"])
+        assert "18765" not in page.phone_status.text()
         page.on_update("GSS", {"identity": "GSS7000", "scenario": ' "GPS static" ',
                                "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})
         assert page.fields["scenario"].text() == "GPS static"
@@ -102,6 +105,9 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         page.on_update("PHONE", {"model": "test", "android_version": "15", "app_version": "0.1.0",
                                  "ready": True, "cellular_default_network": True, "wifi_connected": False})
         assert "Android 15" in page.phone_status.text()
+        assert "采集服务已就绪" in page.phone_status.text()
+        page.on_update("PHONE_ERROR", "test error")
+        assert "采集服务检查失败" in page.phone_status.text()
         assert "LTE 制式待人工确认" in page.phone_status.text()
         page.confirmed.setChecked(True)
         page.fields["time"].setText("2026-12-07 00:00:00")

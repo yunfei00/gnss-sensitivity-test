@@ -20,6 +20,10 @@ def test_navigation_epochs_are_not_validity_or_loaded_state(tmp_path):
     assert evidence["epoch_end"] == "2026-12-07 02:00:00"
     assert evidence["gps_prns"] == 2
     assert evidence["epoch_time_system"] == "GPS"
+    assert evidence["epoch_start_beijing"] == "2026-12-07 07:59:42+08:00"
+    assert evidence["epoch_end_beijing"] == "2026-12-07 09:59:42+08:00"
+    assert evidence["gps_utc_offset_start_s"] == 18
+    assert "北京时间" in ephemeris_description(evidence)
     assert evidence["loaded"] == evidence["validity"] == "NOT_VERIFIED"
     assert "不是有效期" in ephemeris_description(evidence)
 
@@ -32,3 +36,14 @@ def test_navigation_v2_and_unsupported(tmp_path):
     assert inspect_ephemeris(file)["status"] == "NOT_PARSED"
     assert inspect_ephemeris(tmp_path / "missing")["status"] == "NOT_PARSED"
     assert normalize_scenario('  "Static GPS"  ') == "Static GPS"
+
+
+def test_gps_time_historical_offset_and_day_rollover():
+    from datetime import datetime
+    from desktop.stage45_environment import gps_epoch_to_beijing
+    date, offset, provisional = gps_epoch_to_beijing(datetime(2016, 12, 31, 23, 0))
+    assert offset == 17
+    assert date.isoformat() == "2017-01-01T06:59:43+08:00"
+    date, offset, provisional = gps_epoch_to_beijing(datetime(2026, 12, 7, 20, 0))
+    assert offset == 18 and not provisional
+    assert date.isoformat() == "2026-12-08T03:59:42+08:00"
