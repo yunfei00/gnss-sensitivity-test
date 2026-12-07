@@ -46,8 +46,8 @@ def synchronize_scenario_time(run, scenario_id, version, *, now=None, log=lambda
     touched = False
     try:
         touched = True
-        run(["EN"])
-        run(["RW"])
+        run(["-,EN,1"])
+        run(["-,RW"])
         run(["TR,0"])
         run(["RU"], 5)
         target, formatted = format_start_time(now())

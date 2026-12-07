@@ -68,7 +68,7 @@ def test_time_sync_uses_exact_field_verified_order():
         return expected or 2, ""
     evidence = synchronize_scenario_time(run, "loaded", "6.00.02",
         now=lambda: datetime(2026, 12, 7, 8, 23, 51, tzinfo=timezone.utc))
-    assert calls == ["SC_NAME", "EN", "RW", "TR,0", "RU",
+    assert calls == ["SC_NAME", "-,EN,1", "-,RW", "TR,0", "RU",
                      "START_TIME,07-DEC-2026 08:23:48,9 00:00:00", "STTIME"]
     assert evidence["readback_beijing"] == "2026-12-07T16:23:48+08:00"
     assert not evidence["current_simulation_time_verified"]
