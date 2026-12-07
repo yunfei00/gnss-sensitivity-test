@@ -37,13 +37,14 @@ internal class GnssCollector(
 
     fun stop() {
         diagnostics.stop()
-        if (requested) {
-            requested = false
-            runCatching { location.removeUpdates(listener) }
-        }
+        // Remove GNSS observers before removing the last GPS request, which stops the receiver.
         if (registered) {
             registered = false
             runCatching { location.unregisterGnssStatusCallback(gnss) }
+        }
+        if (requested) {
+            requested = false
+            runCatching { location.removeUpdates(listener) }
         }
     }
 }

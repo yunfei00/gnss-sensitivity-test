@@ -20,7 +20,7 @@ uv run --locked python -m desktop --workflow-mock search --output results/mock-v
 ## 构建与安装
 
 - Windows 候选 EXE 由 GitHub Actions 生成，文件名含桌面版本。正式发布从指定 Git Tag 构建 Windows x64 单文件 EXE，窗口和文件属性与 Tag 一致。使用 USB 仍需本机 ADB（PATH 或 `GNSS_ADB`）。
-- Android APK 版本独立，当前保留 0.1.0，使用原有 USB JSONL v1。本地运行 `.\android\build-debug.ps1`，或从 CI 下载 `android-debug`，再用 `adb -s SERIAL install -r app-debug.apk` 安装。覆盖安装要求签名一致。
+- Android APP 独立升级到 v0.2.0，继续使用 USB JSONL v1。自动化测试在 APP 可见时启动采集服务，随后可以按电源键灭屏。本地运行 `.\android\build-debug.ps1` 或下载 CI 的 `android-debug`，使用 `adb -s SERIAL install -r gnss-android-v0.2.0-debug.apk` 安装。覆盖安装要求签名一致。
 - 正式发布前须完成真实设备验收并确认打包与签名策略。
 
 ## 文档
@@ -31,6 +31,7 @@ uv run --locked python -m desktop --workflow-mock search --output results/mock-v
 - [GSS7000 接口与校准](docs/instruments.md)
 - [真机验收清单](docs/stage-45-field-checklist.md)
 - [Android 与通信协议](docs/android.md)、[USB JSONL](docs/protocol.md)
+- [Android 灭屏运行与验收](docs/android-screen-off-test.md)
 
 星历拟合时长为空或为零时按常见四小时估算并标注。电脑当前时间筛查不是仪表实际场景时间的验证：文件可正常解析但本地覆盖不足时显示警告而非通过，须使用已有现场确认核对实际场景及星历有效性后方可启动；文件缺失或不可解析仍阻止启动。
 

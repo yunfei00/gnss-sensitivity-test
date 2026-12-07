@@ -1,5 +1,5 @@
 import pytest
-from desktop.core import DeviceError
+from desktop.core import DeviceError, LinkError
 from desktop.stage45_phone import UsbGnssAdapter
 
 
@@ -31,3 +31,63 @@ def test_automatic_hot_rejects_busy_or_not_ready(tmp_path):
         adapter.prepare("HOT")
     with pytest.raises(DeviceError):
         adapter.prepare("COLD")
+
+
+def test_heartbeat_accepts_intentional_location_off_but_rejects_session_loss(tmp_path, monkeypatch):
+    import desktop.stage45_phone as module
+    time = [10.0]
+    monkeypatch.setattr(module, "monotonic", lambda: time[0])
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    adapter.run_id, adapter.instance_id = "run", "instance"
+    adapter.configured = adapter.monitor_power = True
+    data = {"ready": False, "active_run": "run", "instance_id": "instance", "wake_lock_held": True}
+    sent = []
+
+    class Phone:
+        def command(self, kind):
+            sent.append(kind)
+            return data
+
+    adapter.phone = Phone()
+    adapter.heartbeat()
+    adapter.heartbeat()
+    assert sent == ["PING"]
+    with pytest.raises(DeviceError, match="未就绪"):
+        adapter._idle_status("COLD")
+    time[0] += 3
+    data["wake_lock_held"] = False
+    with pytest.raises(LinkError, match="WakeLock"):
+        adapter.heartbeat()
+    time[0] += 3
+    data.update(instance_id="restarted", wake_lock_held=True)
+    with pytest.raises(LinkError, match="实例"):
+        adapter.heartbeat()
+    assert set(sent) == {"PING"}
+
+
+def test_display_evidence_requires_boundaries_and_exposes_transitions(tmp_path):
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    adapter.monitor_power = True
+    adapter.begin_sample()
+    adapter.power_anchor = 100
+    adapter.sample_attempt = "trial"
+    adapter._append_power({"display_state": "ON"}, 99, "ATTEMPT_START")
+    adapter._append_power({"display_state": "OFF"}, 101, "ATTEMPT_START")
+    assert adapter.screen_evidence()["display"] == "UNKNOWN"
+    adapter._append_power({"display_state": "OFF"}, 105, "ATTEMPT_END")
+    adapter.sample_complete = True
+    assert adapter.screen_evidence()["display"] == "OFF"
+    adapter._event("DEVICE_STATUS", {"seq": 1, "attempt_id": "trial", "monotonic_ns": 104,
+                  "utc_timestamp": "2026-12-07T00:00:00Z", "payload": {"display_state": "ON", "power_event": "INTERACTIVE_ON"}})
+    evidence = adapter.screen_evidence()
+    assert evidence["display"] == "MIXED"
+    assert [item["elapsed_ns"] for item in evidence["states"]] == [101, 104, 105]
+
+
+def test_legacy_phone_keeps_usb_v1_without_requiring_power_fields(tmp_path):
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    adapter.configured = True
+    adapter.phone = FakePhone()
+    adapter.heartbeat()  # No additional command or power requirement for legacy protocol peers.
+    assert adapter._idle_status("HOT")["ready"] is True
+    assert adapter.screen_evidence()["display"] == "UNKNOWN"

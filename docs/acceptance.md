@@ -18,7 +18,7 @@ HTML（可读）、CSV（逐次）、JSON（完整结构）三种必需格式；
 4. Mock 全链路：无硬件一键运行并输出报告；故障注入不误判 GNSS FAIL。
 5. Windows PySide6 smoke test：启动、停止、设备状态、实时指标与历史结果。
 6. ADB 发现与设备锁定：后台初次扫描和周期刷新，无设备禁用现场开始，单台自动选中，多台保留有效选择，过滤无线、unauthorized 和 offline，显示 ADB 超时。非当前设备插拔不干扰，当前设备掉线只将未完成轮次记为 INVALID，须手动恢复原手机。
-7. Android CI 执行 `testDebugUnitTest`、`lintDebug`、`assembleDebug` 并上传 `android-debug`。Artifact 含 `app-debug.apk`，Windows 一键脚本见 [一期使用说明](phase-one.md)。
+7. Android CI 执行 `testDebugUnitTest`、`lintDebug`、`assembleDebug` 并上传 `android-debug`。Artifact 含带 Android 版本的 Debug APK，Windows 一键脚本见 [灭屏测试与验收](android-screen-off-test.md)。
 8. 界面回归覆盖模式草稿、配置错误定位、现场证据校验、运行进度与历史明细。HTML 报告验证运行摘要、档位、证据和审计文件入口。
 
 ## 现场验收

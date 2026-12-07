@@ -14,12 +14,17 @@ from .transports import AdbTransport
 
 LOCATION_OFF_S = 2.0
 ASSISTANCE_WAIT_S = 30.0
+HEARTBEAT_S = 3.0
+POWER_FIELDS = ("screen_interactive", "display_state", "wake_lock_held", "power_save_mode",
+                "device_idle_mode", "battery_optimization_exempt", "charging", "battery_level",
+                "last_gnss_callback_elapsed_ns")
 
 
 class UsbGnssAdapter:
     def __init__(self, usb, adb, db_path, preparation, log=None, stop=None,
                  *, startup_mode="HOT", observation_s=30.0,
-                 location_off_s=LOCATION_OFF_S, assistance_wait_s=ASSISTANCE_WAIT_S):
+                 location_off_s=LOCATION_OFF_S, assistance_wait_s=ASSISTANCE_WAIT_S,
+                 require_screen_off=False, notify=None):
         self.usb, self.adb = usb, adb
         self.db_path = Path(db_path)
         self.preparation = preparation
@@ -36,6 +41,16 @@ class UsbGnssAdapter:
         self.prepared = None
         self.instance_id = None
         self.restore_location = False
+        self.require_screen_off = require_screen_off
+        self.notify = notify or (lambda *_: None)
+        self.monitor_power = False
+        self.configured = False
+        self.last_contact = 0
+        self.last_status = None
+        self.power_trace = []
+        self.power_anchor = None
+        self.sample_attempt = None
+        self.sample_complete = False
 
     def preflight(self):
         self.usb.check()
@@ -51,17 +66,26 @@ class UsbGnssAdapter:
             self.run_id = self.store.create_run(config)
             self.transport = AdbTransport(self.usb, self.adb)
             self.transport.connect()
-            self.phone = PhoneSession(self.transport, self.store, self.run_id,
-                                      lambda kind, event: self.log(kind + " " + str(event.get("seq"))))
+            self.phone = PhoneSession(self.transport, self.store, self.run_id, self._event)
             hello = self.phone.command("HELLO")
             if hello.get("ready") is not True or not hello.get("instance_id"):
                 raise DeviceError("手机定位服务未准备好")
             if hello.get("active_attempt") is not None:
                 raise DeviceError("手机已有其他活动试验")
             self.instance_id = hello["instance_id"]
-            self.phone.command("CONFIGURE_RUN", payload={"startup_mode": self.startup_mode})
+            self.monitor_power = hello.get("screen_off_monitor") is True
+            if self.require_screen_off and not self.monitor_power:
+                raise DeviceError("手机 APP 不支持灭屏运行保障，请升级至 Android APP v0.2.0")
+            arguments = {"startup_mode": self.startup_mode}
+            if self.monitor_power:
+                arguments["screen_off_monitor"] = True
+            configured = self.phone.command("CONFIGURE_RUN", payload=arguments)
+            self.configured = True
+            if self.monitor_power:
+                self._check_status(configured)
+                self._record_status(configured)
             self.log("手机 HELLO: " + str(hello.get("model")))
-            return hello
+            return {**hello, **({"power_at_configure": self.last_status} if self.monitor_power else {})}
         except Exception:
             self.stop_run()
             raise
@@ -75,6 +99,7 @@ class UsbGnssAdapter:
         while monotonic() < deadline:
             self._check_stop()
             self.usb.check()
+            self.heartbeat()
             delay = min(0.2, max(0, deadline - monotonic()))
             if self.stop is not None:
                 self.stop.wait(delay)
@@ -82,9 +107,71 @@ class UsbGnssAdapter:
                 sleep(delay)
         self._check_stop()
 
+    def wait_with_heartbeat(self, seconds):
+        self._wait_preparation(seconds)
+
+    def _check_status(self, status):
+        if (status.get("instance_id") != self.instance_id or status.get("active_run") != self.run_id
+                or status.get("local_stop") is True):
+            raise LinkError("手机服务实例或任务状态变化: " + str(status.get("last_error") or "RUN_CHANGED"))
+        if status.get("wake_lock_held") is not True:
+            raise LinkError("手机 WakeLock 未持有，灭屏运行保障失败: " + str(status.get("last_error") or "WAKE_LOCK_UNAVAILABLE"))
+
+    def _record_status(self, status):
+        self.last_contact = monotonic()
+        if self.monitor_power:
+            self.last_status = {key: status.get(key) for key in POWER_FIELDS}
+            self.notify("PHONE_POWER", self.last_status)
+            time = status.get("power_sample_elapsed_ns")
+            self._append_power(self.last_status, time, "PING_SNAPSHOT")
+
+    def heartbeat(self):
+        if not self.configured or monotonic() - self.last_contact < HEARTBEAT_S:
+            return
+        self.last_contact = monotonic()
+        if self.monitor_power:
+            status = self.phone.command("PING")
+            self._record_status(status)
+            self._check_status(status)
+
+    def begin_sample(self):
+        self.power_trace = []
+        self.sample_attempt = None
+        self.sample_complete = False
+        self.power_anchor = None
+
+    def _append_power(self, state, time, event, utc=None):
+        if self.power_anchor is None or type(time) is not int or time < self.power_anchor:
+            return
+        fields = {key: state.get(key) for key in POWER_FIELDS if key != "last_gnss_callback_elapsed_ns"}
+        if event != "PING_SNAPSHOT" or not self.power_trace or self.power_trace[-1]["state"] != fields:
+            self.power_trace.append({"elapsed_ns": time, "utc": utc, "event": event, "state": fields})
+
+    def _event(self, kind, event):
+        self.log(kind + " " + str(event.get("seq")))
+        payload = event["payload"]
+        if (kind == "DEVICE_STATUS" and payload.get("power_event")
+                and event["attempt_id"] in (None, self.sample_attempt)):
+            self._append_power(payload, event.get("monotonic_ns"), payload["power_event"], event.get("utc_timestamp"))
+
+    def screen_evidence(self):
+        trace = sorted(self.power_trace, key=lambda item: item["elapsed_ns"])
+        states = {item["state"]["display_state"] for item in trace}
+        boundaries = {item["event"] for item in trace}
+        if len(states - {None}) > 1 or {"INTERACTIVE_ON", "INTERACTIVE_OFF"} & boundaries:
+            display = "MIXED"
+        elif (not self.sample_complete or not {"ATTEMPT_START", "ATTEMPT_END"}.issubset(boundaries)
+              or not states or None in states):
+            display = "UNKNOWN"
+        else:
+            display = next(iter(states))
+        return {"display": display, "states": trace, "last_status": self.last_status,
+                "supported": self.monitor_power}
+
     def _shell(self, *args, cleanup=False):
         if not cleanup:
             self._check_stop()
+            self.heartbeat()
         self.usb.check()
         started = monotonic()
         timestamp = datetime.now(timezone.utc).isoformat()
@@ -118,6 +205,9 @@ class UsbGnssAdapter:
 
     def _idle_status(self, mode):
         status = self.phone.command("PING")
+        self._record_status(status)
+        if self.monitor_power:
+            self._check_status(status)
         if (status.get("ready") is not True or status.get("active_attempt") is not None
                 or status.get("local_stop") is True
                 or (self.instance_id is not None and status.get("instance_id") != self.instance_id)
@@ -202,6 +292,9 @@ class UsbGnssAdapter:
         self._check_stop()
         status = self._idle_status(mode)
         attempt_id = str(uuid4())
+        self.sample_attempt = attempt_id
+        self.power_anchor = status.get("power_sample_elapsed_ns")
+        self._record_status(status)
         if mode in ("COLD", "AGPS"):
             evidence = self._auto_cold(mode, attempt_id, status)
         elif mode == "WARM":
@@ -229,9 +322,12 @@ class UsbGnssAdapter:
         self.phone.command("PREPARE_ATTEMPT", attempt_id, {
             "startup_mode": self.startup_mode, "preparation_evidence": evidence})
         self._check_stop()
-        self.phone.command("START_ATTEMPT", attempt_id, {
+        started = self.phone.command("START_ATTEMPT", attempt_id, {
             "reference": reference,
             "observation_s": observation_s, "satellite_tolerance_ms": 2000})
+        if self.monitor_power:
+            self._record_status(started)
+            self._check_status(started)
         deadline = monotonic() + observation_s + 8
         satellite_frames = []
         while monotonic() < deadline:
@@ -239,6 +335,7 @@ class UsbGnssAdapter:
                 raise UserStop("USER_STOP")
             self.transport.check_connection()
             events = list(self.phone.drain(check=self.transport.check_connection))
+            self.last_contact = monotonic()
             for event in events:
                 if event["attempt_id"] != attempt_id or event["type"] != "SATELLITE_STATUS":
                     continue
@@ -265,6 +362,7 @@ class UsbGnssAdapter:
                         "ASSOCIATED_FRAME" if any(time == associated for time, _ in satellite_frames)
                         else "LAST_STATUS_FRAME"
                     )
+                self.sample_complete = True
                 return payload
             sleep(0.2)
         raise LinkError("未收到本轮 GNSS ATTEMPT_RESULT")
@@ -283,10 +381,20 @@ class UsbGnssAdapter:
                 self.phone.command("STOP_RUN")
                 status = self.phone.command("GET_STATUS")
                 ok = ok and status.get("active_attempt") is None
+                if self.monitor_power:
+                    self._record_status(status)
+                    ok = ok and status.get("active_run") is None and status.get("wake_lock_held") is False
                 list(self.phone.drain())
         except Exception as exc:
             self.log("STOP_RUN 失败: " + str(exc))
+            self.notify("PHONE_LINK_ERROR", str(exc))
             ok = False
+            if self.transport is not None and self.store is not None:
+                try:
+                    self.transport.reconnect()
+                    list(self.phone.drain())  # Read-only recovery. Never reconfigure or restart the trial.
+                except Exception as recovery:
+                    self.log("无法补传中断前的审计: " + str(recovery))
         finally:
             if self.transport is not None:
                 try:
@@ -299,4 +407,5 @@ class UsbGnssAdapter:
             self.store = None
             self.phone = None
             self.transport = None
+            self.configured = False
         return ok

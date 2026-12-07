@@ -27,6 +27,7 @@ data class CollectorDisplay(
     val recordCount: Long = 0,
     val manualActive: Boolean = false,
     val manualAccuracyM: Double? = null,
+    val wakeLockHeld: Boolean = false,
 ) {
     fun phase(): String = when {
         manualActive -> "独立采集中"

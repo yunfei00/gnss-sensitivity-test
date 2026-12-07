@@ -183,7 +183,7 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             notify("LEVEL", level.copy())
             try:
                 gss.set_power_dbm(power)
-                stop.wait(plan.settle_s)
+                getattr(phone, "wait_with_heartbeat", stop.wait)(plan.settle_s)
                 stop.check()
                 verified = gss.verify_power_dbm(power)
                 if verified is not True:
@@ -204,11 +204,16 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 stop.check()
                 started = monotonic()
                 number = len(level["attempts"]) + 1
+                begin_sample = getattr(phone, "begin_sample", None)
+                if begin_sample is not None:
+                    begin_sample()
                 notify("TRIAL", {"power_dbm": power, "number": number})
                 verdict, raw, fault = _attempt(config, power, gss, phone, stop)
                 item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
                         "elapsed_s": round(monotonic() - started, 3), "raw": raw,
                         "visible_satellites": raw.get("visible_satellites") if isinstance(raw, dict) else None}
+                if begin_sample is not None:
+                    item["screen"] = phone.screen_evidence()
                 level["attempts"].append(item)
                 if verdict["status"] == "INVALID":
                     consecutive += 1
@@ -288,6 +293,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             record["confirmed_threshold_dbm"] = None
             if plan.quick_sweep:
                 record["quick_boundary_found"] = False
+        if phone_touched and getattr(phone, "last_status", None) is not None:
+            record["phone_last_power"] = phone.last_status
         record["finished_utc"] = _now()
         _persist(path, record)
     return record

@@ -17,7 +17,7 @@
 
 ```powershell
 adb devices -l
-adb install -r .\app-debug.apk
+adb -s SERIAL install -r .\gnss-android-v0.2.0-debug.apk
 adb shell am start -n org.gnss.sensitivity/.MainActivity
 adb shell dumpsys package org.gnss.sensitivity
 adb shell dumpsys location

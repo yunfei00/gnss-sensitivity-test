@@ -9,6 +9,14 @@ from .presentation import reason_text
 MODES = {"quick": "快速试验", "fixed": "固定功率", "search": "临界点搜索"}
 COLUMNS = ("number", "power_dbm", "elapsed_s", "ttff_s", "horizontal_error_m",
            "visible_satellites", "used_in_fix", "status", "reason", "utc")
+SCREEN_COLUMNS = ("display_during_sample", "wake_lock_held", "battery_level", "charging")
+
+
+def screen_columns(row):
+    screen = row.get("screen") or {}
+    states = screen.get("states") or []
+    end = states[-1]["state"] if states else screen.get("last_status") or {}
+    return (screen.get("display", "UNKNOWN"), end.get("wake_lock_held"), end.get("battery_level"), end.get("charging"))
 
 
 def export_stage45(directory):
@@ -18,10 +26,11 @@ def export_stage45(directory):
     csv_path = directory / "report.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(COLUMNS)
+        writer.writerow((*COLUMNS, *SCREEN_COLUMNS))
         for row in rows:
+            values = (*(row.get(key) for key in COLUMNS), *screen_columns(row))
             writer.writerow([("'" + value if isinstance(value, str) and value.lstrip().startswith(
-                ("=", "+", "-", "@")) else value) for value in (row.get(key) for key in COLUMNS)])
+                ("=", "+", "-", "@")) else value) for value in values])
     def cells(values, kind="td"):
         return "<tr>" + "".join(f"<{kind}>{escape(str('—' if value is None else value))}</{kind}>" for value in values) + "</tr>"
     powers = ("档位 (dBm)", "PASS", "FAIL", "INVALID", "成功率", "档位结论")
@@ -34,6 +43,9 @@ def export_stage45(directory):
     power_note = ("<p>功率为按校准关系换算的设定档位；实际 RF 功率未独立测量或回读。"
                   "临界点仅代表设定功率下的测试结果。</p>" if command_only else "")
     explanation = escape(reason_text(task.get("reason")))
+    attempt_rows = "".join(cells([*(reason_text(row.get(k)) if k == 'reason' else row.get(k) for k in COLUMNS),
+                                  *screen_columns(row)]) for row in rows)
+    screen_headers = ("屏幕期间状态", "最后 WakeLock", "最后电量 %", "最后充电状态")
     heading = MODES[task["mode"]]
     threshold = task.get("confirmed_threshold_dbm")
     threshold_text = "未确认" if threshold is None else f"{threshold:g} dBm"
@@ -61,8 +73,8 @@ th{{background:#e6eef7;white-space:nowrap}}pre{{white-space:pre-wrap;overflow-wr
 <main><section><strong>{escape(task['status'])}</strong> · {explanation} · 确认临界点 {threshold_text}
 {qualification}{power_note}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
 <section><h2>档位汇总</h2><table><thead>{cells(powers, 'th')}</thead><tbody>{power_rows}</tbody></table></section>
-<section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC'), 'th')}</thead>
-<tbody>{''.join(cells(reason_text(row.get(k)) if k == 'reason' else row.get(k) for k in COLUMNS) for row in rows)}</tbody></table></section>
+<section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC', *screen_headers), 'th')}</thead>
+<tbody>{attempt_rows}</tbody></table></section>
 <section><details><summary>版本、环境、统计与审计</summary><pre>{escape(json.dumps(details, ensure_ascii=False, indent=2))}</pre></details></section>
 </main></html>"""
     html_path = directory / "report.html"

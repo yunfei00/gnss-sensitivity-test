@@ -82,11 +82,14 @@ class WorkflowWorker(QThread):
         self.directory, self.plan = directory, plan
         self.cancel = Event()
         self.stop = TaskStop(self.cancel, plan.task_timeout_s if plan else 120)
+        self.phone_adapter = None
 
     def check(self):
         self.stop.check()
         if self.usb is not None:
             self.usb.check()
+        if self.phone_adapter is not None:
+            self.phone_adapter.heartbeat()
 
     def info(self, message):
         self.message.emit("INFO", message)
@@ -209,7 +212,9 @@ class WorkflowWorker(QThread):
                     phone = UsbGnssAdapter(self.usb, self.adb, self.directory / "phone-audit.sqlite",
                                            None, self.info, self.stop, startup_mode="COLD",
                                            observation_s=self.plan.observation_s,
-                                           location_off_s=off, assistance_wait_s=assist)
+                                           location_off_s=off, assistance_wait_s=assist,
+                                           require_screen_off=True, notify=self.update.emit)
+                    self.phone_adapter = phone
             if self.plan:
                 evidence = {"ephemeris": v["ephemeris_path"] or None,
                             "ephemeris_metadata": inspect_ephemeris(v["ephemeris_path"]) if v["ephemeris_path"] else None,
@@ -286,6 +291,8 @@ class Stage45Page(QWidget):
         self.add_fields(content, CONNECTION, two=True)
         content.addWidget(self.gss_status)
         content.addWidget(self.phone_status)
+        self.phone_power = label("屏幕与后台状态待检查", "muted", True)
+        content.addWidget(self.phone_power)
         self.check_time = label("连接检查时间 —", "muted", True)
         content.addWidget(self.check_time)
         self.add_fields(content, {"ephemeris_path": ENV["ephemeris_path"]})
@@ -749,11 +756,13 @@ class Stage45Page(QWidget):
             self.set_ephemeris_data(data)
         elif kind == "PHONE_CHECKING":
             self.phone_status.setText("手机：USB 已连接 · 正在检查采集服务…")
+            self.phone_power.setText("屏幕与后台状态待检查")
         elif kind == "PHONE_ERROR":
             self.phone_check_error = True
             self.phone_checked_device = self.window.serial.currentData()
             self.phone_snapshot = None
             self.phone_status.setText("手机：采集服务检查失败 · " + str(data))
+            self.phone_power.setText("TCP 未验证 · 后台状态未知")
         elif kind == "PHONE":
             self.phone_check_error = False
             self.phone_checked_device = self.window.serial.currentData()
@@ -768,6 +777,22 @@ class Stage45Page(QWidget):
             self.phone_status.setText(
                 f"手机：{connection} · {data.get('model') or '手机'} · Android {data.get('android_version') or '未知'} · "
                 f"APP {data.get('app_version') or '未知'} · 采集服务{service} · {network} · Wi-Fi {wifi}")
+            if connection == "MOCK":
+                self.phone_power.setText("MOCK · 无实机电源状态")
+            elif data.get("screen_off_monitor") is True:
+                self.on_update("PHONE_POWER", data)
+            else:
+                self.phone_power.setText("TCP 已响应 · 请升级至 Android APP v0.2.0 以启用灭屏自动化")
+        elif kind == "PHONE_POWER":
+            screen = {"ON": "开启", "OFF": "关闭", "AMBIENT": "息屏显示", "ON_SUSPEND": "挂起"}
+            held = {True: "已持有", False: "未持有"}.get(data.get("wake_lock_held"), "未知")
+            battery = data.get("battery_level")
+            policies = [text for key, text in (("power_save_mode", "省电模式"), ("device_idle_mode", "Doze")) if data.get(key)]
+            self.phone_power.setText(f"屏幕：{screen.get(data.get('display_state'), '未知')} · TCP 已响应 · "
+                                     f"WakeLock {held} · 电量 {str(battery) + '%' if battery is not None else '未知'}"
+                                     + (" · " + " / ".join(policies) if policies else ""))
+        elif kind == "PHONE_LINK_ERROR":
+            self.phone_power.setText("TCP 或任务收尾未确认 · " + str(data))
         elif kind == "LEVEL":
             self.reset_counts()
         elif kind == "TRIAL":

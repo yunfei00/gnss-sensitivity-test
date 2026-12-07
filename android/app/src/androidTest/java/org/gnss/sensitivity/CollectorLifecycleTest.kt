@@ -4,11 +4,15 @@ import android.Manifest
 import android.content.Intent
 import android.location.LocationManager
 import android.os.SystemClock
+import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
+import java.net.Socket
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class CollectorLifecycleTest {
@@ -36,18 +40,100 @@ class CollectorLifecycleTest {
                 activity.startForegroundService(Intent(context, CollectorService::class.java).setAction("START_MANUAL"))
             }
             awaitState("Starting manual collection") { CollectorService.uiSnapshot.manualActive }
+            assertTrue(CollectorService.uiSnapshot.wakeLockHeld)
             assertFalse(CollectorService.uiSnapshot.connected)
             assertNull(CollectorService.uiSnapshot.activeAttempt)
             instrumentation.runOnMainSync {
                 activity.startService(Intent(context, CollectorService::class.java).setAction("STOP_MANUAL"))
             }
-            awaitState("Stopping manual collection") { !CollectorService.uiSnapshot.manualActive }
+            awaitState("Stopping manual collection") {
+                !CollectorService.uiSnapshot.manualActive && !CollectorService.uiSnapshot.wakeLockHeld
+            }
         } finally {
             instrumentation.runOnMainSync {
                 activity.stopService(Intent(context, CollectorService::class.java))
                 activity.finish()
             }
             awaitState("Destroying the service") { !CollectorService.running }
+        }
+    }
+
+    @Test fun configuredRunSurvivesActivityBackgroundAndCleansUpOnStopDisconnectAndLeaseExpiry() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val automation = instrumentation.uiAutomation
+        automation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_COARSE_LOCATION)
+        automation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val service = Intent(context, CollectorService::class.java).setAction("START_USB")
+        fun location(enabled: Boolean) {
+            ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("cmd location set-location-enabled $enabled"))
+                .use { it.readBytes() }
+        }
+        try {
+            instrumentation.runOnMainSync { activity.startForegroundService(service) }
+            awaitState("Listening on TCP 18765") { CollectorService.uiSnapshot.listening }
+            Socket("127.0.0.1", 18765).use { socket ->
+                socket.soTimeout = 5000
+                val read = socket.getInputStream().bufferedReader()
+                val write = socket.getOutputStream().bufferedWriter()
+                val run = UUID.randomUUID().toString()
+                fun command(type: String, args: JSONObject = JSONObject(), attempt: String? = null): JSONObject {
+                    val request = envelope(type, run, attempt, args)
+                    write.write(request.toString() + "\n"); write.flush()
+                    val response = JSONObject(read.readLine())
+                    val payload = response.getJSONObject("payload")
+                    assertEquals(response.toString(), "DEVICE_STATUS", response.getString("type"))
+                    assertEquals(request.getString("message_id"), payload.getString("response_to"))
+                    return payload
+                }
+                val idle = command("HELLO")
+                assertEquals(BuildConfig.VERSION_NAME, idle.getString("app_version"))
+                assertFalse(idle.getBoolean("wake_lock_held"))
+                val config = JSONObject().put("screen_off_monitor", true)
+                assertTrue(command("CONFIGURE_RUN", config).getBoolean("wake_lock_held"))
+                instrumentation.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
+                location(false)
+                val preparation = command("PING")
+                assertFalse(preparation.getBoolean("ready"))
+                assertTrue(preparation.getBoolean("wake_lock_held"))
+                assertEquals(idle.getString("instance_id"), preparation.getString("instance_id"))
+                location(true)
+                repeat(2) {
+                    val id = UUID.randomUUID().toString()
+                    assertTrue(command("PREPARE_ATTEMPT", JSONObject().put("startup_mode", "HOT")
+                        .put("preparation_evidence", "emulator lifecycle"), id).getBoolean("wake_lock_held"))
+                    assertTrue(command("START_ATTEMPT", JSONObject().put("reference", JSONObject.NULL)
+                        .put("observation_s", 20.3).put("satellite_tolerance_ms", 2000), id).getBoolean("wake_lock_held"))
+                    assertTrue(command("STOP_ATTEMPT", attempt = id).getBoolean("wake_lock_held"))
+                    assertTrue(command("PING").isNull("active_attempt"))
+                }
+                assertFalse(command("STOP_RUN").getBoolean("wake_lock_held"))
+                assertFalse(command("STOP_RUN").getBoolean("wake_lock_held"))
+                assertTrue(command("CONFIGURE_RUN", config).getBoolean("wake_lock_held"))
+                // Keep the socket open without heartbeats; PING after expiry must not resurrect the task.
+                val until = SystemClock.elapsedRealtime() + 18_000
+                while (CollectorService.uiSnapshot.activeRun != null && SystemClock.elapsedRealtime() < until) {
+                    SystemClock.sleep(100)
+                }
+                assertNull(CollectorService.uiSnapshot.activeRun)
+                val expired = command("PING")
+                assertFalse(expired.getBoolean("wake_lock_held"))
+                assertEquals("TASK_LEASE_EXPIRED", expired.getString("last_error"))
+                assertTrue(command("CONFIGURE_RUN", config).getBoolean("wake_lock_held"))
+            }
+            awaitState("Releasing the run after TCP disconnect") {
+                CollectorService.uiSnapshot.activeRun == null && !CollectorService.uiSnapshot.wakeLockHeld
+            }
+            assertTrue(CollectorService.running)
+        } finally {
+            location(true)
+            instrumentation.runOnMainSync {
+                activity.stopService(service)
+                activity.finish()
+            }
+            awaitState("Destroying the service") { !CollectorService.running && !CollectorService.uiSnapshot.wakeLockHeld }
         }
     }
 }

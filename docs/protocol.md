@@ -23,5 +23,13 @@ P0–P5 实现中，每条请求收到一条同步 JSONL 业务响应。响应�
 
 ATTEMPT_RESULT 的 `integrity` 为 `COMPLETE` 或 `INVALID`。获得首次定位时使用 `status=OBSERVED`，包含手机 t0、首次定位时间戳、坐标、来源、卫星时间戳及关联依据，Windows 根据原始字段独立计算 PASS/FAIL。采集健康且观察窗口无定位时使用 `FAIL/TIMEOUT`。停止时保留 INVALID 及原因。
 
+## Android v0.2.0 灭屏扩展
+
+帧结构和协议版本仍为 1。支持方在 HELLO、PING、GET_STATUS 的业务响应中返回 `screen_off_monitor=true`，并附带 `screen_interactive`、`display_state`（ON/OFF/AMBIENT/ON_SUSPEND，未知为 null）、`wake_lock_held`、`power_save_mode`、`device_idle_mode`、`battery_optimization_exempt`、`charging`、`battery_level`、`last_gnss_callback_elapsed_ns`、`last_run_contact_elapsed_ns` 和 `power_sample_elapsed_ns`。`active_run`、`active_attempt`、`instance_id` 延续既有语义。`app_version` 来自实际 Android 构建配置。
+
+新版桌面在 CONFIGURE_RUN 的 payload 中加入 `screen_off_monitor=true`，协商 15 秒通信租约。有效同任务请求续约。空闲准备或功率稳定期按约 3 秒发送 PING，采集期的 FETCH_EVENTS 和 ACK 也提供存活证据。位置服务主动关闭时仅核对当前任务、实例及 WakeLock。旧客户端不带该字段时采用 10 分钟兼容租约，原帧与操作保持兼容。无任务的空闲 TCP 不走任务租约。Android 命令分发等待上限 4 秒，桌面响应等待上限 5 秒，连接建立上限 2 秒。
+
+手机在 SQLite 中写入 `DEVICE_STATUS.payload.power_event`。启动、终止、试验边界与变更事件携带手机 UTC 和单调时间。试验结束还记录最近卫星回调及 Android 接收机启动回调标记。TCP 断开、租约到期或锁丢失结束旧任务及定位请求。桌面可补传既有事件，补传过程不重新配置或重启试验。
+
 ## 时钟
 手机内部用单调时钟计算 TTFF；上位机与手机 UTC 仅用于事件排序审计；需要同步时记录 RTT 和偏差估计，不能直接跨设备时间相减测 TTFF。

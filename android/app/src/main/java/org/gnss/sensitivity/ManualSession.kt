@@ -13,7 +13,8 @@ internal class ManualSession(
     handler: Handler,
     private val changed: (ManualSession) -> Unit,
     private val failed: (String) -> Unit,
-    private val record: (String, org.json.JSONObject) -> Unit
+    private val record: (String, org.json.JSONObject) -> Unit,
+    private val satelliteCallback: (Long) -> Unit = {}
 ) : LocationListener {
     var satellites: List<DisplaySatellite> = emptyList()
         private set
@@ -26,8 +27,11 @@ internal class ManualSession(
     private var t0 = 0L
     private var running = false
     private val callback = object : GnssStatus.Callback() {
+        override fun onStopped() { if (running) failed("GNSS_STOPPED") }
+
         override fun onSatelliteStatusChanged(status: GnssStatus) {
             if (!running) return
+            satelliteCallback(SystemClock.elapsedRealtimeNanos())
             satellites = List(status.satelliteCount) { i ->
                 DisplaySatellite(status.getConstellationType(i), status.getSvid(i),
                     status.getCn0DbHz(i).toDouble(), status.usedInFix(i),

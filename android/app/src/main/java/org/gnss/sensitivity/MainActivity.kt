@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
@@ -38,6 +39,8 @@ class MainActivity : Activity() {
     private lateinit var diagnosticsTab: Button
     private lateinit var phase: TextView
     private lateinit var connection: TextView
+    private lateinit var backgroundStatus: TextView
+    private lateinit var batterySettings: Button
     private lateinit var identifiers: TextView
     private lateinit var ttff: TextView
     private lateinit var error: TextView
@@ -91,7 +94,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(16), dp(20), dp(18))
         }
         header.addView(text(getString(R.string.app_name), 22, Color.WHITE, true))
-        header.addView(text("Android GNSS · 独立采集 / 自动化测试", 13, 0xffc7d7eb.toInt()))
+        header.addView(text("Android GNSS v${BuildConfig.VERSION_NAME} · 独立采集 / 自动化测试", 13, 0xffc7d7eb.toInt()))
         content.addView(header)
 
         val tabs = LinearLayout(this).apply { setPadding(dp(16), dp(8), dp(16), dp(2)) }
@@ -148,6 +151,15 @@ class MainActivity : Activity() {
             controls.addView(start, weighted())
             controls.addView(stop, weighted())
             addView(controls)
+        })
+        addView(card("后台运行").apply {
+            backgroundStatus = text("", 13, muted)
+            addView(backgroundStatus)
+            batterySettings = action("查看系统电池优化设置") {
+                runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                    .onFailure { Toast.makeText(this@MainActivity, "请在系统设置中检查此 APP 的电池策略", Toast.LENGTH_LONG).show() }
+            }
+            addView(batterySettings)
         })
         addView(card("试验与定位").apply {
             identifiers = text("", 13, muted).also { it.setTextIsSelectable(true) }
@@ -218,6 +230,16 @@ class MainActivity : Activity() {
     private fun render() {
         val snapshot = CollectorService.uiSnapshot
         val running = CollectorService.running
+        val exempt = getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+        val wake = if (snapshot.wakeLockHeld) "WakeLock 已持有" else "WakeLock 未持有"
+        val state = when {
+            !running -> "请在此启动采集服务"
+            snapshot.wakeLockHeld -> "任务正在持有 CPU 唤醒锁，可以灭屏"
+            snapshot.activeRun != null || snapshot.manualActive -> "任务的灭屏保障不可用"
+            else -> "等待采集任务，允许灭屏"
+        }
+        backgroundStatus.show("$state\n$wake · ${if (exempt) "已豁免电池优化" else "按系统电池优化策略运行"}")
+        batterySettings.visibility = if (exempt) View.GONE else View.VISIBLE
         if (snapshot.manualActive || snapshot.activeRun != null || (!manualMode && snapshot.listening)) requestingService = false
         if (snapshot.manualActive) manualMode = true
         if (snapshot.activeRun != null) manualMode = false
