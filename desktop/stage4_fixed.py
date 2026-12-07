@@ -111,7 +111,15 @@ def run_fixed_power(plan, cmw, gss, phone, output, stop=None, notify=None):
                 raise DeviceError("LTE RRC 连接丢失")
             if gss.verify_power_dbm(plan.power_dbm) is not True:
                 raise DeviceError("本轮开始前 GNSS 功率未核验")
+            notify("ATTEMPT_PREPARE", {"number": len(record["attempts"]) + 1,
+                                       "startup_mode": plan.startup_mode})
             phone.prepare(plan.startup_mode)
+            if stop.is_set():
+                raise UserStop("USER_STOP")
+            if (cmw is not None and not cmw.rrc_connected()) or gss.verify_power_dbm(plan.power_dbm) is not True:
+                raise DeviceError("准备后 LTE（若启用）或 GNSS 功率状态未核验")
+            notify("ATTEMPT_RUNNING", {"number": len(record["attempts"]) + 1,
+                                       "observation_s": plan.observation_s})
             payload = phone.attempt(config.reference, plan.observation_s)
             if not isinstance(payload, dict):
                 raise DeviceError("手机未返回有效原始遥测")
