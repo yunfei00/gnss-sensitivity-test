@@ -12,10 +12,14 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class CollectorLifecycleTest {
-    private fun awaitState(predicate: () -> Boolean) {
+    private fun awaitState(action: String, predicate: () -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + 15000
         while (!predicate() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
-        assertTrue("Collector state did not converge", predicate())
+        if (predicate()) return
+        val threads = Thread.getAllStackTraces().entries.filter { it.key.name in setOf("main", "gnss-events") }
+            .joinToString("\n") { (thread, stack) -> "${thread.name}: ${stack.joinToString("\n")}" }
+        fail("$action did not complete. running=${CollectorService.running}, " +
+            "manual=${CollectorService.uiSnapshot.manualActive}, error=${CollectorService.uiSnapshot.lastError}\n$threads")
     }
 
     @Test fun manualStartStopWithoutHost() {
@@ -31,19 +35,19 @@ class CollectorLifecycleTest {
             instrumentation.runOnMainSync {
                 activity.startForegroundService(Intent(context, CollectorService::class.java).setAction("START_MANUAL"))
             }
-            awaitState { CollectorService.uiSnapshot.manualActive }
+            awaitState("Starting manual collection") { CollectorService.uiSnapshot.manualActive }
             assertFalse(CollectorService.uiSnapshot.connected)
             assertNull(CollectorService.uiSnapshot.activeAttempt)
             instrumentation.runOnMainSync {
                 activity.startService(Intent(context, CollectorService::class.java).setAction("STOP_MANUAL"))
             }
-            awaitState { !CollectorService.uiSnapshot.manualActive }
+            awaitState("Stopping manual collection") { !CollectorService.uiSnapshot.manualActive }
         } finally {
             instrumentation.runOnMainSync {
                 activity.stopService(Intent(context, CollectorService::class.java))
                 activity.finish()
             }
-            awaitState { !CollectorService.running }
+            awaitState("Destroying the service") { !CollectorService.running }
         }
     }
 }

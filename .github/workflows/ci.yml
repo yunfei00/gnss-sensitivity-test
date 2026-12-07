@@ -88,7 +88,11 @@ jobs:
         with:
           api-level: 35
           arch: x86_64
-          script: gradle -p android --no-daemon connectedDebugAndroidTest
+          script: >-
+            gradle -p android --no-daemon connectedDebugAndroidTest ||
+            (mkdir -p android/app/build/outputs/androidTest-results;
+            adb -s emulator-5554 logcat -d -v threadtime > android/app/build/outputs/androidTest-results/emulator-logcat.txt;
+            exit 1)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
