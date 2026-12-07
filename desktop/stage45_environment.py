@@ -1,6 +1,7 @@
 """Read-only environment evidence; never infer instrument loading from local files."""
 from datetime import datetime
 import gzip
+import zlib
 from pathlib import Path
 
 MAX_NAV_BYTES = 64 * 1024 * 1024
@@ -80,7 +81,7 @@ def inspect_ephemeris(path):
             result.update(status="GPS_EPOCHS_READ", epoch_start=earliest.isoformat(sep=" "),
                           epoch_end=latest.isoformat(sep=" "), epoch_time_system="GPS",
                           gps_prns=len(satellites))
-    except (OSError, ValueError, EOFError) as exc:
+    except (OSError, ValueError, EOFError, zlib.error) as exc:
         result.update(status="NOT_PARSED", reason=str(exc))
     return result
 

@@ -114,13 +114,13 @@ class WorkflowWorker(QThread):
             try:
                 transport.connect()
                 phone = PhoneSession(transport, store, run, lambda *_: None).command("HELLO")
+                self.check()
                 try:
-                    self.check()
                     phone["android_version"] = run_adb(
                         self.adb, "shell", "getprop", "ro.build.version.release", serial=self.usb.device.serial)
-                    self.check()
                 except DeviceError as exc:
                     self.info("Android 版本读取失败: " + str(exc))
+                self.check()
                 self.update.emit("PHONE", phone)
             finally:
                 transport.disconnect()
