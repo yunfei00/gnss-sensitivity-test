@@ -121,19 +121,43 @@ def test_stop_preserves_completed_data(tmp_path, mode):
     assert result["levels"][0]["valid"] == 1
 
 
-@pytest.mark.parametrize("step,expected", [(5,[-120,-125,-130]), (2,[-120,-122,-124,-126]), (1,[-120,-121,-122,-123,-124,-125,-126]), (0.5,[-120-i*0.5 for i in range(12)])])
-def test_quick_sweep_stops_at_first_failed_level(tmp_path, step, expected):
+@pytest.mark.parametrize("step", [5, 2, 1, 0.5])
+@pytest.mark.parametrize("start,threshold", [(-120,-125), (-130,-125.3), (-120,-120.0), (-120,-139.8)])
+def test_quick_sweep_refines_to_half_db(tmp_path, step, start, threshold):
     gss = Gss()
-    phone = Phone(gss=gss, passing_through=-125)
-    result = run_task(plan(mode="quick", quick_sweep=True, quick_step_db=step,
+    phone = Phone(gss=gss, passing_through=threshold)
+    result = run_task(plan(mode="quick", power_dbm=start, quick_sweep=True, quick_step_db=step,
                            quick_count=3, maximum_levels=200), gss, phone, tmp_path)
-    assert result["status"] == "FINISHED" and result["reason"] == "QUICK_FIRST_FAIL"
-    assert [level["power_dbm"] for level in result["levels"]] == expected
-    assert result["quick_candidate_dbm"] == expected[-2]
-    assert result["quick_failed_dbm"] == expected[-1]
+    assert result["status"] == "FINISHED" and result["reason"] == "QUICK_BOUNDARY"
+    assert result["quick_boundary_found"] is True
+    assert result["quick_failed_dbm"] < threshold <= result["quick_candidate_dbm"]
+    assert 0 < result["quick_bracket_width_db"] <= 0.5
+    powers = [level["power_dbm"] for level in result["levels"]]
+    assert len(powers) == len(set(powers))
+    assert all(-140 <= power <= -110 for power in powers)
     assert result["confirmed_threshold_dbm"] is None
-    assert phone.calls == 3 * len(expected)
+    assert phone.calls == 3 * len(powers)
     assert phone.stopped and gss.stopped
+
+
+def test_quick_sweep_coarse_failure_refines_instead_of_stopping(tmp_path):
+    gss = Gss()
+    result = run_task(plan(mode="quick", quick_sweep=True, quick_step_db=5, maximum_levels=200),
+                      gss, Phone(gss=gss, passing_through=-125), tmp_path)
+    assert [level["power_dbm"] for level in result["levels"]] == [-120,-125,-130,-127,-126,-125.5]
+    assert result["quick_candidate_dbm"] == -125
+    assert result["quick_failed_dbm"] == -125.5
+
+
+def test_quick_sweep_all_fail_stops_at_upper_bound_without_candidate(tmp_path):
+    gss = Gss()
+    result = run_task(plan(mode="quick", quick_sweep=True, quick_step_db=5,
+                           quick_maximum_dbm=-110, maximum_levels=200),
+                      gss, Phone(gss=gss, passing_through=-100), tmp_path)
+    assert result["reason"] == "QUICK_NO_PASS"
+    assert not result["quick_boundary_found"]
+    assert result["quick_candidate_dbm"] is None
+    assert [level["power_dbm"] for level in result["levels"]] == [-120,-115,-110]
 
 
 def test_quick_sweep_invalid_retried_and_floor_not_crossed(tmp_path):

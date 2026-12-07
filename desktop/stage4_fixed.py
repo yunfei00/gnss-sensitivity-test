@@ -10,7 +10,7 @@ import math
 
 from . import __version__
 from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserStop, evaluate
-from .stage5_sweep import next_power
+from .stage5_sweep import next_power, next_quick_power, quick_bracket
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class TestPlan:
     quick_sweep: bool = False
     quick_step_db: float = 1.0
     quick_minimum_dbm: float = -140.0
+    quick_maximum_dbm: float = -110.0
 
     def __post_init__(self):
         numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
@@ -45,7 +46,8 @@ class TestPlan:
         if self.quick_sweep:
             if (self.mode != "quick" or self.quick_step_db not in (5, 2, 1, 0.5)
                     or not math.isfinite(self.quick_minimum_dbm)
-                    or self.quick_minimum_dbm > self.power_dbm
+                    or not math.isfinite(self.quick_maximum_dbm)
+                    or not self.quick_minimum_dbm <= self.power_dbm <= self.quick_maximum_dbm
                     or not 1 <= self.maximum_levels <= 200):
                 raise ValueError("快速下探步长、功率下限或档数无效")
         if self.mode == "search":
@@ -169,10 +171,13 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             _persist(path, record)
             notify("TIME_SYNC", alignment)
         completed = {}
+        quick_step = plan.quick_step_db
         while power is not None:
             stop.check()
             level = {"power_dbm": power, "status": "RUNNING", "valid": 0,
                      "passed": 0, "failed": 0, "invalid": 0, "attempts": []}
+            if plan.quick_sweep:
+                level["search_step_db"] = quick_step
             record["levels"].append(level)
             _persist(path, record)
             notify("LEVEL", level.copy())
@@ -225,23 +230,21 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             if plan.quick_sweep:
                 level["verdict"] = "PASS" if level["passed"] == plan.quick_count else "FAIL"
                 completed[power] = level["verdict"]
-                passes = [value for value, verdict in completed.items() if verdict == "PASS"]
-                record["quick_candidate_dbm"] = min(passes, default=None)
-                record["quick_failed_dbm"] = power if level["verdict"] == "FAIL" else None
+                passed, failed = quick_bracket(completed)
+                candidate, reason, next_step = next_quick_power(
+                    completed, power, plan.quick_minimum_dbm, plan.quick_maximum_dbm,
+                    plan.quick_step_db, plan.maximum_levels)
+                width = round(passed - failed, 8) if passed is not None and failed is not None else None
+                record.update(quick_candidate_dbm=passed, quick_failed_dbm=failed,
+                              quick_bracket_width_db=width,
+                              quick_boundary_found=reason == "QUICK_BOUNDARY", reason=reason)
                 _persist(path, record)
                 notify("QUICK_LEVEL", {"power_dbm": power, "verdict": level["verdict"],
-                                      "candidate_dbm": record["quick_candidate_dbm"],
-                                      "failed_dbm": record["quick_failed_dbm"]})
-                if level["verdict"] == "FAIL":
-                    record["reason"] = "QUICK_FIRST_FAIL"
-                    break
-                if power <= plan.quick_minimum_dbm:
-                    record["reason"] = "MIN_POWER_REACHED"
-                    break
-                if len(completed) >= plan.maximum_levels:
-                    record["reason"] = "MAX_LEVELS_REACHED"
-                    break
-                power = max(plan.quick_minimum_dbm, round(power - plan.quick_step_db, 8))
+                                      "candidate_dbm": passed, "failed_dbm": failed,
+                                      "width_db": width, "next_power_dbm": candidate,
+                                      "next_step_db": next_step})
+                stop.check()
+                power, quick_step = candidate, next_step
                 continue
             if plan.mode != "quick":
                 level["verdict"] = "PASS" if level["passed"] >= PASS_COUNT else "FAIL"
@@ -263,6 +266,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         reason = "TASK_TIMEOUT" if isinstance(exc, UserStop) and not stop.event.is_set() and stop.is_set() else str(exc)
         record["status"] = "STOPPED" if isinstance(exc, UserStop) and reason == "USER_STOP" else "PAUSED"
         record["reason"] = reason
+        if plan.quick_sweep:
+            record["quick_boundary_found"] = False
         if record["levels"] and record["levels"][-1]["status"] == "RUNNING":
             record["levels"][-1]["status"] = record["status"]
     finally:
@@ -281,6 +286,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             record["shutdown_issues"] = issues
             record.pop("verdict", None)
             record["confirmed_threshold_dbm"] = None
+            if plan.quick_sweep:
+                record["quick_boundary_found"] = False
         record["finished_utc"] = _now()
         _persist(path, record)
     return record

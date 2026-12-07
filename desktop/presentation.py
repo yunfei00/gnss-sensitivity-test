@@ -17,6 +17,8 @@ REASONS = {
     "INVALID_TELEMETRY": "遥测数据不完整", "TRANSPORT_ERROR": "通信异常",
     "HOST_INTERRUPTED": "上位机运行中断", "HOST_ERROR": "上位机异常",
     "QUICK_FIRST_FAIL": "快速下探遇到首个失败档，已停止",
+    "QUICK_BOUNDARY": "快速临界区间已找到（0.5 dB 精度）",
+    "QUICK_NO_PASS": "已到达功率上限，未找到通过档",
     "QUICK_COMPLETE": "快速测试完成", "FIXED_COMPLETE": "固定功率测试完成",
     "ADJACENT_BOUNDARY": "已确认相邻通过与未通过档位", "INVALID_LIMIT": "无效样本达到限制",
     "POWER_BOUND_REACHED": "已到达搜索功率边界", "TASK_TIMEOUT": "达到任务超时限制",

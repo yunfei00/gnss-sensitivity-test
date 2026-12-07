@@ -65,6 +65,7 @@ def build_plan(mode, v, mock=False):
                     quick_sweep=bool(mode == "quick" and v.get("quick_sweep")),
                     quick_step_db=float(v.get("step", 1)),
                     quick_minimum_dbm=float(v.get("quick_floor", -140)),
+                    quick_maximum_dbm=float(v.get("quick_ceiling", -110)),
                     quick_count=int(v["count"]), observation_s=float(v["observation"]),
                     settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
                     consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
@@ -201,6 +202,7 @@ class WorkflowWorker(QThread):
                     calibration.to_reference_db(self.plan.power_dbm)
                     if self.plan.quick_sweep:
                         calibration.to_reference_db(self.plan.quick_minimum_dbm)
+                        calibration.to_reference_db(self.plan.quick_maximum_dbm)
                     if self.plan.mode == "search":
                         calibration.to_reference_db(self.plan.minimum_dbm)
                         calibration.to_reference_db(self.plan.maximum_dbm)
@@ -329,13 +331,13 @@ class Stage45Page(QWidget):
         q.addWidget(self.power_label)
         self.add_fields(q, QUICK)
         opts = QFormLayout()
-        self.step = self.combo("step", ["1", "5", "2", "0.5"])
-        self.quick_sweep = QCheckBox("自动向下搜索（首个失败档停止）")
+        self.step = self.combo("step", ["5", "2", "1", "0.5"])
+        self.quick_sweep = QCheckBox("自动搜索临界点（0.5 dB 精度）")
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
         q.addWidget(self.quick_sweep)
         self.count = self.combo("count", ["1", "3", "5"])
-        opts.addRow("下探/调整步长 (dB)", self.step)
+        opts.addRow("初始/手动步长 (dB)", self.step)
         opts.addRow("每档试验次数", self.count)
         q.addLayout(opts)
         buttons = QGridLayout()
@@ -633,8 +635,10 @@ class Stage45Page(QWidget):
             if action in MODES:
                 if action == "quick" and v["quick_sweep"]:
                     v["quick_floor"] = float(v["quick_min"]) if v["quick_min"] else (-140.0 if mock else float(v["low"]))
+                    v["quick_ceiling"] = max(-110.0, float(v["target"])) if mock else float(v["high"])
                     if not mock:
                         calibration.to_reference_db(v["quick_floor"])
+                        calibration.to_reference_db(v["quick_ceiling"])
                 plan = build_plan(action, v, mock)
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
@@ -772,7 +776,12 @@ class Stage45Page(QWidget):
             self.window.show_state("RUNNING", trial)
         elif kind == "QUICK_LEVEL":
             self.quick_candidate = data["candidate_dbm"]
-            self.quick_candidate_label.setText(f"快速候选通过档 {quantity(self.quick_candidate, 'dBm')} · 当前档 {data['power_dbm']:g} dBm {data['verdict']}")
+            width = data.get("width_db")
+            next_power = data.get("next_power_dbm")
+            self.quick_candidate_label.setText(
+                f"通过档 {quantity(self.quick_candidate, 'dBm')} · 失败档 {quantity(data.get('failed_dbm'), 'dBm')}"
+                + (f" · 区间 {width:g} dB" if width is not None else "")
+                + (f" · 下一档 {next_power:g} dBm（步长 {data['next_step_db']:g} dB）" if next_power is not None else ""))
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
             if (data.get("evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK":
@@ -854,8 +863,13 @@ class Stage45Page(QWidget):
             if self.worker.action == "quick" and self.worker.plan and self.worker.plan.quick_sweep:
                 self.quick_candidate = result.get("quick_candidate_dbm")
                 failed = result.get("quick_failed_dbm")
-                self.quick_candidate_label.setText(f"快速候选通过档 {quantity(self.quick_candidate, 'dBm')} · 首个失败档 {quantity(failed, 'dBm')}（非正式临界点）")
-                if state == "FINISHED" and self.quick_candidate is not None:
+                width = result.get("quick_bracket_width_db")
+                found = state == "FINISHED" and result.get("quick_boundary_found") is True
+                self.quick_candidate_label.setText(
+                    ("快速临界区间已找到" if found else "快速临界区间未确认")
+                    + f" · 通过档 {quantity(self.quick_candidate, 'dBm')} · 失败档 {quantity(failed, 'dBm')}"
+                    + (f" · 区间 {width:g} dB" if width is not None else "") + "（非正式验收）")
+                if found and self.quick_candidate is not None:
                     self.transfer()
             elif self.worker.action == "quick" and state == "FINISHED":
                 self.transfer()
