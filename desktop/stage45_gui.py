@@ -109,7 +109,8 @@ class WorkflowWorker(QThread):
             state, scenario = run_operation(v["host"], int(v["port"]), b"\n", ["SC_NAME"], None,
                                             self.info, check=self.stop.check, command_timeout=8)
             scenario = normalize_scenario(scenario)
-            gss_ready = bool(identity and scenario and state in (2, 4, 5))
+            allowed = (2, 4, 5, 7) if v.get("version") == "6.00.02" else (2, 4, 5)
+            gss_ready = bool(identity and scenario and state in allowed)
             self.update.emit("GSS", {"identity": identity, "scenario": scenario, "state": state,
                                      "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         except Exception as exc:
@@ -173,10 +174,10 @@ class WorkflowWorker(QThread):
                     evidence = {"source": "MOCK", "readback_utc": current.isoformat(),
                                 "readback_beijing": current.astimezone().isoformat()}
                 else:
-                    def run(commands, expected=None, cleanup=False):
+                    def run(commands, expected=None, cleanup=False, timeout=30):
                         return run_operation(v["host"], int(v["port"]), b"\n", commands, expected,
                                              self.info, check=None if cleanup else self.stop.check,
-                                             timeout=30, command_timeout=8)
+                                             timeout=timeout, command_timeout=8)
                     evidence = synchronize_scenario_time(run, v["scenario"], v["version"], log=self.info)
                 self.update.emit("TIME_SYNC", evidence)
                 self.completed.emit({"status": "TIME_SYNCED", "evidence": evidence})
@@ -751,7 +752,8 @@ class Stage45Page(QWidget):
         if kind == "GSS":
             self.gss_snapshot = dict(data)
             self.fields["scenario"].setText(normalize_scenario(data["scenario"]))
-            loaded = bool(data["identity"] and data["scenario"] and data["state"] in (2, 4, 5))
+            allowed = (2, 4, 5, 7) if self.version.currentText() == "6.00.02" else (2, 4, 5)
+            loaded = bool(data["identity"] and data["scenario"] and data["state"] in allowed)
             self.gss_status.setText(f"GSS7000：{'连接正常 · 场景已加载' if loaded else '场景未就绪'} · "
                                     f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'}")

@@ -28,14 +28,17 @@ def exchange(host, port, command, tx_end, rx_end, timeout=30):
         raise DeviceError("请输入有效地址和端口")
     if tx_end not in (b"", b"\n", b"\r", b"\r\n") or rx_end not in (b"", b"\n", b"\r", b"\r\n", XML_END):
         raise DeviceError("无效结束符")
+    from time import monotonic
+    deadline = monotonic() + timeout
     with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise DeviceError("连接超时；未发送控制命令")
+        sock.settimeout(remaining)
         sock.sendall(command.encode("ascii") + tx_end)
         if not rx_end:
             return "已发送；未请求响应，不代表执行成功"
         data = bytearray()
-        from time import monotonic
-        deadline = monotonic() + timeout
         while len(data) < 65536:
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -73,24 +76,36 @@ def checked_response(raw):
 
 def run_operation(host, port, tx_end, commands, expected, emit, timeout=120, *, check=None, command_timeout=30):
     from time import monotonic, sleep
+    # A tuple of acceptable states requests a bounded transition, including
+    # the initial control response and all NULL polls.
+    bounded = isinstance(expected, (tuple, list, set, frozenset))
+    deadline = monotonic() + timeout if bounded else None
+    accepted = tuple(expected) if bounded else (expected,)
     def send(command):
         if check is not None:
             check()
+        limit = command_timeout
+        if deadline is not None:
+            limit = min(limit, deadline - monotonic())
+            if limit <= 0:
+                raise DeviceError(f"等待状态 {accepted} 超时（{timeout:g} 秒），不自动重发控制命令")
         emit("发送: " + command)
-        if command_timeout == 30:
+        if limit == 30:
             raw = exchange(host, port, command, tx_end, XML_END)
         else:
-            raw = exchange(host, port, command, tx_end, XML_END, timeout=command_timeout)
+            raw = exchange(host, port, command, tx_end, XML_END, timeout=limit)
         emit("响应: " + raw)
         emit(describe_response(raw))
         return checked_response(raw)
     for command in commands:
         state, data = send(command)
     if expected is not None:
-        deadline = monotonic() + timeout
-        while state != expected:
-            if monotonic() >= deadline:
-                raise DeviceError("状态未达到预期；请检查仪表，不自动重发控制命令")
-            sleep(1)
+        if deadline is None:
+            deadline = monotonic() + timeout
+        while state not in accepted:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise DeviceError(f"等待状态 {accepted} 超时（{timeout:g} 秒），不自动重发控制命令")
+            sleep(min(0.25 if bounded else 1, remaining))
             state, data = send("NULL")
     return state, data

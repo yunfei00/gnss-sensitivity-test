@@ -55,41 +55,90 @@ def test_v6_rejects_unusable_power_query(monkeypatch):
         instrument(monkeypatch, remote="unsupported")
 
 
-def test_time_sync_uses_exact_field_verified_order():
+
+@pytest.mark.parametrize("initial,ended,transition", [
+    (5, 7, ["-,EN,1", "-,RW"]),
+    (5, 2, ["-,EN,1"]),
+    (7, 7, ["-,RW"]),
+    (2, 2, []),
+])
+def test_time_sync_state_aware_sequence(initial, ended, transition):
     from datetime import datetime, timezone
     from desktop.stage45_instruments import synchronize_scenario_time
     calls = []
-    def run(commands, expected=None, cleanup=False):
+    def run(commands, expected=None, cleanup=False, timeout=30):
         calls.extend(commands)
         if commands == ["SC_NAME"]:
-            return 5, "loaded"
+            return initial, "loaded"
+        if commands == ["-,EN,1"]:
+            assert expected == (2, 7) and timeout == 5
+            return ended, ""
+        if commands == ["-,RW"]:
+            assert expected == (2,) and timeout == 5
+            return 2, ""
         if commands == ["STTIME"]:
             return 5, "07-DEC-2026 08:23:48"
         return expected or 2, ""
     evidence = synchronize_scenario_time(run, "loaded", "6.00.02",
         now=lambda: datetime(2026, 12, 7, 8, 23, 51, tzinfo=timezone.utc))
-    assert calls == ["SC_NAME", "-,EN,1", "-,RW", "TR,0", "RU",
-                     "START_TIME,07-DEC-2026 08:23:48,9 00:00:00", "STTIME"]
+    assert calls == ["SC_NAME", *transition,
+                     "START_TIME,07-DEC-2026 08:23:48,9 00:00:00",
+                     "TR,0", "RU", "STTIME"]
     assert evidence["readback_beijing"] == "2026-12-07T16:23:48+08:00"
+    assert evidence["initial_state"] == initial
+    assert evidence["start_time_set_in_state"] == 2
     assert not evidence["current_simulation_time_verified"]
+
+
+@pytest.mark.parametrize("initial,failing_command", [(5, "-,EN,1"), (7, "-,RW")])
+def test_time_sync_transition_timeout_never_retries_or_starts(initial, failing_command):
+    from desktop.stage45_instruments import synchronize_scenario_time
+    calls = []
+    def run(commands, expected=None, cleanup=False, timeout=30):
+        calls.extend(commands)
+        if commands == ["SC_NAME"]:
+            return initial, "loaded"
+        assert commands == [failing_command] and timeout == 5
+        raise DeviceError("状态超时")
+    with pytest.raises(DeviceError, match="超时"):
+        synchronize_scenario_time(run, "loaded", "6.00.02")
+    assert calls == ["SC_NAME", failing_command]
 
 
 def test_time_sync_bad_readback_stops_rf():
     from datetime import datetime, timezone
     from desktop.stage45_instruments import synchronize_scenario_time
     calls = []
-    def run(commands, expected=None, cleanup=False):
+    def run(commands, expected=None, cleanup=False, timeout=30):
         calls.extend(commands)
         if commands == ["SC_NAME"]:
-            return 5, "loaded"
-        if commands == ["STTIME"]:
+            return 2, "loaded"
+        if commands in (["STTIME"], ["NULL"]):
             return 5, "07-DEC-2026 08:00:00"
+        if commands == ["-,EN,1"]:
+            assert cleanup
+            return 7, ""
+        if commands == ["-,RW"]:
+            assert cleanup
+            return 2, ""
         return expected or 2, ""
     with pytest.raises(DeviceError, match="STTIME 回读不匹配"):
         synchronize_scenario_time(run, "loaded", "6.00.02",
             now=lambda: datetime(2026, 12, 7, 8, 23, 48, tzinfo=timezone.utc))
-    assert calls[-1] == "-,EN,1"
+    assert calls[-3:] == ["NULL", "-,EN,1", "-,RW"]
     calls.clear()
     with pytest.raises(DeviceError, match="未验证"):
         synchronize_scenario_time(run, "loaded", "10.02.00")
     assert not calls
+
+
+@pytest.mark.parametrize("initial", [0, 1, 3, 4, 6])
+def test_time_sync_rejects_unapproved_states(initial):
+    from desktop.stage45_instruments import synchronize_scenario_time
+    calls = []
+    def run(commands, **kwargs):
+        calls.extend(commands)
+        return initial, "loaded"
+    with pytest.raises(DeviceError, match="不允许"):
+        synchronize_scenario_time(run, "loaded", "6.00.02")
+    assert calls == ["SC_NAME"]

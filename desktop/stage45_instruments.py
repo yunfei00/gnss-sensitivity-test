@@ -35,24 +35,40 @@ def parse_start_time(raw):
         raise DeviceError("STTIME 日期无效：" + raw) from exc
 
 
+def return_to_ready(run, state, *, cleanup=False):
+    """V6: stop only when running; accept direct ready or rewind ended."""
+    if state == 5:
+        state, _ = run(["-,EN,1"], (2, 7), cleanup=cleanup, timeout=5)
+    if state == 7:
+        state, _ = run(["-,RW"], (2,), cleanup=cleanup, timeout=5)
+    if state != 2:
+        raise DeviceError(f"仪表未进入就绪态（状态 {state}），禁止继续设置时间")
+    return state
+
+
 def synchronize_scenario_time(run, scenario_id, version, *, now=None, log=lambda *_: None):
     """Use the operator-verified V6 sequence, without reloading the scenario."""
     if version != "6.00.02":
         raise DeviceError("当前版本未验证 START_TIME 对齐流程，请使用 V6 或手动对齐")
     now = now or (lambda: datetime.now(timezone.utc))
     state, raw_scenario = run(["SC_NAME"])
-    if state not in (2, 4, 5, 7) or raw_scenario.strip().strip('"').strip() != scenario_id:
-        raise DeviceError("仪表当前场景不一致或未加载，禁止时间对齐")
-    touched = False
+    if state not in (2, 5, 7) or raw_scenario.strip().strip('"').strip() != scenario_id:
+        raise DeviceError(f"仪表当前场景不一致或状态 {state} 不允许时间对齐")
+    initial_state = state
+    start_attempted = False
     try:
-        touched = True
-        run(["-,EN,1"])
-        run(["-,RW"])
-        run(["TR,0"])
-        run(["RU"], 5)
+        log(f"时间同步：当前仪表状态 {state}，按状态进入就绪")
+        return_to_ready(run, state)
         target, formatted = format_start_time(now())
         command = f"START_TIME,{formatted},{TIME_DURATION}"
-        run([command])
+        state, _ = run([command])
+        if state != 2:
+            raise DeviceError(f"START_TIME 后未保持就绪态（状态 {state}），禁止启动")
+        state, _ = run(["TR,0"])
+        if state not in (2, 4):
+            raise DeviceError(f"TR,0 后状态异常（状态 {state}），禁止启动")
+        start_attempted = True
+        run(["RU"], 5)
         state, raw = run(["STTIME"])
         actual = parse_start_time(raw)
         if state != 5 or actual != target:
@@ -61,15 +77,19 @@ def synchronize_scenario_time(run, scenario_id, version, *, now=None, log=lambda
                     "target_utc": target.isoformat(), "readback_utc": actual.isoformat(),
                     "readback_beijing": actual.astimezone(timezone(timedelta(hours=8))).isoformat(),
                     "duration": TIME_DURATION, "raw_sttime": raw, "state": state,
+                    "initial_state": initial_state, "start_time_set_in_state": 2,
                     "checked_utc": now().isoformat(), "current_simulation_time_verified": False}
         log("场景起始时间对齐成功（STTIME 回读）: " + raw)
         return evidence
     except Exception as exc:
-        if touched:
+        if start_attempted:
             try:
-                run(["-,EN,1"], 2, cleanup=True)
+                state, _ = run(["NULL"], cleanup=True)
+                return_to_ready(run, state, cleanup=True)
             except Exception as cleanup:
                 raise DeviceError(f"时间对齐失败: {exc}；RF 停止未确认，请在仪表本地核验: {cleanup}") from exc
+        else:
+            log("时间同步未启动场景；不自动重发 EN/RW，请核对仪表当前状态")
         raise
 
 
@@ -92,14 +112,15 @@ class GssCalibratedAdapter:
         self.power = None
         self.power_evidence = None
 
-    def _run(self, commands, expected=None, cleanup=False):
+    def _run(self, commands, expected=None, cleanup=False, timeout=30):
         return run_operation(self.host, self.port, self.tx_end, commands, expected, self.log,
-                             check=None if cleanup else self.check, command_timeout=8, timeout=30)
+                             check=None if cleanup else self.check, command_timeout=8, timeout=timeout)
 
     def inspect(self):
         state, identity = self._run(["*IDN?"])
         state, scenario = self._run(["SC_NAME"])
-        if not identity.strip() or not scenario.strip() or state not in (2, 4, 5):
+        allowed = (2, 5, 7) if self.auto_time_sync else (2, 4, 5)
+        if not identity.strip() or not scenario.strip() or state not in allowed:
             raise DeviceError("仪表未返回可用身份或已加载场景")
         return {"identity": identity, "scenario": scenario.strip().strip('"'), "state": state,
                 "version": self.calibration.version, "host": self.host, "port": self.port,
@@ -113,11 +134,16 @@ class GssCalibratedAdapter:
         status = self.inspect()
         if status["scenario"] != scenario_id:
             raise DeviceError("仪表当前场景与人工确认名称不一致，请在原厂软件核对")
-        self.owned = True
         self.scenario = scenario_id
         if self.auto_time_sync:
+            # The synchronization routine handles cleanup once RU has been sent.
+            # Do not reissue EN/RW after a failed transition.
+            self.owned = False
+            self.time_evidence = None
             self.time_evidence = synchronize_scenario_time(self._run, scenario_id, self.calibration.version, log=self.log)
+            self.owned = True
             return
+        self.owned = True
         if status["state"] != 5:
             self._run(["TR,0", "RU"], 5)
 
