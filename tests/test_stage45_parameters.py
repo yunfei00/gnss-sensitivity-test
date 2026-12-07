@@ -157,7 +157,7 @@ def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatc
         assert actions[0] == "PING"
         assert actions.index(("shell", "settings", "put", "secure", "location_mode", "0")) < actions.index(2.0)
         assert actions.index(2.0) < actions.index(("shell", "settings", "put", "secure", "location_mode", "3"))
-        assert actions.index(("shell", "cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")) < actions.index(30.0)
+        assert actions.index(("shell", "settings", "put", "secure", "location_mode", "3")) < actions.index(("shell", "cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")) < actions.index(30.0)
         assert actions[-1] == "PING"
         assert "START_ATTEMPT" not in actions
         adapter.attempt(None, 45.5)
