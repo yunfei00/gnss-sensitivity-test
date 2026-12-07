@@ -76,7 +76,7 @@ class Stage45Worker(QThread):
                 count[0] += 1
                 return UsbGnssAdapter(self.usb, self.adb,
                     self.directory / f"phone_audit_{count[0]}.sqlite",
-                    None if plan.startup_mode == "HOT" else lambda mode: self.evidence(
+                    None if plan.startup_mode != "WARM" else lambda mode: self.evidence(
                         f"请完成本轮 {mode} 的真实启动状态准备，核实手机状态后填写证据。"
                         "仅重启定位不等于冷启动；无法确认请取消。"),
                     self.log.emit, self.stop, startup_mode=plan.startup_mode,
@@ -168,7 +168,7 @@ class Stage45Page(QWidget):
         form.addWidget(self.version, 9, 1)
         layout.addLayout(form)
         layout.addWidget(QLabel("HOT 每轮自动检查 PING 就绪、无活动试验，并由 Android 重新启动 GPS_PROVIDER 计时。"
-                                "WARM/COLD/AGPS 每轮需人工核实准备状态并提交证据；未实现自动清除辅助数据。"
+                                "COLD/AGPS 每轮自动关闭定位 2 秒、请求清辅助数据、开启定位并等待 30 秒；使用 SIM 默认数据网络，实际注入须另行核验。WARM 仍需人工确认。"
                                 "校准须覆盖整个扫描范围；V6 每档需独立 RF 功率证据。"))
         buttons = QHBoxLayout()
         self.p4 = QPushButton("开始 P4 固定 20 次")
