@@ -5,11 +5,11 @@ from threading import Event
 from time import monotonic
 from uuid import uuid4
 
-from PySide6.QtCore import QSettings, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
-    QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -18,7 +18,7 @@ from .gss_calibration import GssCalibration
 from .gss_remote import run_operation
 from .mock import WorkflowMock
 from .phone import PhoneSession
-from .presentation import quantity, reason_text
+from .presentation import quantity, reason_text, state_text
 from .stage4_fixed import TaskStop, TestPlan, run_task
 from .stage45_instruments import GssCalibratedAdapter
 from .stage45_phone import UsbGnssAdapter
@@ -288,11 +288,15 @@ class Stage45Page(QWidget):
         self.counts = label("", "muted")
         self.elapsed = label("用时 0 s", "muted")
         self.progress = QProgressBar()
+        self.progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.progress.setRange(0, SAMPLES)
         self.progress.setValue(0)
         for widget in (self.status, self.counts, self.elapsed, self.progress):
             r.addWidget(widget)
         self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "UTC"))
+        header = self.attempts.horizontalHeader()
+        for column in (0, 1, 2, 3, 4, 5, 6, 8):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.attempts.setMinimumHeight(250)
         r.addWidget(self.attempts)
         body.addWidget(result)
@@ -418,6 +422,8 @@ class Stage45Page(QWidget):
         self.worker.ask.connect(self.ask)
         self.worker.finished.connect(self.done)
         self.status.setText("预检或仪表操作中")
+        if plan:
+            w.show_state("PRECHECK", MODES[action])
         self.started = monotonic()
         self.clock.start()
         w.set_busy(False)
@@ -514,7 +520,9 @@ class Stage45Page(QWidget):
         elif kind == "LEVEL":
             self.reset_counts()
         elif kind == "TRIAL":
-            self.status.setText(f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮")
+            trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
+            self.status.setText(trial)
+            self.window.show_state("RUNNING", trial)
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
             self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
@@ -524,9 +532,19 @@ class Stage45Page(QWidget):
             row = self.attempts.rowCount()
             self.attempts.insertRow(row)
             for index, key in enumerate(columns):
-                value = reason_text(data.get(key)) if key == "reason" else quantity(data.get(key))
+                raw = data.get(key)
+                if key == "reason":
+                    value = reason_text(raw)
+                elif key == "utc" and raw:
+                    value = raw.removesuffix("+00:00").replace("T", " ").split(".", 1)[0]
+                else:
+                    value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2}.get(key))
                 item = QTableWidgetItem(value)
-                item.setToolTip(value)
+                item.setToolTip(value if key == "reason" else quantity(raw))
+                if key not in {"reason", "utc"}:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if key == "status":
+                    item.setForeground(QColor({"PASS": "#12634c", "FAIL": "#9d3328", "INVALID": "#805500"}[value]))
                 self.attempts.setItem(row, index, item)
             self.attempts.scrollToBottom()
             self.total[data["status"]] += 1
@@ -554,7 +572,9 @@ class Stage45Page(QWidget):
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
             verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
-            self.status.setText(f"{state}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
+            self.status.setText(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
+            if self.worker.plan:
+                self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}")
             if self.worker.action == "quick" and state == "FINISHED":
                 self.transfer()
             if self.worker.plan:
@@ -564,6 +584,8 @@ class Stage45Page(QWidget):
         if self.worker:
             self.worker.cancel.set()
             self.status.setText("正在安全停止")
+            if self.worker.plan:
+                self.window.show_state("STOPPING")
             if self.dialog:
                 self.dialog.reject()
 
