@@ -1,0 +1,168 @@
+name: Package and publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/build_windows_release.py'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
+        default: v0.1.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.1.0' }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="${INPUT_TAG:-v0.1.0}"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
+          commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          path: source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+      - name: Install and test tagged source
+        working-directory: source
+        shell: pwsh
+        run: |
+          uv sync --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --locked pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install --python .venv/Scripts/python.exe "pyinstaller==6.16.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package and verify Windows executable
+        working-directory: source
+        shell: pwsh
+        run: |
+          & .venv/Scripts/python.exe ../scripts/build_windows_release.py $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = (Get-Item "dist/GNSS-Sensitivity-Test-$env:TAG-windows-x64.exe").FullName
+          $expected = $env:TAG.Substring(1)
+          $info = (Get-Item $exe).VersionInfo
+          if ($info.FileVersion -ne $expected -or $info.ProductVersion -ne $expected) {
+            throw "EXE version does not match tag"
+          }
+          $process = Start-Process -FilePath $exe -ArgumentList @("--mock", "--output", "results/release-smoke") -PassThru
+          if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "Packaged smoke test timed out" }
+          if ($process.ExitCode -ne 0) { throw "Packaged smoke test failed" }
+          if (-not (Test-Path "results/release-smoke/run.sqlite")) { throw "Missing mock results" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: source/dist/*.exe
+          if-no-files-found: error
+
+  android:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Android APK with its own version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+          version="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p ../release-assets
+          cp app/build/outputs/apk/debug/app-debug.apk "../release-assets/GNSS-Sensitivity-Android-v${version}-debug.apk"
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          "$aapt" dump badging "../release-assets/GNSS-Sensitivity-Android-v${version}-debug.apk" | grep -F "versionName='$version'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: release-assets/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [version, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.version.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: assets
+      - name: Publish missing assets without moving the tag or replacing existing files
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(assets/*.exe assets/*.apk)
+          [[ ${#files[@]} -eq 2 ]]
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Source commit: $SOURCE_COMMIT. Windows version follows the tag. Android APK uses its own version and debug signing. Hardware validation is separate." --draft
+          fi
+          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for file in "${files[@]}"; do
+            name="$(basename "$file")"
+            if ! grep -Fxq "$name" <<< "$existing"; then
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
