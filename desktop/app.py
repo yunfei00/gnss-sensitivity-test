@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QHBoxLa
                                QInputDialog, QMainWindow, QProgressBar, QPushButton, QTabWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from . import __version__
 from .usb_debug import UsbDebugPage
 from .gss_debug import GssDebugPage
 from .cmw_debug import CmwDebugPage
@@ -172,7 +173,7 @@ class MainWindow(QMainWindow):
         self.drafts = {}
         self.resume_draft = None
         self.mock_mode = None
-        self.setWindowTitle("GNSS 灵敏度测试 · 操作台")
+        self.setWindowTitle(f"GNSS 灵敏度测试 · 操作台 · v{__version__}")
         self.setMinimumSize(880, 610)
         self.resize(1240, 820)
         self.setStyleSheet(STYLE)
@@ -744,6 +745,7 @@ class MainWindow(QMainWindow):
 def launch():
     load_dotenv()
     app = QApplication([])
+    app.setApplicationVersion(__version__)
     window = MainWindow(os.environ.get("GNSS_RESULTS_DIR", "results"))
     window.show()
     return app.exec()
