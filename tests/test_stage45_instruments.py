@@ -15,7 +15,7 @@ def instrument(monkeypatch, *, version="6.00.02", remote=None, reading="-13"):
             return 5, "fixture"
         if items == [remote]:
             return 5, reading
-        return expected or 5, ""
+        return (expected[0] if isinstance(expected, tuple) else expected) or 5, ""
     monkeypatch.setattr("desktop.stage45_instruments.run_operation", execute)
     cal = GssCalibration(version, -120, -10, "evidence", "antenna", -150, -100)
     return GssCalibratedAdapter("fixture", cal, power_query=remote), commands

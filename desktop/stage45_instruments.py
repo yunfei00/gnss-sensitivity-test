@@ -199,7 +199,11 @@ class GssCalibratedAdapter:
     def safe_stop(self):
         if not self.owned:
             return True
-        state, _ = self._run(["-,EN,1"], 2, cleanup=True)
+        if self.calibration.version == "6.00.02":
+            state, _ = self._run(["NULL"], cleanup=True)
+            state = return_to_ready(self._run, state, cleanup=True)
+        else:
+            state, _ = self._run(["-,EN,1"], 2, cleanup=True)
         self.owned = False
         self.power = self.power_evidence = None
         return state == 2

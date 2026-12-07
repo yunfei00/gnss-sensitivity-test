@@ -36,7 +36,8 @@ MANUAL_ENV = {
 }
 ENV = {**CONNECTION, "ephemeris_path": ("星历文件（固定路径）", ""), **MANUAL_ENV,
        "port": ("TCP 端口", "15650")}
-QUICK = {"target": ("目标功率 (dBm)", "-120")}
+QUICK = {"target": ("起始/目标功率 (dBm)", "-120"),
+         "quick_min": ("下探下限 (dBm，留空自动)", "")}
 START = {"start": ("起始功率 (dBm)", "-120")}
 SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
           "levels": ("最大档数", "25")}
@@ -60,7 +61,10 @@ def build_plan(mode, v, mock=False):
                     v["calibration"] or ("Mock calibration" if mock else ""), mode=mode, mock=mock,
                     minimum_dbm=int(v["min"]) if mode == "search" else -140,
                     maximum_dbm=int(v["max"]) if mode == "search" else -110,
-                    maximum_levels=int(v["levels"]) if mode == "search" else 1,
+                    maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
+                    quick_sweep=bool(mode == "quick" and v.get("quick_sweep")),
+                    quick_step_db=float(v.get("step", 1)),
+                    quick_minimum_dbm=float(v.get("quick_floor", -140)),
                     quick_count=int(v["count"]), observation_s=float(v["observation"]),
                     settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
                     consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
@@ -195,6 +199,8 @@ class WorkflowWorker(QThread):
                     if not 0 < off <= 30 or not 0 <= assist <= 300:
                         raise ValueError("冷启动等待配置超出范围")
                     calibration.to_reference_db(self.plan.power_dbm)
+                    if self.plan.quick_sweep:
+                        calibration.to_reference_db(self.plan.quick_minimum_dbm)
                     if self.plan.mode == "search":
                         calibration.to_reference_db(self.plan.minimum_dbm)
                         calibration.to_reference_db(self.plan.maximum_dbm)
@@ -323,10 +329,14 @@ class Stage45Page(QWidget):
         q.addWidget(self.power_label)
         self.add_fields(q, QUICK)
         opts = QFormLayout()
-        self.step = self.combo("step", ["1", "5"])
+        self.step = self.combo("step", ["1", "5", "2", "0.5"])
+        self.quick_sweep = QCheckBox("自动向下搜索（首个失败档停止）")
+        self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
+        self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
+        q.addWidget(self.quick_sweep)
         self.count = self.combo("count", ["1", "3", "5"])
-        opts.addRow("调整步长 (dB)", self.step)
-        opts.addRow("试验次数", self.count)
+        opts.addRow("下探/调整步长 (dB)", self.step)
+        opts.addRow("每档试验次数", self.count)
         q.addLayout(opts)
         buttons = QGridLayout()
         self.quick_actions = []
@@ -339,6 +349,13 @@ class Stage45Page(QWidget):
             self.quick_actions.append(button)
             buttons.addWidget(button, index // 2, index % 2)
         q.addLayout(buttons)
+        self.quick_stop = self.button("停止快速测试", self.stop_quick)
+        self.quick_stop.setProperty("role", "stop")
+        self.quick_stop.setEnabled(False)
+        q.addWidget(self.quick_stop)
+        self.quick_candidate = None
+        self.quick_candidate_label = label("快速候选通过档 —", "muted", True)
+        q.addWidget(self.quick_candidate_label)
         self.recent = label("最近快速结果 —", "muted", True)
         q.addWidget(self.recent)
         self.quick_status = label("待开始 · 点击后显示当前动作或阻断原因", "heading", True)
@@ -566,7 +583,8 @@ class Stage45Page(QWidget):
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
                  connection_check=self.gss_snapshot, phone_check=self.phone_snapshot,
-                 auto_time_sync=self.auto_time_sync.isChecked())
+                 auto_time_sync=self.auto_time_sync.isChecked(), quick_sweep=self.quick_sweep.isChecked(),
+                 step=self.step.currentText())
         mock, plan, usb = w.mock_mode, None, None
         try:
             if not mock:
@@ -613,6 +631,10 @@ class Stage45Page(QWidget):
                         self.advanced.show()
                         raise DeviceError("功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
+                if action == "quick" and v["quick_sweep"]:
+                    v["quick_floor"] = float(v["quick_min"]) if v["quick_min"] else (-140.0 if mock else float(v["low"]))
+                    if not mock:
+                        calibration.to_reference_db(v["quick_floor"])
                 plan = build_plan(action, v, mock)
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
@@ -636,6 +658,9 @@ class Stage45Page(QWidget):
         directory = Path(v["folder"] or "results/v0.2") / str(uuid4())
         self.worker = WorkflowWorker(action, v, mock, usb, w.adb, directory, plan)
         if plan:
+            if action == "quick":
+                self.quick_candidate = None
+                self.quick_candidate_label.setText("快速候选通过档 —")
             self.report, self.output = None, directory
             self.attempts.setRowCount(0)
             self.progress.setRange(0, plan.quick_count if action == "quick" else SAMPLES)
@@ -658,12 +683,13 @@ class Stage45Page(QWidget):
         if self.current_power is None:
             self.set_action_status("请先设置功率或读取支持的仪表功率")
             return
-        self.fields["target"].setText(f"{self.current_power + step * int(self.step.currentText()):g}")
+        self.fields["target"].setText(f"{self.current_power + step * float(self.step.currentText()):g}")
         self.begin("set")
 
     def transfer(self):
-        if self.current_power is not None:
-            value = f"{self.current_power:g}"
+        candidate = self.quick_candidate if self.quick_sweep.isChecked() else self.current_power
+        if candidate is not None:
+            value = f"{candidate:g}"
             self.fields["start"].setText(value)
             self.settings.setValue("start", value)
 
@@ -693,7 +719,9 @@ class Stage45Page(QWidget):
         p, f, i = (self.total[key] for key in ("PASS", "FAIL", "INVALID"))
         rate = f"{p / (p + f):.1%}" if p + f else "—"
         self.counts.setText(f"有效 {p + f} · PASS {p} · FAIL {f} · INVALID {i} · 成功率 {rate}")
-        self.progress.setValue(p + f + i if self.worker and self.worker.action == "quick" else p + f)
+        quick = self.worker and self.worker.action == "quick"
+        sweep = quick and self.worker.plan.quick_sweep
+        self.progress.setValue(p + f + i if quick and not sweep else p + f)
 
     def on_update(self, kind, data):
         if kind == "GSS":
@@ -742,6 +770,9 @@ class Stage45Page(QWidget):
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
             self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
+        elif kind == "QUICK_LEVEL":
+            self.quick_candidate = data["candidate_dbm"]
+            self.quick_candidate_label.setText(f"快速候选通过档 {quantity(self.quick_candidate, 'dBm')} · 当前档 {data['power_dbm']:g} dBm {data['verdict']}")
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
             if (data.get("evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK":
@@ -820,14 +851,25 @@ class Stage45Page(QWidget):
             if self.worker.plan:
                 self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}" +
                                        (" · " + reason_text(result.get("reason")) if result.get("reason") else ""))
-            if self.worker.action == "quick" and state == "FINISHED":
+            if self.worker.action == "quick" and self.worker.plan and self.worker.plan.quick_sweep:
+                self.quick_candidate = result.get("quick_candidate_dbm")
+                failed = result.get("quick_failed_dbm")
+                self.quick_candidate_label.setText(f"快速候选通过档 {quantity(self.quick_candidate, 'dBm')} · 首个失败档 {quantity(failed, 'dBm')}（非正式临界点）")
+                if state == "FINISHED" and self.quick_candidate is not None:
+                    self.transfer()
+            elif self.worker.action == "quick" and state == "FINISHED":
                 self.transfer()
             if self.worker.plan:
                 self.power_label.setText(f"最近档位 {quantity(self.current_power, 'dBm')} · 任务已结束")
 
+    def stop_quick(self):
+        if self.worker and self.worker.action == "quick":
+            self.stop()
+
     def stop(self):
         if self.worker:
             self.worker.cancel.set()
+            self.quick_stop.setEnabled(False)
             self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
@@ -855,10 +897,11 @@ class Stage45Page(QWidget):
                 self.invalidate()
             if self.phone_snapshot is None and not self.phone_check_error:
                 self.show_usb_pending()
-        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.confirmed,
+        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_refresh,
                        self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal, *self.quick_actions):
             widget.setEnabled(ready)
         self.stop_button.setEnabled(self.worker is not None)
+        self.quick_stop.setEnabled(bool(self.worker and self.worker.action == "quick" and not self.worker.cancel.is_set()))
         self.open_report.setEnabled(self.report is not None)
         self.open_folder.setEnabled(self.output is not None)

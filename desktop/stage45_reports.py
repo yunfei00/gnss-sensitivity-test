@@ -38,6 +38,11 @@ def export_stage45(directory):
     threshold = task.get("confirmed_threshold_dbm")
     threshold_text = "未确认" if threshold is None else f"{threshold:g} dBm"
     sample_info = "快速试验独立记录" if task["mode"] == "quick" else "每档 20 个有效样本，至少 19 PASS"
+    if task.get("plan", {}).get("quick_sweep"):
+        sample_info = "快速下探（每档有效样本全部通过才继续，非正式临界点）"
+        candidate = task.get("quick_candidate_dbm")
+        failed = task.get("quick_failed_dbm")
+        threshold_text = f"未确认；快速候选通过档 {candidate if candidate is not None else '—'} dBm，首个失败档 {failed if failed is not None else '—'} dBm"
     qualification = ("<p>底层 GNSS HAL 冷启动清理效果及实际辅助数据注入尚未实机核验；"
                      "以下 PASS/FAIL 仅为测量指标判定，不代表正式冷启动条件已验收。</p>"
                      if task.get("environment", {}).get("cold_reset_verification") == "NOT_VERIFIED" else "")

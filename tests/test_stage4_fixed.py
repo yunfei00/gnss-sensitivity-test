@@ -119,3 +119,44 @@ def test_stop_preserves_completed_data(tmp_path, mode):
     result = run_task(plan(mode=mode, quick_count=5), Gss(), Phone(), tmp_path, event, notify)
     assert result["status"] == "STOPPED"
     assert result["levels"][0]["valid"] == 1
+
+
+@pytest.mark.parametrize("step,expected", [(5,[-120,-125,-130]), (2,[-120,-122,-124,-126]), (1,[-120,-121,-122,-123,-124,-125,-126]), (0.5,[-120-i*0.5 for i in range(12)])])
+def test_quick_sweep_stops_at_first_failed_level(tmp_path, step, expected):
+    gss = Gss()
+    phone = Phone(gss=gss, passing_through=-125)
+    result = run_task(plan(mode="quick", quick_sweep=True, quick_step_db=step,
+                           quick_count=3, maximum_levels=200), gss, phone, tmp_path)
+    assert result["status"] == "FINISHED" and result["reason"] == "QUICK_FIRST_FAIL"
+    assert [level["power_dbm"] for level in result["levels"]] == expected
+    assert result["quick_candidate_dbm"] == expected[-2]
+    assert result["quick_failed_dbm"] == expected[-1]
+    assert result["confirmed_threshold_dbm"] is None
+    assert phone.calls == 3 * len(expected)
+    assert phone.stopped and gss.stopped
+
+
+def test_quick_sweep_invalid_retried_and_floor_not_crossed(tmp_path):
+    gss = Gss()
+    phone = Phone(["INVALID", "PASS"])
+    result = run_task(plan(mode="quick", quick_sweep=True, quick_step_db=5,
+                           quick_minimum_dbm=-122.5, maximum_levels=200), gss, phone, tmp_path)
+    assert result["reason"] == "MIN_POWER_REACHED"
+    assert [level["power_dbm"] for level in result["levels"]] == [-120,-122.5]
+    assert result["quick_candidate_dbm"] == -122.5
+    assert result["levels"][0]["invalid"] == 1
+    assert result["levels"][0]["valid"] == 1
+
+
+def test_quick_sweep_stop_prevents_next_level(tmp_path):
+    event = Event()
+    gss = Gss()
+    phone = Phone()
+    def notify(kind, data):
+        if kind == "QUICK_LEVEL":
+            event.set()
+    result = run_task(plan(mode="quick", quick_sweep=True, maximum_levels=200), gss, phone, tmp_path, event, notify)
+    assert result["status"] == "STOPPED"
+    assert len(result["levels"]) == phone.calls == 1
+    assert result["quick_candidate_dbm"] == -120
+    assert gss.stopped and phone.stopped

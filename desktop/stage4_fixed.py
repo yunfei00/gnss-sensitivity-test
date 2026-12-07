@@ -32,6 +32,9 @@ class TestPlan:
     maximum_invalid: int = 8
     task_timeout_s: float = 7200
     mock: bool = False
+    quick_sweep: bool = False
+    quick_step_db: float = 1.0
+    quick_minimum_dbm: float = -140.0
 
     def __post_init__(self):
         numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
@@ -39,6 +42,12 @@ class TestPlan:
             raise ValueError("功率和时间必须为有限值")
         if self.mode not in {"quick", "fixed", "search"} or self.quick_count not in (1, 3, 5):
             raise ValueError("测试模式或快速测试次数无效")
+        if self.quick_sweep:
+            if (self.mode != "quick" or self.quick_step_db not in (5, 2, 1, 0.5)
+                    or not math.isfinite(self.quick_minimum_dbm)
+                    or self.quick_minimum_dbm > self.power_dbm
+                    or not 1 <= self.maximum_levels <= 200):
+                raise ValueError("快速下探步长、功率下限或档数无效")
         if self.mode == "search":
             if not float(self.power_dbm).is_integer() or not self.minimum_dbm <= self.power_dbm <= self.maximum_dbm:
                 raise ValueError("自动搜索须从范围内的整数 dBm 开始")
@@ -185,7 +194,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 notify("ATTEMPT", item)
                 raise
             consecutive = 0
-            while (len(level["attempts"]) < plan.quick_count if plan.mode == "quick" else level["valid"] < SAMPLES):
+            while ((level["valid"] if plan.quick_sweep else len(level["attempts"])) < plan.quick_count
+                   if plan.mode == "quick" else level["valid"] < SAMPLES):
                 stop.check()
                 started = monotonic()
                 number = len(level["attempts"]) + 1
@@ -210,7 +220,29 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                     raise fault
                 if consecutive >= plan.consecutive_invalid or level["invalid"] >= plan.maximum_invalid:
                     raise DeviceError("INVALID_LIMIT")
+            stop.check()
             level["status"] = "FINISHED"
+            if plan.quick_sweep:
+                level["verdict"] = "PASS" if level["passed"] == plan.quick_count else "FAIL"
+                completed[power] = level["verdict"]
+                passes = [value for value, verdict in completed.items() if verdict == "PASS"]
+                record["quick_candidate_dbm"] = min(passes, default=None)
+                record["quick_failed_dbm"] = power if level["verdict"] == "FAIL" else None
+                _persist(path, record)
+                notify("QUICK_LEVEL", {"power_dbm": power, "verdict": level["verdict"],
+                                      "candidate_dbm": record["quick_candidate_dbm"],
+                                      "failed_dbm": record["quick_failed_dbm"]})
+                if level["verdict"] == "FAIL":
+                    record["reason"] = "QUICK_FIRST_FAIL"
+                    break
+                if power <= plan.quick_minimum_dbm:
+                    record["reason"] = "MIN_POWER_REACHED"
+                    break
+                if len(completed) >= plan.maximum_levels:
+                    record["reason"] = "MAX_LEVELS_REACHED"
+                    break
+                power = max(plan.quick_minimum_dbm, round(power - plan.quick_step_db, 8))
+                continue
             if plan.mode != "quick":
                 level["verdict"] = "PASS" if level["passed"] >= PASS_COUNT else "FAIL"
                 completed[power] = level["verdict"]

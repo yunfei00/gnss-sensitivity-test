@@ -45,16 +45,22 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.quick_status.isVisible()
         assert any(level == "ERROR" for level, _ in page.logs)
         page.fields["target"].setText("-121")
+        page.quick_sweep.setChecked(False)
+        assert page.quick_stop.text() == "停止快速测试"
+        assert not page.quick_stop.isEnabled()
+        assert {page.step.itemText(i) for i in range(page.step.count())} == {"5", "2", "1", "0.5"}
         page.count.setCurrentText("3")
         quick_button.click()
         assert page.worker is not None
         assert "已启动" in page.quick_status.text()
         original = page.worker
         assert not page.formal.isEnabled()
+        assert page.quick_stop.isEnabled()
         page.begin("fixed")
         assert page.worker is original
         assert "已有操作正在运行" in page.quick_status.text()
         wait_for_worker()
+        assert not page.quick_stop.isEnabled()
         assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
         assert page.quick_status.text() == page.status.text()
         assert page.fields["start"].text() == "-121"
