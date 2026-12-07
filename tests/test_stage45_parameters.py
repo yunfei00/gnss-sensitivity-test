@@ -117,3 +117,71 @@ def test_usb_rejects_cold_without_evidence(tmp_path):
     adapter.phone = WirePhone()
     with pytest.raises(DeviceError, match="蜂窝数据"):
         adapter.prepare("COLD")
+
+
+@pytest.mark.parametrize("mode", ["COLD", "AGPS"])
+def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatch):
+    from types import SimpleNamespace
+    from desktop import stage45_phone
+    actions = []
+    state = {"location": "3"}
+
+    def adb(adb, *args, serial=None):
+        assert serial == "locked-device"
+        actions.append(args)
+        if args[:4] == ("shell", "settings", "put", "secure"):
+            state["location"] = args[-1]
+        elif args[:4] == ("shell", "settings", "get", "secure"):
+            return state["location"]
+        elif args == ("shell", "cmd", "location", "is-location-enabled"):
+            return "false" if state["location"] == "0" else "true"
+        return ""
+
+    class CellularPhone(WirePhone):
+        def command(self, kind, attempt_id=None, payload=None):
+            actions.append(kind)
+            return {**super().command(kind, attempt_id, payload),
+                    "cellular_default_network": True, "wifi_connected": False}
+
+    monkeypatch.setattr(stage45_phone, "run_adb", adb)
+    usb = SimpleNamespace(device=SimpleNamespace(serial="locked-device"), check=lambda: None)
+    adapter = UsbGnssAdapter(usb, "adb", tmp_path / "audit.sqlite", None,
+                             startup_mode=mode, observation_s=45.5)
+    adapter.phone = CellularPhone()
+    adapter.transport = Transport()
+    adapter.instance_id = "phone"
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: actions.append(seconds))
+    for _ in range(2):
+        actions.clear()
+        adapter.prepare(mode)
+        assert actions[0] == "PING"
+        assert actions.index(("shell", "settings", "put", "secure", "location_mode", "0")) < actions.index(2.0)
+        assert actions.index(2.0) < actions.index(("shell", "settings", "put", "secure", "location_mode", "3"))
+        assert actions.index(("shell", "cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")) < actions.index(30.0)
+        assert actions[-1] == "PING"
+        assert "START_ATTEMPT" not in actions
+        adapter.attempt(None, 45.5)
+        assert actions.index(30.0) < actions.index("PREPARE_ATTEMPT") < actions.index("START_ATTEMPT")
+        evidence = json.loads(next(payload["preparation_evidence"] for kind, _, payload in reversed(adapter.phone.calls)
+                                   if kind == "PREPARE_ATTEMPT"))
+        assert evidence["procedure"] == "AUTO_" + mode
+        assert evidence["aid_deletion"] == "REQUEST_SENT_HAL_UNVERIFIED"
+        assert evidence["aid_download"] == "NOT_VERIFIED"
+
+
+def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
+    from threading import Event
+    from desktop.core import UserStop
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, stop=Event(),
+                             startup_mode="AGPS")
+    actions = []
+    monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: actions.append((mode, cleanup)))
+    def cancel(seconds):
+        adapter.stop.set()
+        raise UserStop("USER_STOP")
+    monkeypatch.setattr(adapter, "_wait_preparation", cancel)
+    with pytest.raises(UserStop):
+        adapter._auto_cold("AGPS", "attempt", {"cellular_default_network": True, "wifi_connected": False})
+    assert actions == [(0, False), (3, True)]
+    assert adapter.restore_location is False
+    assert adapter.prepared is None
