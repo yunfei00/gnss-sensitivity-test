@@ -44,7 +44,7 @@ def test_usb_rejects_cold_without_cellular_network(tmp_path):
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None,
                              startup_mode="COLD")
     adapter.phone = WirePhone()
-    with pytest.raises(DeviceError, match="蜂窝数据"):
+    with pytest.raises(DeviceError, match="网络状态字段缺失"):
         adapter.prepare("COLD")
 
 
@@ -115,4 +115,42 @@ def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
         adapter._auto_cold("AGPS", "attempt", {"cellular_default_network": True, "wifi_connected": False})
     assert actions == [(0, False), (3, True)]
     assert adapter.restore_location is False
+    assert adapter.prepared is None
+
+
+@pytest.mark.parametrize("network,cause", [
+    ({"cellular_default_network": False, "wifi_connected": False}, "蜂窝数据不是默认网络"),
+    ({"cellular_default_network": False, "wifi_connected": True}, "默认网络为 Wi-Fi"),
+    ({"wifi_connected": False}, "网络状态字段缺失"),
+    ({"cellular_default_network": True, "wifi_connected": "false"}, "网络状态字段缺失"),
+])
+def test_network_diagnostics_keeps_strict_gate(tmp_path, network, cause):
+    logs = []
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, log=logs.append)
+    with pytest.raises(DeviceError, match=cause) as exc:
+        adapter._require_cellular({**network, "app_version": "0.1.0"}, "辅助准备后")
+    assert "辅助准备后" in str(exc.value)
+    assert "cellular_default_network" in str(exc.value)
+    assert "wifi_connected" in str(exc.value)
+    assert "0.1.0" in str(exc.value)
+    assert logs
+    adapter._require_cellular({"cellular_default_network": True, "wifi_connected": False}, "辅助准备后")
+
+
+def test_failed_network_after_preparation_is_audited(tmp_path, monkeypatch):
+    logs = []
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, log=logs.append,
+                             startup_mode="COLD")
+    good = {"cellular_default_network": True, "wifi_connected": False, "app_version": "0.1.0"}
+    bad = {**good, "cellular_default_network": False}
+    statuses = iter([good, bad])
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses))
+    monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: str(mode))
+    monkeypatch.setattr(adapter, "_shell", lambda *args: "")
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: None)
+    with pytest.raises(DeviceError, match="辅助准备后.*蜂窝数据不是默认网络"):
+        adapter._auto_cold("COLD", "attempt", good)
+    audit = json.loads(next(line.split(": ", 1)[1] for line in logs if line.startswith("启动准备审计: ")))
+    assert audit["network_before"]["cellular_default_network"] is True
+    assert audit["network_after"]["cellular_default_network"] is False
     assert adapter.prepared is None

@@ -125,14 +125,34 @@ class UsbGnssAdapter:
             raise DeviceError("手机未就绪、上一轮未结束或会话变化: " + mode)
         return status
 
+    @staticmethod
+    def _network_evidence(status):
+        return {key: status[key] if key in status else "MISSING" for key in
+                ("cellular_default_network", "wifi_connected", "app_version")}
+
+    def _require_cellular(self, status, stage):
+        network = self._network_evidence(status)
+        detail = json.dumps(network, ensure_ascii=False, sort_keys=True)
+        self.log(stage + " · 手机网络状态: " + detail)
+        if status.get("cellular_default_network") is True and status.get("wifi_connected") is False:
+            return
+        if any(type(status.get(key)) is not bool for key in
+               ("cellular_default_network", "wifi_connected")):
+            cause = "网络状态字段缺失或类型异常，请核查实际安装的 APP 与协议"
+        elif status["wifi_connected"]:
+            cause = "默认网络为 Wi-Fi，请检查 Wi-Fi 或自动切换设置"
+        else:
+            cause = "蜂窝数据不是默认网络或当前默认网络不可用，请检查 SIM/LTE 及屏蔽箱内网络"
+        raise DeviceError(stage + "蜂窝网络状态无法确认：" + cause + "；" + detail)
+
     def _auto_cold(self, mode, attempt_id, before):
         # This is the requested assisted-cold workflow, not a standalone RF-only cold start.
-        if before.get("cellular_default_network") is not True or before.get("wifi_connected") is not False:
-            raise DeviceError("辅助冷启动要求手机 SIM 蜂窝数据为默认网络且 Wi-Fi 未连接；请核查 APP 版本和网络")
+        self._require_cellular(before, "辅助准备前")
         started = monotonic()
         evidence = {"procedure": "AUTO_" + mode, "attempt_id": attempt_id,
                     "started_utc": datetime.now(timezone.utc).isoformat(),
-                    "cellular_before": True, "location_off_s": self.location_off_s,
+                    "cellular_before": True, "network_before": self._network_evidence(before),
+                    "location_off_s": self.location_off_s,
                     "assistance_wait_s": self.assistance_wait_s, "cold_reset_verification": "NOT_VERIFIED",
                     "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
         outcome = "ERROR"
@@ -144,14 +164,15 @@ class UsbGnssAdapter:
             self.restore_location = False
             # Android may clean up the HAL when location is off. Send the deletion
             # request after enabling it, before the assistance waiting window.
-            self._idle_status(mode)
+            evidence["network_after_location_on"] = self._network_evidence(self._idle_status(mode))
+            self.log("恢复定位后网络状态: " + json.dumps(evidence["network_after_location_on"], ensure_ascii=False))
             self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
             evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
             self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
             self._wait_preparation(self.assistance_wait_s)
             after = self._idle_status(mode)
-            if after.get("cellular_default_network") is not True or after.get("wifi_connected") is not False:
-                raise DeviceError("辅助准备后蜂窝网络状态无法确认")
+            evidence["network_after"] = self._network_evidence(after)
+            self._require_cellular(after, "辅助准备后")
             evidence["cellular_after"] = True
             evidence["status"] = "PREPARATION_SEQUENCE_COMPLETED"
             outcome = "OK"
@@ -232,10 +253,8 @@ class UsbGnssAdapter:
             if results:
                 payload = results[0]["payload"].copy()
                 status = self._idle_status(self.startup_mode)
-                if self.startup_mode in ("COLD", "AGPS") and (
-                    status.get("cellular_default_network") is not True or status.get("wifi_connected") is not False
-                ):
-                    raise DeviceError("定位后 SIM 蜂窝网络状态未通过核验")
+                if self.startup_mode in ("COLD", "AGPS"):
+                    self._require_cellular(status, "定位后")
                 if satellite_frames:
                     associated = payload.get("satellite_elapsed_ns")
                     payload["visible_satellites"] = next(
