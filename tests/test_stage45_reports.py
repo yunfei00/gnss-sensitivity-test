@@ -20,3 +20,14 @@ def test_report_keeps_raw_results_and_separates_quick_runs(tmp_path):
         with csv_file.open(encoding="utf-8-sig") as fd:
             rows = list(csv.DictReader(fd))
         assert len(rows) == (1 if mode == "quick" else 20)
+
+
+def test_report_labels_command_only_power_as_nominal(tmp_path):
+    run_task(plan(mode="quick"), Gss(), Phone(), tmp_path)
+    task_file = tmp_path / "task.json"
+    task = json.loads(task_file.read_text(encoding="utf8"))
+    task["levels"][0]["power_evidence"] = {"source": "COMMAND_ACCEPTED_NO_READBACK",
+        "target_dbm": -120, "actual_dbm": None, "actual_power_verified": False}
+    task_file.write_text(json.dumps(task), encoding="utf8")
+    html, _ = export_stage45(tmp_path)
+    assert "实际 RF 功率未独立测量或回读" in html.read_text(encoding="utf8")

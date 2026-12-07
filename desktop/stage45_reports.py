@@ -29,6 +29,10 @@ def export_stage45(directory):
                                  f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
                                  level.get("verdict"))) for level in task["levels"])
     details = {**task, "levels": [{k: v for k, v in level.items() if k != "attempts"} for level in task["levels"]]}
+    command_only = any((level.get("power_evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK"
+                       for level in task["levels"])
+    power_note = ("<p>功率为按校准关系换算的设定档位；实际 RF 功率未独立测量或回读。"
+                  "临界点仅代表设定功率下的测试结果。</p>" if command_only else "")
     explanation = escape(reason_text(task.get("reason")))
     heading = MODES[task["mode"]]
     threshold = task.get("confirmed_threshold_dbm")
@@ -48,7 +52,7 @@ th{{background:#e6eef7;white-space:nowrap}}pre{{white-space:pre-wrap;overflow-wr
 </style><header><h1>GNSS 灵敏度测试 · {heading}</h1>
 <p>{'MOCK 合成数据' if task['mock'] else '现场测试'} · {sample_info} · {escape(task['run_id'])}</p></header>
 <main><section><strong>{escape(task['status'])}</strong> · {explanation} · 确认临界点 {threshold_text}
-{qualification}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
+{qualification}{power_note}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
 <section><h2>档位汇总</h2><table><thead>{cells(powers, 'th')}</thead><tbody>{power_rows}</tbody></table></section>
 <section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC'), 'th')}</thead>
 <tbody>{''.join(cells(reason_text(row.get(k)) if k == 'reason' else row.get(k) for k in COLUMNS) for row in rows)}</tbody></table></section>

@@ -5,8 +5,7 @@ from desktop.gss_calibration import GssCalibration
 from desktop.stage45_instruments import GssCalibratedAdapter
 
 
-def instrument(monkeypatch, *, version="6.00.02", remote=None, reading="-13",
-               external=lambda *_: (-121, "verified bench reading")):
+def instrument(monkeypatch, *, version="6.00.02", remote=None, reading="-13"):
     commands = []
     def execute(host, port, end, items, expected, log, **kwargs):
         commands.extend(items)
@@ -19,15 +18,21 @@ def instrument(monkeypatch, *, version="6.00.02", remote=None, reading="-13",
         return expected or 5, ""
     monkeypatch.setattr("desktop.stage45_instruments.run_operation", execute)
     cal = GssCalibration(version, -120, -10, "evidence", "antenna", -150, -100)
-    return GssCalibratedAdapter("fixture", cal, confirm_power=external, power_query=remote), commands
+    return GssCalibratedAdapter("fixture", cal, power_query=remote), commands
 
 
-def test_manually_loaded_scenario_never_reloaded_and_v6_uses_external_reading(monkeypatch):
+def test_manually_loaded_scenario_never_reloaded_and_v6_accepts_command_without_prompt(monkeypatch):
     adapter, commands = instrument(monkeypatch)
     adapter.start_scenario("loaded")
     adapter.set_power_dbm(-121)
     assert adapter.verify_power_dbm(-121)
-    assert adapter.power_evidence["source"] == "MANUAL_INDEPENDENT_CHECK"
+    assert adapter.power_evidence["source"] == "COMMAND_ACCEPTED_NO_READBACK"
+    assert adapter.power_evidence["target_dbm"] == -121
+    assert adapter.power_evidence["actual_dbm"] is None
+    assert not adapter.power_evidence["actual_power_verified"]
+    assert adapter.verify_power_dbm(-121)
+    with pytest.raises(DeviceError, match="不是实测功率"):
+        adapter.read_power_dbm()
     assert any("POW_LEV,v1_a1,-11" in cmd for cmd in commands)
     assert not any(cmd.startswith("SC,") for cmd in commands)
     assert adapter.safe_stop()
@@ -142,3 +147,20 @@ def test_time_sync_rejects_unapproved_states(initial):
     with pytest.raises(DeviceError, match="不允许"):
         synchronize_scenario_time(run, "loaded", "6.00.02")
     assert calls == ["SC_NAME"]
+
+
+def test_command_only_rejects_changed_scenario_and_failed_set(monkeypatch):
+    adapter, _ = instrument(monkeypatch)
+    adapter.start_scenario("loaded")
+    adapter.set_power_dbm(-121)
+    monkeypatch.setattr(adapter, "_run", lambda *_: (5, "other"))
+    assert not adapter.verify_power_dbm(-121)
+    assert adapter.power_evidence is None
+    def failed(commands):
+        if commands == ["NULL"]:
+            return 5, ""
+        raise DeviceError("仪表拒绝功率指令")
+    monkeypatch.setattr(adapter, "_run", failed)
+    with pytest.raises(DeviceError, match="拒绝"):
+        adapter.set_power_dbm(-122)
+    assert adapter.power is None and adapter.power_evidence is None

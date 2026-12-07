@@ -8,7 +8,7 @@ from uuid import uuid4
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -70,7 +70,6 @@ class WorkflowWorker(QThread):
     message = Signal(str, str)
     update = Signal(str, object)
     completed = Signal(object)
-    ask = Signal(object)
 
     def __init__(self, action, values, mock, usb, adb, directory, plan):
         super().__init__()
@@ -86,16 +85,6 @@ class WorkflowWorker(QThread):
 
     def info(self, message):
         self.message.emit("INFO", message)
-
-    def confirm(self, target, calibration):
-        reply, ready = {}, Event()
-        self.ask.emit((target, calibration.output_plane, ready, reply))
-        while not ready.wait(0.1):
-            self.check()
-        self.check()
-        if not reply:
-            raise UserStop("USER_STOP")
-        return reply["actual"], reply["evidence"]
 
     def probe(self):
         v = self.values
@@ -197,7 +186,7 @@ class WorkflowWorker(QThread):
             else:
                 calibration = GssCalibration(v["version"], float(v["measured"]), float(v["reference"]),
                                              v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
-                gss = GssCalibratedAdapter(v["host"], calibration, int(v["port"]), confirm_power=self.confirm,
+                gss = GssCalibratedAdapter(v["host"], calibration, int(v["port"]),
                                           log=self.info, power_query=v["query"] or None,
                                           tolerance_db=float(v["tolerance"]), check=self.check,
                                           auto_time_sync=bool(self.plan and v.get("auto_time_sync")))
@@ -246,7 +235,7 @@ class WorkflowWorker(QThread):
                         self.stop.wait(0 if self.mock else float(v["settle"]))
                         self.check()
                         if not gss.verify_power_dbm(target):
-                            raise DeviceError("设定功率未核验")
+                            raise DeviceError("设定功率未确认")
                         reading = gss.power_evidence
                     except Exception:
                         if not self.mock:
@@ -265,7 +254,7 @@ class Stage45Page(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
-        self.worker = self.dialog = self.report = self.current_power = self.output = None
+        self.worker = self.report = self.current_power = self.output = None
         self.established = False
         self.checked_device = None
         self.gss_snapshot = self.phone_snapshot = None
@@ -330,7 +319,7 @@ class Stage45Page(QWidget):
 
         lane = QHBoxLayout()
         quick, q = card("快速测试")
-        self.power_label = label("功率未核验", "heading")
+        self.power_label = label("功率未确认", "heading")
         q.addWidget(self.power_label)
         self.add_fields(q, QUICK)
         opts = QFormLayout()
@@ -523,7 +512,7 @@ class Stage45Page(QWidget):
     def invalidate_confirmation(self, *_):
         self.current_power = None
         self.confirmed.setChecked(False)
-        self.power_label.setText("功率未核验")
+        self.power_label.setText("功率未确认")
 
     def invalidate(self, *_):
         self.established = False
@@ -654,7 +643,6 @@ class Stage45Page(QWidget):
         self.worker.message.connect(self.add_log)
         self.worker.update.connect(self.on_update)
         self.worker.completed.connect(self.complete)
-        self.worker.ask.connect(self.ask)
         self.worker.finished.connect(self.done)
         if action == "time_sync" or (plan and self.auto_time_sync.isChecked() and not mock):
             self.time_status.setText("场景时间：正在对齐…")
@@ -668,7 +656,7 @@ class Stage45Page(QWidget):
 
     def adjust(self, step):
         if self.current_power is None:
-            self.set_action_status("请先设置或读取已核验功率")
+            self.set_action_status("请先设置功率或读取支持的仪表功率")
             return
         self.fields["target"].setText(f"{self.current_power + step * int(self.step.currentText()):g}")
         self.begin("set")
@@ -678,47 +666,6 @@ class Stage45Page(QWidget):
             value = f"{self.current_power:g}"
             self.fields["start"].setText(value)
             self.settings.setValue("start", value)
-
-    def ask(self, request):
-        power, plane, ready, reply = request
-        if not self.worker or self.worker.stop.is_set():
-            ready.set()
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("独立核验功率")
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(label(f"目标 {quantity(power, 'dBm')} · 参考平面 {plane}", wrap=True))
-        form = QFormLayout()
-        actual, evidence = QLineEdit(), QLineEdit()
-        form.addRow("实测功率 (dBm)", actual)
-        form.addRow("证据编号", evidence)
-        layout.addLayout(form)
-        error = label("", "issue", True)
-        layout.addWidget(error)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        layout.addWidget(buttons)
-
-        def accept():
-            try:
-                measured = float(actual.text())
-                if not evidence.text().strip():
-                    raise ValueError
-            except ValueError:
-                error.setText("填写实测数值及证据编号")
-                return
-            reply.update(actual=measured, evidence=evidence.text().strip())
-            dialog.accept()
-
-        def done(_):
-            ready.set()
-            self.dialog = None
-            dialog.deleteLater()
-
-        buttons.accepted.connect(accept)
-        buttons.rejected.connect(dialog.reject)
-        dialog.finished.connect(done)
-        self.dialog = dialog
-        dialog.show()
 
     def add_log(self, level, message):
         line = f"{datetime.now().isoformat(timespec='seconds')} {level} {message}"
@@ -759,7 +706,7 @@ class Stage45Page(QWidget):
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'}")
         elif kind == "TIME_SYNC":
             self.current_power = None
-            self.power_label.setText("场景时间已对齐 · 功率待重新核验")
+            self.power_label.setText("场景时间已对齐 · 功率待重新设置")
             self.time_status.setText("场景起始时间回读：" + data["readback_beijing"] +
                                      " · " + ("MOCK" if data["source"] == "MOCK" else "STTIME 已核验（北京时间）"))
         elif kind == "GSS_ERROR":
@@ -797,7 +744,10 @@ class Stage45Page(QWidget):
             self.window.show_state("RUNNING", trial)
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
-            self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
+            if (data.get("evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK":
+                self.power_label.setText(f"本档设定 {self.current_power:g} dBm · 指令已接受，未实测")
+            else:
+                self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
         elif kind == "ATTEMPT":
             columns = ("number", "power_dbm", "ttff_s", "horizontal_error_m", "visible_satellites",
                        "used_in_fix", "status", "reason", "utc")
@@ -843,8 +793,13 @@ class Stage45Page(QWidget):
         elif state == "TIME_SYNCED":
             self.set_action_status("场景起始时间对齐完成，仪表运行中；不需要重新环境检查")
         elif state == "POWER":
-            self.current_power = result["reading"]["actual_dbm"]
-            self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {result['reading']['source']}")
+            reading = result["reading"]
+            if reading.get("source") == "COMMAND_ACCEPTED_NO_READBACK":
+                self.current_power = reading["target_dbm"]
+                self.power_label.setText(f"最近设定 {self.current_power:g} dBm · 指令已接受，未实测")
+            else:
+                self.current_power = reading["actual_dbm"]
+                self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {reading['source']}")
             self.set_action_status("功率操作完成 · 查看仪表当前 RF 状态")
         elif state == "RF_STOPPED":
             self.current_power = None
@@ -868,7 +823,7 @@ class Stage45Page(QWidget):
             if self.worker.action == "quick" and state == "FINISHED":
                 self.transfer()
             if self.worker.plan:
-                self.power_label.setText(f"最近核验 {quantity(self.current_power, 'dBm')} · 任务已结束")
+                self.power_label.setText(f"最近档位 {quantity(self.current_power, 'dBm')} · 任务已结束")
 
     def stop(self):
         if self.worker:
@@ -876,12 +831,8 @@ class Stage45Page(QWidget):
             self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
-            if self.dialog:
-                self.dialog.reject()
 
     def done(self):
-        if self.dialog:
-            self.dialog.reject()
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.clock.stop()

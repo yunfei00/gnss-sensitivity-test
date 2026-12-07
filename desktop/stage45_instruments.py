@@ -95,17 +95,16 @@ def synchronize_scenario_time(run, scenario_id, version, *, now=None, log=lambda
 
 class GssCalibratedAdapter:
     def __init__(self, host, calibration, port=15650, tx_end=b"\n",
-                 confirm_power=None, log=None, *, power_query=None, tolerance_db=0.1,
+                 log=None, *, power_query=None, tolerance_db=0.1,
                  check=lambda: None, auto_time_sync=False):
         self.host, self.port, self.tx_end = host, port, tx_end
         self.calibration = calibration
-        self.confirm_power = confirm_power
         self.log = log or (lambda *_: None)
         self.check = check
         self.auto_time_sync = auto_time_sync
         self.time_evidence = None
         if power_query and not DIALECTS[calibration.version].read_power:
-            raise DeviceError("此版本须使用独立仪器或原厂显示核对功率")
+            raise DeviceError("此版本不支持远程功率读回，请清空查询配置")
         self.power_query = power_query
         self.tolerance_db = tolerance_db
         self.owned = False
@@ -164,6 +163,11 @@ class GssCalibratedAdapter:
         if state != 5:
             raise DeviceError("GSS7000 未保持运行状态")
         self.power = target
+        if not self.power_query:
+            self.power_evidence = {"source": "COMMAND_ACCEPTED_NO_READBACK",
+                "target_dbm": target, "reference_db": self.calibration.to_reference_db(target),
+                "actual_dbm": None, "actual_power_verified": False,
+                "command": command, "command_accepted": True}
         self.log(f"目标 {target:g} dBm；指令参考值 {self.calibration.to_reference_db(target):g} dB")
 
     def read_power_dbm(self, target=None):
@@ -177,27 +181,20 @@ class GssCalibratedAdapter:
                 raise DeviceError("仪表运行状态或参考 dB 读回无效")
             actual = self.calibration.measured_output_dbm + db - self.calibration.command_reference_db
             return {"actual_dbm": actual, "reference_db": db, "source": "REMOTE_REFERENCE_DB_CALIBRATED"}
-        if self.confirm_power is None:
-            raise DeviceError("当前版本缺少已验证的远程功率回读，需要独立功率证据")
-        state, _ = self._run(["NULL"])
-        if state != 5:
-            raise DeviceError("请先运行已核验的静态场景")
-        actual, evidence = self.confirm_power(target, self.calibration)
-        self.calibration.to_reference_db(actual)
-        if not evidence.strip():
-            raise DeviceError("独立功率核验证据为空")
-        return {"actual_dbm": actual, "source": "MANUAL_INDEPENDENT_CHECK", "evidence": evidence}
+        raise DeviceError("当前不支持远程功率读回；最近设定值不是实测功率")
 
     def verify_power_dbm(self, target):
         state, scenario = self._run(["SC_NAME"])
         if state != 5 or self.power != target or scenario.strip().strip('"') != self.scenario:
             self.power_evidence = None
             return False
-        if self.power_query or self.power_evidence is None:
+        if self.power_query:
             reading = self.read_power_dbm(target)
             verified_readback(reading["actual_dbm"], target, self.tolerance_db)
             self.power_evidence = reading
-        return True
+            return True
+        return bool(self.power_evidence and self.power_evidence.get("command_accepted") is True
+                    and self.power_evidence.get("target_dbm") == target)
 
     def safe_stop(self):
         if not self.owned:
