@@ -1,6 +1,7 @@
 from time import monotonic, sleep
 
 from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QScrollArea
 
 from desktop.adb import AdbSnapshot
 from desktop.app import MainWindow
@@ -23,8 +24,13 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.worker is None
 
     try:
+        # 1366×768 at 150% scale, with room for Windows chrome and taskbar.
+        window.resize(900, 470)
         window.show()
+        app.processEvents()
         assert window.tabs.currentWidget() is page
+        assert window.height() == 470
+        assert page.findChild(QScrollArea).verticalScrollBar().maximum() > 0
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
         assert not page.search_settings.isVisible() and not page.advanced.isVisible()
         page.mode.setCurrentIndex(1)

@@ -173,8 +173,9 @@ class MainWindow(QMainWindow):
         self.resume_draft = None
         self.mock_mode = None
         self.setWindowTitle(f"GNSS 灵敏度测试 · 操作台 · v{__version__}")
-        self.setMinimumSize(880, 610)
-        self.resize(1240, 820)
+        self.setMinimumSize(880, 440)
+        work_area = self.screen().availableGeometry()
+        self.resize(min(1240, work_area.width() - 32), min(820, work_area.height() - 56))
         self.setStyleSheet(STYLE)
 
         container = QWidget()
