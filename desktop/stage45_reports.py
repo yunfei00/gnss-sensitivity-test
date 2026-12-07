@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-COLUMNS = ("level_dbm", "attempt", "status", "reason", "ttff_s",
+COLUMNS = ("level_dbm", "attempt", "startup_mode", "observation_s", "status", "reason", "ttff_s",
            "horizontal_error_m", "used_in_fix", "utc")
 
 
@@ -26,6 +26,8 @@ def export_stage45(directory):
         for attempt in record.get("attempts", []):
             rows.append({
                 "level_dbm": power, "attempt": attempt.get("number"),
+                "startup_mode": record.get("plan", {}).get("startup_mode"),
+                "observation_s": record.get("plan", {}).get("observation_s"),
                 "status": attempt.get("status"), "reason": attempt.get("reason"),
                 "ttff_s": attempt.get("ttff_s"),
                 "horizontal_error_m": attempt.get("horizontal_error_m"),

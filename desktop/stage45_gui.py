@@ -18,6 +18,18 @@ from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import export_stage45
 from .core import DeviceError, UserStop
 
+ 
+def build_plan(mode, v):
+    common = dict(reference_lat=float(v["lat"]), reference_lon=float(v["lon"]),
+                  scenario_id=v["scenario"], calibration_ref=v["calibration"],
+                  startup_mode=v["startup_mode"], observation_s=float(v["observation_s"]))
+    if mode == "P4":
+        return FixedPowerPlan(power_dbm=-120.0, **common)
+    if mode == "P5":
+        return SweepPlan(minimum_dbm=int(v["min_power"]),
+                         maximum_levels=int(v["levels"]), **common)
+    raise ValueError("未知测试阶段")
+
 
 class Stage45Worker(QThread):
     log = Signal(str)
@@ -45,6 +57,7 @@ class Stage45Worker(QThread):
     def run(self):
         v = self.values
         try:
+            plan = build_plan(self.mode, v)
             calibration = GssCalibration(
                 v["version"], float(v["measured"]), float(v["reference_db"]),
                 v["calibration"], v["plane"], float(v["range_min"]), float(v["range_max"]))
@@ -63,18 +76,17 @@ class Stage45Worker(QThread):
                 count[0] += 1
                 return UsbGnssAdapter(self.usb, self.adb,
                     self.directory / f"phone_audit_{count[0]}.sqlite",
-                    None, self.log.emit, self.stop)
+                    None if plan.startup_mode != "WARM" else lambda mode: self.evidence(
+                        f"请完成本轮 {mode} 的真实启动状态准备，核实手机状态后填写证据。"
+                        "请确认实际温启动状态；无法确认请取消。"),
+                    self.log.emit, self.stop, startup_mode=plan.startup_mode,
+                    observation_s=plan.observation_s)
             notify = lambda event, data: self.log.emit(event + ": " + str(data))
-            self.log.emit("测试模式: " + v["test_mode"])
+            self.log.emit(f"测试模式: {v['test_mode']}；启动模式: {plan.startup_mode}；观察时间: {plan.observation_s:g} s")
             if self.mode == "P4":
-                plan = FixedPowerPlan(-120.0, float(v["lat"]), float(v["lon"]),
-                                      v["scenario"], v["calibration"])
                 result = run_fixed_power(plan, cmw(), gss(), phone(),
                                          self.directory / "fixed.json", self.stop, notify)
             else:
-                plan = SweepPlan(int(v["min_power"]), int(v["levels"]),
-                                 float(v["lat"]), float(v["lon"]),
-                                 v["scenario"], v["calibration"])
                 result = run_sensitivity_sweep(plan, cmw, gss, phone,
                                                self.directory, self.stop, notify)
             report_html, report_csv = export_stage45(self.directory)
@@ -120,7 +132,8 @@ class Stage45Page(QWidget):
             "scenario": str(gss.value("scenario_path", "")),
             "measured": "", "reference_db": "", "range_min": "", "range_max": "",
             "calibration": "", "plane": "DUT antenna input",
-            "lat": "", "lon": "", "min_power": "-130", "levels": "11"}
+            "lat": "", "lon": "", "min_power": "-130", "levels": "11",
+            "observation_s": "30"}
         labels = {
             "gss_host": "GSS7000 IP", "gss_port": "GSS 端口",
             "cmw_host": "CMW500 IP", "cmw_port": "CMW 端口",
@@ -129,7 +142,8 @@ class Stage45Page(QWidget):
             "range_min": "已校准下限 (dBm)", "range_max": "已校准上限 (dBm)",
             "calibration": "校准证据编号", "plane": "功率参考平面",
             "lat": "场景纬度", "lon": "场景经度",
-            "min_power": "P5 最低功率 (dBm)", "levels": "P5 最大档数"}
+            "min_power": "P5 最低功率 (dBm)", "levels": "P5 最大档数",
+            "observation_s": "观察时间 (s，20.3–300)"}
         for index, (key, default) in enumerate(defaults.items()):
             edit = QLineEdit(str(self.settings.value(key, default)))
             self.fields[key] = edit
@@ -137,6 +151,15 @@ class Stage45Page(QWidget):
             row, column = divmod(index, 2)
             form.addWidget(QLabel(labels[key]), row, column * 2)
             form.addWidget(edit, row, column * 2 + 1)
+        self.startup_mode = QComboBox()
+        for label, value in (("热启动 HOT", "HOT"), ("温启动 WARM", "WARM"),
+                             ("冷启动 COLD", "COLD"), ("辅助定位 AGPS", "AGPS")):
+            self.startup_mode.addItem(label, value)
+        startup_index = self.startup_mode.findData(str(self.settings.value("startup_mode", "HOT")))
+        self.startup_mode.setCurrentIndex(max(0, startup_index))
+        self.startup_mode.currentIndexChanged.connect(self.save)
+        form.addWidget(QLabel("启动模式"), 8, 0)
+        form.addWidget(self.startup_mode, 8, 1)
         self.version = QComboBox()
         self.version.addItems(["6.00.02", "10.02.00"])
         self.version.setCurrentText(str(self.settings.value("version", gss.value("version", "6.00.02"))))
@@ -145,6 +168,7 @@ class Stage45Page(QWidget):
         form.addWidget(self.version, 9, 1)
         layout.addLayout(form)
         layout.addWidget(QLabel("HOT 每轮自动检查 PING 就绪、无活动试验，并由 Android 重新启动 GPS_PROVIDER 计时。"
+                                "COLD/AGPS 每轮自动关闭定位 2 秒、恢复定位、请求清辅助数据并等待 30 秒；使用 SIM 默认数据网络，实际注入须另行核验。WARM 仍需人工确认。"
                                 "校准须覆盖整个扫描范围；V6 每档需独立 RF 功率证据。"))
         buttons = QHBoxLayout()
         self.p4 = QPushButton("开始 P4 固定 20 次")
@@ -179,6 +203,7 @@ class Stage45Page(QWidget):
             self.settings.setValue(key, edit.text())
         self.settings.setValue("version", self.version.currentText())
         self.settings.setValue("test_mode", self.test_mode.currentData())
+        self.settings.setValue("startup_mode", self.startup_mode.currentData())
         self.settings.sync()
 
     def append(self, message):
@@ -204,7 +229,9 @@ class Stage45Page(QWidget):
         v = {k: field.text().strip() for k, field in self.fields.items()}
         v["version"] = self.version.currentText()
         v["test_mode"] = self.test_mode.currentData()
+        v["startup_mode"] = self.startup_mode.currentData()
         try:
+            plan = build_plan(mode, v)
             required = ("gss_host", "scenario", "calibration", "plane")
             if v["test_mode"] == "GNSS_LTE":
                 required += ("cmw_host",)
@@ -220,14 +247,12 @@ class Stage45Page(QWidget):
             if mode == "P4":
                 calibration.to_reference_db(-120)
             else:
-                plan = SweepPlan(int(v["min_power"]), int(v["levels"]),
-                                 float(v["lat"]), float(v["lon"]),
-                                 v["scenario"], v["calibration"])
                 calibration.to_reference_db(-120)
                 calibration.to_reference_db(max(plan.minimum_dbm, -120-plan.maximum_levels+1))
             if QMessageBox.question(self, "确认真实 RF 测试",
                 "确认已在屏蔽环境内、校准证据真实且覆盖扫描范围。"
                 + ("CMW500 LTE NAS 注册已人工核对。" if v["test_mode"] == "GNSS_LTE" else "")
+                + f"启动模式：{plan.startup_mode}；每轮观察时间：{plan.observation_s:g} s。"
                 + "开始后将控制真实 RF 仪表，是否继续？"
                 ) != QMessageBox.StandardButton.Yes:
                 return
@@ -287,5 +312,6 @@ class Stage45Page(QWidget):
             edit.setEnabled(not busy and not running)
         self.version.setEnabled(not busy and not running)
         self.test_mode.setEnabled(not busy and not running)
+        self.startup_mode.setEnabled(not busy and not running)
         if not busy and not running:
             self.update_mode()
