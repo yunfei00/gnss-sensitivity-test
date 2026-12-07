@@ -31,3 +31,5 @@ uv run --locked python -m desktop --workflow-mock search --output results/mock-v
 - [GSS7000 接口与校准](docs/instruments.md)
 - [真机验收清单](docs/stage-45-field-checklist.md)
 - [Android 与通信协议](docs/android.md)、[USB JSONL](docs/protocol.md)
+
+星历拟合时长为空或为零时按常见四小时估算并标注。电脑当前时间筛查不是仪表实际场景时间的验证：文件可正常解析但本地覆盖不足时显示警告而非通过，须使用已有现场确认核对实际场景及星历有效性后方可启动；文件缺失或不可解析仍阻止启动。

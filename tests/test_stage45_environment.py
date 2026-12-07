@@ -94,3 +94,20 @@ def test_local_validity_refresh_same_path(tmp_path):
     assert inspect_ephemeris(path, now)["validity"] == "NOT_YET_VALID"
     path.write_text(full_nav(epoch), encoding="ascii")
     assert inspect_ephemeris(path, now)["validity"] == "COVERED"
+
+
+def test_blank_fit_interval_uses_explicit_estimate(tmp_path):
+    from datetime import datetime, timezone
+    epoch = datetime(2026, 12, 7, 2)
+    now = datetime(2026, 12, 7, 2, tzinfo=timezone.utc)
+    lines = full_nav(epoch).splitlines()
+    for i in range(9, len(lines), 8):
+        # RINEX permits a blank second field in broadcast orbit 7.
+        lines[i] = lines[i][:23] + " " * 19 + lines[i][42:]
+    file = tmp_path / "blank_fit.rnx"
+    file.write_text("\n".join(lines) + "\n", encoding="ascii")
+    data = inspect_ephemeris(file, now)
+    assert data["validity"] == "COVERED"
+    assert data["fit_interval_assumed_records"] == 8
+    assert "估算" in ephemeris_description(data)
+    assert "记录时间（北京时间）" in ephemeris_description(data)

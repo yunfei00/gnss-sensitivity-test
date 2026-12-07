@@ -60,7 +60,10 @@ def _gps_window(prn, toc, lines, major):
         return value
 
     try:
-        toe, week, health, fit = field(2, 0), field(4, 2), field(5, 1), field(6, 1)
+        toe, week, health = field(2, 0), field(4, 2), field(5, 1)
+        raw_fit = lines[6][width + 19:width + 38].strip()
+        fit = field(6, 1) if raw_fit else 0
+        assumed = fit == 0
         if not (week.is_integer() and 0 <= week <= 10000 and 0 <= toe < 604800
                 and health == 0 and (fit == 0 or fit >= 4)):
             return None
@@ -73,7 +76,7 @@ def _gps_window(prn, toc, lines, major):
         end, _, provisional_end = gps_epoch_to_beijing(epoch + half)
         if provisional_start or provisional_end:
             return None
-        return (prn, start, end)
+        return (prn, start, end, assumed)
     except (ValueError, OverflowError):
         return None
 
@@ -81,7 +84,7 @@ def _gps_window(prn, toc, lines, major):
 def _coverage(windows, now):
     """Intervals with at least eight distinct healthy PRNs, not scene PRNs."""
     events = {}
-    for prn, start, end in windows:
+    for prn, start, end, _ in windows:
         events.setdefault(start, []).append((prn, 1))
         events.setdefault(end, []).append((prn, -1))
     active = {}
@@ -114,6 +117,7 @@ def _coverage(windows, now):
             "valid_until_beijing": period[1].isoformat(sep=" ") if period else None,
             "remaining_s": int((period[1] - now).total_seconds()) if status == "COVERED" else None,
             "coverage_basis": "LOCAL_8_DISTINCT_HEALTHY_GPS_CONSERVATIVE_FIT",
+            "fit_interval_assumed_records": sum(w[3] for w in windows),
             "checked_beijing": now.isoformat(sep=" ")}
 
 
@@ -243,7 +247,9 @@ def ephemeris_description(data):
                 "缺少可核验的健康星历拟合区间。")
     states = {"COVERED": "有效（本地覆盖）", "EXPIRED": "已过期",
               "NOT_YET_VALID": "尚未生效", "INSUFFICIENT": "有效卫星不足 8 颗"}
-    text = f"{states.get(validity, '未验证')} · 当前有效 GPS {data['valid_gps_prns']}/{data['gps_prns']} 颗"
+    text = f"{time_text}\n{states.get(validity, '未验证')} · 当前覆盖 GPS {data['valid_gps_prns']}/{data['gps_prns']} 颗"
+    if data.get("fit_interval_assumed_records"):
+        text += " · 部分拟合时长未知，按常见 4 小时估算"
     if data.get("valid_from_beijing"):
         start = datetime.fromisoformat(data["valid_from_beijing"]).strftime("%Y-%m-%d %H:%M:%S")
         end = datetime.fromisoformat(data["valid_until_beijing"]).strftime("%Y-%m-%d %H:%M:%S")

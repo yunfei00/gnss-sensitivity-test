@@ -146,7 +146,7 @@ def test_environment_checks_independently_when_gss_fails(tmp_path, monkeypatch, 
         raise OSError("GSS offline")
 
     monkeypatch.setattr("desktop.stage45_gui.run_operation", fail)
-    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: {"validity": "COVERED"})
+    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: {"validity": "COVERED", "status": "GPS_EPOCHS_READ"})
     worker = WorkflowWorker("check", {"host": "test", "port": "15650", "ephemeris_path": "fixed.rnx"},
                             False, object(), "adb", tmp_path, None)
     monkeypatch.setattr(worker, "probe_phone", lambda: {"ready": True, "active_attempt": None,
@@ -158,8 +158,32 @@ def test_environment_checks_independently_when_gss_fails(tmp_path, monkeypatch, 
     worker.run()
     assert "GSS_ERROR" in updates and "EPHEMERIS" in updates
     assert completed == [{"status": "CHECKED", "ready": False, "gss_ready": False,
-                          "phone_ready": True, "ephemeris_ready": True}]
+                          "phone_ready": True, "ephemeris_ready": True, "ephemeris_readable": True}]
     worker.usb = None
     worker.run()
     assert completed[-1]["phone_ready"] is False
     assert completed[-1]["ephemeris_ready"] is True
+
+
+def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        page.worker = SimpleNamespace(usb=None)
+        page.complete({"status": "CHECKED", "ready": False, "gss_ready": True,
+                       "phone_ready": True, "ephemeris_ready": False, "ephemeris_readable": True})
+        assert page.established
+        assert "有警告" in page.environment_status.text()
+        assert "2/3" in page.environment_status.text()
+        assert not page.confirmed.isChecked()
+    finally:
+        page.worker = None
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
