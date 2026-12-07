@@ -262,6 +262,7 @@ class CollectorService : Service() {
 
     private fun locationFault(): String? = when {
         checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED -> "LOCATION_PERMISSION_LOST"
+        Build.VERSION.SDK_INT >= 28 && !location.isLocationEnabled -> "GPS_DISABLED"
         !location.isProviderEnabled(LocationManager.GPS_PROVIDER) -> "GPS_DISABLED"
         else -> null
     }

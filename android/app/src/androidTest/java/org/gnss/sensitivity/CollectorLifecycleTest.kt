@@ -67,9 +67,14 @@ class CollectorLifecycleTest {
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         val service = Intent(context, CollectorService::class.java).setAction("START_USB")
+        fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            .use { it.readBytes().toString(Charsets.UTF_8).trim() }
         fun location(enabled: Boolean) {
-            ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("cmd location set-location-enabled $enabled"))
-                .use { it.readBytes() }
+            val output = shell("cmd location set-location-enabled $enabled")
+            assertTrue(output, output.isEmpty())
+            awaitState("Changing master location switch to $enabled") {
+                shell("cmd location is-location-enabled") == enabled.toString()
+            }
         }
         try {
             instrumentation.runOnMainSync { activity.startForegroundService(service) }
@@ -95,11 +100,12 @@ class CollectorLifecycleTest {
                 assertTrue(command("CONFIGURE_RUN", config).getBoolean("wake_lock_held"))
                 instrumentation.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
                 location(false)
+                awaitState("Reporting master location disabled") { !command("PING").getBoolean("ready") }
                 val preparation = command("PING")
-                assertFalse(preparation.getBoolean("ready"))
                 assertTrue(preparation.getBoolean("wake_lock_held"))
                 assertEquals(idle.getString("instance_id"), preparation.getString("instance_id"))
                 location(true)
+                awaitState("Reporting restored GPS provider") { command("PING").getBoolean("ready") }
                 repeat(2) {
                     val id = UUID.randomUUID().toString()
                     assertTrue(command("PREPARE_ATTEMPT", JSONObject().put("startup_mode", "HOT")
