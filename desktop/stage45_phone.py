@@ -136,10 +136,13 @@ class UsbGnssAdapter:
             self.restore_location = True
             evidence["location_off_readback"] = self._location(0)
             self._wait_preparation(LOCATION_OFF_S)
-            self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
-            evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
             evidence["location_on_readback"] = self._location(3)
             self.restore_location = False
+            # Android may clean up the HAL when location is off. Send the deletion
+            # request after enabling it, before the assistance waiting window.
+            self._idle_status(mode)
+            self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
+            evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
             self.log("等待 SIM 网络辅助数据准备 30 秒；此阶段不计入 TTFF")
             self._wait_preparation(ASSISTANCE_WAIT_S)
             after = self._idle_status(mode)
