@@ -34,7 +34,7 @@ MANUAL_ENV = {
     "time": ("场景时间 UTC（可选记录）", ""),
     "lat": ("参考纬度 (WGS84)", ""), "lon": ("参考经度 (WGS84)", ""),
 }
-ENV = {**CONNECTION, "ephemeris_path": ("本地星历文件（可选）", ""), **MANUAL_ENV,
+ENV = {**CONNECTION, "ephemeris_path": ("星历文件（固定路径）", ""), **MANUAL_ENV,
        "port": ("TCP 端口", "15650")}
 QUICK = {"target": ("目标功率 (dBm)", "-120")}
 START = {"start": ("起始功率 (dBm)", "-120")}
@@ -99,22 +99,39 @@ class WorkflowWorker(QThread):
 
     def probe(self):
         v = self.values
-        state, identity = run_operation(v["host"], int(v["port"]), b"\n", ["*IDN?"], None,
-                                        self.info, check=self.check, command_timeout=8)
-        state, scenario = run_operation(v["host"], int(v["port"]), b"\n", ["SC_NAME"], None,
-                                        self.info, check=self.check, command_timeout=8)
-        scenario = normalize_scenario(scenario)
-        self.update.emit("GSS", {"identity": identity, "scenario": scenario, "state": state,
-                                 "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        gss_ready = phone_ready = False
+        self.stop.check()
+        try:
+            if not v["host"] or not 1 <= int(v["port"]) <= 65535:
+                raise ValueError("请填写仪表 IP 地址及有效端口")
+            state, identity = run_operation(v["host"], int(v["port"]), b"\n", ["*IDN?"], None,
+                                            self.info, check=self.stop.check, command_timeout=8)
+            state, scenario = run_operation(v["host"], int(v["port"]), b"\n", ["SC_NAME"], None,
+                                            self.info, check=self.stop.check, command_timeout=8)
+            scenario = normalize_scenario(scenario)
+            gss_ready = bool(identity and scenario and state in (2, 4, 5))
+            self.update.emit("GSS", {"identity": identity, "scenario": scenario, "state": state,
+                                     "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        except Exception as exc:
+            self.update.emit("GSS_ERROR", str(exc))
+            self.message.emit("ERROR", "GSS7000: " + str(exc))
+        self.stop.check()
         self.update.emit("PHONE_CHECKING", None)
         try:
+            if self.usb is None:
+                raise DeviceError(v.get("phone_claim_error") or "手机 USB 未连接或未授权")
             phone = self.probe_phone()
+            phone_ready = bool(phone.get("ready") is True and phone.get("active_attempt") is None
+                               and phone.get("cellular_default_network") is True
+                               and phone.get("wifi_connected") is False)
         except Exception as exc:
             self.update.emit("PHONE_ERROR", str(exc))
-            raise
-        return bool(identity and scenario and state in (2, 4, 5)
-                    and phone.get("ready") is True and phone.get("active_attempt") is None
-                    and phone.get("cellular_default_network") is True and phone.get("wifi_connected") is False)
+            self.message.emit("ERROR", "手机: " + str(exc))
+        self.stop.check()
+        data = inspect_ephemeris(v["ephemeris_path"]) if v["ephemeris_path"] else None
+        self.update.emit("EPHEMERIS", data)
+        return {"gss_ready": gss_ready, "phone_ready": phone_ready,
+                "ephemeris_ready": bool(data and data.get("validity") == "COVERED")}
 
     def probe_phone(self):
         transport = AdbTransport(self.usb, self.adb)
@@ -145,7 +162,9 @@ class WorkflowWorker(QThread):
                                              "state": 2, "checked_utc": None})
                     self.update.emit("PHONE", {"model": "MOCK", "app_version": "模拟", "ready": True,
                                                "cellular_default_network": True, "wifi_connected": False})
-                self.completed.emit({"status": "CHECKED", "ready": self.mock or self.probe()})
+                checks = ({"gss_ready": True, "phone_ready": True, "ephemeris_ready": True}
+                          if self.mock else self.probe())
+                self.completed.emit({"status": "CHECKED", "ready": all(checks.values()), **checks})
                 return
             if action == "rf_stop":
                 if not self.mock:
@@ -258,23 +277,24 @@ class Stage45Page(QWidget):
         self.add_fields(content, {"ephemeris_path": ENV["ephemeris_path"]})
         files = QHBoxLayout()
         self.ephemeris_browse = self.button("浏览星历文件…", self.choose_ephemeris)
-        self.ephemeris_clear = self.button("清除选择", lambda: self.fields["ephemeris_path"].clear())
+        self.ephemeris_refresh = self.button("刷新星历", self.ephemeris_summary)
         files.addWidget(self.ephemeris_browse)
-        files.addWidget(self.ephemeris_clear)
+        files.addWidget(self.ephemeris_refresh)
         files.addStretch()
         content.addLayout(files)
         self.ephemeris_status = label("", "muted", True)
         content.addWidget(self.ephemeris_status)
+        self.ephemeris_data = None
         self.ephemeris_summary()
-        content.addWidget(label("无法远程回读的条件：在仪表核对；本地文件选择不代表已经加载。", "muted", True))
+        self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
+        content.addWidget(self.environment_status)
+        content.addWidget(label("星历按电脑当前时间检查；实际加载、场景时间和启用的 8 星仍需在仪表核对。", "muted", True))
         self.confirmed = QCheckBox("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
         content.addWidget(self.confirmed)
         controls = QHBoxLayout()
-        self.check_button = self.button("连接检查", lambda: self.begin("check"))
-        self.disconnect_button = self.button("清除连接状态", self.invalidate)
+        self.check_button = self.button("开始环境检查", lambda: self.begin("check"))
         self.rf_stop = self.button("停止仪表 RF", lambda: self.begin("rf_stop"))
         controls.addWidget(self.check_button)
-        controls.addWidget(self.disconnect_button)
         controls.addWidget(self.rf_stop)
         controls.addStretch()
         content.addLayout(controls)
@@ -393,6 +413,7 @@ class Stage45Page(QWidget):
             self.fields[key].textChanged.connect(self.invalidate_confirmation)
         self.fields["ephemeris_path"].textChanged.connect(self.ephemeris_summary)
         self.fields["ephemeris_path"].textChanged.connect(self.invalidate_confirmation)
+        self.fields["ephemeris_path"].textChanged.connect(lambda *_: self.environment_status.setText("星历路径已更改，请重新环境检查"))
         self.version.currentIndexChanged.connect(self.invalidate)
         self.reset_counts()
         self.refresh(False)
@@ -446,8 +467,28 @@ class Stage45Page(QWidget):
     def ephemeris_summary(self, *_):
         path = self.fields["ephemeris_path"].text()
         self.settings.setValue("ephemeris_path", path)
+        self.settings.sync()
         data = inspect_ephemeris(path) if path else None
+        self.set_ephemeris_data(data)
+        return data
+
+    def set_ephemeris_data(self, data):
+        old = self.ephemeris_data
+        self.ephemeris_data = data
         self.ephemeris_status.setText(ephemeris_description(data))
+        def identity(value):
+            return tuple(value.get(k) for k in ("file", "size_bytes", "mtime_ns")) if value else None
+        if hasattr(self, "confirmed") and (identity(old) != identity(data)
+                or not data or data.get("validity") != "COVERED"):
+            self.confirmed.setChecked(False)
+        if hasattr(self, "environment_status") and not self.window.mock_mode:
+            if not data or data.get("validity") != "COVERED":
+                self.environment_status.setText("星历未通过，请更新文件后刷新并重新环境检查")
+            elif identity(old) != identity(data):
+                self.environment_status.setText("星历已刷新，请确认仪表已加载并重新环境检查")
+        if hasattr(self, "established") and hasattr(self, "confirmed") and not self.window.mock_mode:
+            if identity(old) != identity(data) or not data or data.get("validity") != "COVERED":
+                self.established = False
 
     def invalidate_confirmation(self, *_):
         self.current_power = None
@@ -465,6 +506,7 @@ class Stage45Page(QWidget):
         self.gss_status.setText(f"桌面 v{__version__} · GSS7000 未验证")
         self.show_usb_pending()
         self.check_time.setText("连接检查时间 — · 仪表仿真时间暂不支持远程回读")
+        self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
 
     def show_usb_pending(self):
         device = self.window.serial.currentData()
@@ -499,6 +541,7 @@ class Stage45Page(QWidget):
         self.add_log("INFO", f"请求操作：{MODES.get(action, action)}")
         if action == "check":
             self.invalidate()
+            self.environment_status.setText("正在检查仪表、手机及星历…")
         v = {key: field.text().strip() for key, field in self.fields.items()}
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
@@ -507,10 +550,15 @@ class Stage45Page(QWidget):
         try:
             if not mock:
                 device = w.serial.currentData()
-                if device is None and action != "rf_stop":
-                    raise DeviceError("请先选择在线 USB 手机")
-                if not v["host"] or not 1 <= int(v["port"]) <= 65535:
-                    raise ValueError("填写仪表地址和有效端口")
+                if action != "check":
+                    if device is None and action != "rf_stop":
+                        raise DeviceError("请先选择在线 USB 手机")
+                    if not v["host"] or not 1 <= int(v["port"]) <= 65535:
+                        raise ValueError("填写仪表地址和有效端口")
+                if action in MODES:
+                    data = self.ephemeris_summary()
+                    if not data or data.get("validity") != "COVERED":
+                        raise DeviceError("星历未通过有效期检查，请更新文件并刷新星历")
                 if action == "rf_stop" and not v["scenario"]:
                     raise ValueError("请先连接检查读取当前仪表场景；紧急情况在仪表本地停止 RF")
                 if action not in ("check", "rf_stop") and (not self.established or not self.confirmed.isChecked() or
@@ -543,10 +591,18 @@ class Stage45Page(QWidget):
                         raise DeviceError("功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
                 plan = build_plan(action, v, mock)
-            if not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5:
+            if action not in ("check", "rf_stop") and (
+                    not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
             if not mock and action != "rf_stop":
-                usb = w.adb_monitor.claim(device)
+                if action == "check":
+                    if device is not None:
+                        try:
+                            usb = w.adb_monitor.claim(device)
+                        except Exception as exc:
+                            v["phone_claim_error"] = str(exc)
+                else:
+                    usb = w.adb_monitor.claim(device)
         except Exception as exc:
             self.reject_start(str(exc) or type(exc).__name__)
             return
@@ -660,8 +716,16 @@ class Stage45Page(QWidget):
         if kind == "GSS":
             self.gss_snapshot = dict(data)
             self.fields["scenario"].setText(normalize_scenario(data["scenario"]))
-            self.gss_status.setText(f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
+            loaded = bool(data["identity"] and data["scenario"] and data["state"] in (2, 4, 5))
+            self.gss_status.setText(f"GSS7000：{'连接正常 · 场景已加载' if loaded else '场景未就绪'} · "
+                                    f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'} · 仪表仿真时间暂不支持远程回读")
+        elif kind == "GSS_ERROR":
+            self.gss_snapshot = None
+            self.fields["scenario"].clear()
+            self.gss_status.setText("GSS7000：检查失败 · " + str(data))
+        elif kind == "EPHEMERIS":
+            self.set_ephemeris_data(data)
         elif kind == "PHONE_CHECKING":
             self.phone_status.setText("手机：USB 已连接 · 正在检查采集服务…")
         elif kind == "PHONE_ERROR":
@@ -723,7 +787,13 @@ class Stage45Page(QWidget):
         if state == "CHECKED":
             self.established = result["ready"]
             self.checked_device = self.worker.usb.device if self.established and self.worker.usb else None
-            self.set_action_status("连接检查完成 · 场景已自动读取 · 确认现场条件后开始" if self.established else "准备未就绪 · 查阅设备状态")
+            checks = [("仪表", result.get("gss_ready")), ("手机", result.get("phone_ready")),
+                      ("星历", result.get("ephemeris_ready"))]
+            count = sum(bool(ok) for _, ok in checks)
+            summary = "环境检查 " + ("通过" if self.established else "未通过") + f"（{count}/3） · " + " / ".join(
+                name + ("正常" if ok else "异常或未验证") for name, ok in checks)
+            self.environment_status.setText(summary)
+            self.set_action_status(summary + (" · 确认现场条件后开始" if self.established else ""))
         elif state == "POWER":
             self.current_power = result["reading"]["actual_dbm"]
             self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {result['reading']['source']}")
@@ -784,8 +854,8 @@ class Stage45Page(QWidget):
             if self.phone_snapshot is None and not self.phone_check_error:
                 self.show_usb_pending()
         for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.confirmed,
-                       self.ephemeris_browse, self.ephemeris_clear,
-                       self.check_button, self.disconnect_button, self.rf_stop, self.formal, *self.quick_actions):
+                       self.ephemeris_browse, self.ephemeris_refresh,
+                       self.check_button, self.rf_stop, self.formal, *self.quick_actions):
             widget.setEnabled(ready)
         self.stop_button.setEnabled(self.worker is not None)
         self.open_report.setEnabled(self.report is not None)
