@@ -303,6 +303,8 @@ class Stage45Page(QWidget):
         q.addLayout(buttons)
         self.recent = label("最近快速结果 —", "muted", True)
         q.addWidget(self.recent)
+        self.quick_status = label("待开始 · 点击后显示当前动作或阻断原因", "heading", True)
+        q.addWidget(self.quick_status)
         lane.addWidget(quick, 1)
 
         formal, f = card("正式测试")
@@ -324,6 +326,8 @@ class Stage45Page(QWidget):
         self.stop_button.setProperty("role", "stop")
         f.addWidget(self.formal)
         f.addWidget(self.stop_button)
+        self.formal_status = label("待开始", "heading", True)
+        f.addWidget(self.formal_status)
         f.addStretch()
         lane.addWidget(formal, 1)
         body.addLayout(lane)
@@ -474,10 +478,25 @@ class Stage45Page(QWidget):
     def start_formal(self):
         self.begin(("fixed", "search")[self.mode.currentIndex()])
 
+    def set_action_status(self, message):
+        self.status.setText(message)
+        self.quick_status.setText(message)
+        self.formal_status.setText(message)
+
+    def reject_start(self, message):
+        detail = "未启动： " + str(message)
+        self.set_action_status(detail)
+        self.add_log("ERROR", detail)
+        if not self.worker:
+            self.window.show_state("PAUSED", detail)
+
     def begin(self, action):
         w = self.window
         if self.worker or w.worker or w.gss_page.worker or w.debug_page.worker:
+            self.reject_start("已有操作正在运行，请等待结束或停止当前操作")
             return
+        self.set_action_status("正在检查启动条件…")
+        self.add_log("INFO", f"请求操作：{MODES.get(action, action)}")
         if action == "check":
             self.invalidate()
         v = {key: field.text().strip() for key, field in self.fields.items()}
@@ -498,19 +517,38 @@ class Stage45Page(QWidget):
                                            self.checked_device != device or
                                            not v["scenario"]):
                     raise DeviceError("先连接检查并确认现场准备")
-                if action in MODES and not all(v[k] for k in ("lat", "lon", "cold")):
-                    self.advanced_toggle.setChecked(True)
-                    self.advanced.show()
-                    raise DeviceError("请在「高级参数」首次填写参考经纬度及当前手机冷启动核验依据")
+                if action in MODES:
+                    missing = [MANUAL_ENV[k][0] for k in ("lat", "lon", "cold") if not v[k]]
+                    if missing:
+                        self.advanced_toggle.setChecked(True)
+                        self.advanced.show()
+                        raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
+                if action not in ("check", "rf_stop"):
+                    missing = [ADV[k][0] for k in ("measured", "reference", "low", "high", "calibration", "plane") if not v[k]]
+                    if missing:
+                        self.advanced_toggle.setChecked(True)
+                        self.advanced.show()
+                        raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
+                    try:
+                        calibration = GssCalibration(v["version"], float(v["measured"]), float(v["reference"]),
+                                                     v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
+                        if action != "read":
+                            calibration.to_reference_db(float(v["start" if action in ("fixed", "search") else "target"]))
+                        if action == "search":
+                            calibration.to_reference_db(int(v["min"]))
+                            calibration.to_reference_db(int(v["max"]))
+                    except (ValueError, DeviceError) as exc:
+                        self.advanced_toggle.setChecked(True)
+                        self.advanced.show()
+                        raise DeviceError("功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
                 plan = build_plan(action, v, mock)
             if not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5:
                 raise ValueError("功率稳定等待或核验容差无效")
             if not mock and action != "rf_stop":
                 usb = w.adb_monitor.claim(device)
-        except (ValueError, DeviceError) as exc:
-            self.status.setText(str(exc))
-            self.add_log("ERROR", str(exc))
+        except Exception as exc:
+            self.reject_start(str(exc) or type(exc).__name__)
             return
         for key in self.fields:
             if key != "scenario":
@@ -528,7 +566,7 @@ class Stage45Page(QWidget):
         self.worker.completed.connect(self.complete)
         self.worker.ask.connect(self.ask)
         self.worker.finished.connect(self.done)
-        self.status.setText("预检或仪表操作中")
+        self.set_action_status(f"{MODES.get(action, action)}：已启动，正在预检或操作仪表")
         if plan:
             w.show_state("PRECHECK", MODES[action])
         self.started = monotonic()
@@ -538,7 +576,7 @@ class Stage45Page(QWidget):
 
     def adjust(self, step):
         if self.current_power is None:
-            self.status.setText("请先设置或读取已核验功率")
+            self.set_action_status("请先设置或读取已核验功率")
             return
         self.fields["target"].setText(f"{self.current_power + step * int(self.step.currentText()):g}")
         self.begin("set")
@@ -629,6 +667,7 @@ class Stage45Page(QWidget):
         elif kind == "PHONE_ERROR":
             self.phone_check_error = True
             self.phone_checked_device = self.window.serial.currentData()
+            self.phone_snapshot = None
             self.phone_status.setText("手机：采集服务检查失败 · " + str(data))
         elif kind == "PHONE":
             self.phone_check_error = False
@@ -648,7 +687,7 @@ class Stage45Page(QWidget):
             self.reset_counts()
         elif kind == "TRIAL":
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
-            self.status.setText(trial)
+            self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
@@ -684,24 +723,25 @@ class Stage45Page(QWidget):
         if state == "CHECKED":
             self.established = result["ready"]
             self.checked_device = self.worker.usb.device if self.established and self.worker.usb else None
-            self.status.setText("连接检查完成 · 场景已自动读取 · 确认现场条件后开始" if self.established else "准备未就绪 · 查阅设备状态")
+            self.set_action_status("连接检查完成 · 场景已自动读取 · 确认现场条件后开始" if self.established else "准备未就绪 · 查阅设备状态")
         elif state == "POWER":
             self.current_power = result["reading"]["actual_dbm"]
             self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {result['reading']['source']}")
-            self.status.setText("功率操作完成 · 查看仪表当前 RF 状态")
+            self.set_action_status("功率操作完成 · 查看仪表当前 RF 状态")
         elif state == "RF_STOPPED":
             self.current_power = None
             self.power_label.setText("RF 已停止")
-            self.status.setText("GSS7000 场景已停止并复位")
+            self.set_action_status("GSS7000 场景已停止并复位")
         else:
             self.report = result.get("report")
             threshold = result.get("confirmed_threshold_dbm")
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
             verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
-            self.status.setText(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
+            self.set_action_status(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}")
             if self.worker.plan:
-                self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}")
+                self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}" +
+                                       (" · " + reason_text(result.get("reason")) if result.get("reason") else ""))
             if self.worker.action == "quick" and state == "FINISHED":
                 self.transfer()
             if self.worker.plan:
@@ -710,7 +750,7 @@ class Stage45Page(QWidget):
     def stop(self):
         if self.worker:
             self.worker.cancel.set()
-            self.status.setText("正在安全停止")
+            self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
             if self.dialog:
