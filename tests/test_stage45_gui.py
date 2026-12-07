@@ -37,16 +37,26 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.search_settings.isVisible()
         page.mode.setCurrentIndex(0)
         page.fields["folder"].setText(str(tmp_path / "output"))
+        quick_button = next(button for button in page.quick_actions if button.text() == "开始快速测试")
+        page.fields["target"].setText("invalid")
+        quick_button.click()
+        assert page.worker is None
+        assert "未启动" in page.quick_status.text()
+        assert page.quick_status.isVisible()
+        assert any(level == "ERROR" for level, _ in page.logs)
         page.fields["target"].setText("-121")
         page.count.setCurrentText("3")
-        page.begin("quick")
+        quick_button.click()
         assert page.worker is not None
+        assert "已启动" in page.quick_status.text()
         original = page.worker
         assert not page.formal.isEnabled()
         page.begin("fixed")
         assert page.worker is original
+        assert "已有操作正在运行" in page.quick_status.text()
         wait_for_worker()
         assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
+        assert page.quick_status.text() == page.status.text()
         assert page.fields["start"].text() == "-121"
         report = page.report
         assert report.is_file()
@@ -106,9 +116,11 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
                                  "ready": True, "cellular_default_network": True, "wifi_connected": False})
         assert "Android 15" in page.phone_status.text()
         assert "采集服务已就绪" in page.phone_status.text()
+        assert "LTE 制式待人工确认" in page.phone_status.text()
         page.on_update("PHONE_ERROR", "test error")
         assert "采集服务检查失败" in page.phone_status.text()
-        assert "LTE 制式待人工确认" in page.phone_status.text()
+        assert "LTE 制式待人工确认" not in page.phone_status.text()
+        assert page.phone_snapshot is None
         page.confirmed.setChecked(True)
         page.fields["time"].setText("2026-12-07 00:00:00")
         assert not page.confirmed.isChecked()
