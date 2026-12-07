@@ -104,6 +104,8 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         assert page.fields["scenario"].isReadOnly()
         assert page.fields["scenario"].text() == ""
         assert page.fields["ephemeris_path"].isReadOnly()
+        assert page.ephemeris_refresh.text() == "刷新星历"
+        assert page.check_button.text() == "开始环境检查"
         assert page.advanced.isAncestorOf(page.fields["lat"])
         assert "cold" not in page.fields
         assert not page.settings.contains("cold")
@@ -135,3 +137,29 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         while window.adb_monitor.isRunning() and monotonic() < deadline:
             app.processEvents()
             sleep(.01)
+
+
+def test_environment_checks_independently_when_gss_fails(tmp_path, monkeypatch, app):
+    from desktop.stage45_gui import WorkflowWorker
+
+    def fail(*args, **kwargs):
+        raise OSError("GSS offline")
+
+    monkeypatch.setattr("desktop.stage45_gui.run_operation", fail)
+    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: {"validity": "COVERED"})
+    worker = WorkflowWorker("check", {"host": "test", "port": "15650", "ephemeris_path": "fixed.rnx"},
+                            False, object(), "adb", tmp_path, None)
+    monkeypatch.setattr(worker, "probe_phone", lambda: {"ready": True, "active_attempt": None,
+                         "cellular_default_network": True, "wifi_connected": False})
+    updates = []
+    completed = []
+    worker.update.connect(lambda kind, data: updates.append(kind))
+    worker.completed.connect(completed.append)
+    worker.run()
+    assert "GSS_ERROR" in updates and "EPHEMERIS" in updates
+    assert completed == [{"status": "CHECKED", "ready": False, "gss_ready": False,
+                          "phone_ready": True, "ephemeris_ready": True}]
+    worker.usb = None
+    worker.run()
+    assert completed[-1]["phone_ready"] is False
+    assert completed[-1]["ephemeris_ready"] is True

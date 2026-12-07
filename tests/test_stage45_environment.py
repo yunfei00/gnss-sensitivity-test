@@ -47,3 +47,50 @@ def test_gps_time_historical_offset_and_day_rollover():
     date, offset, provisional = gps_epoch_to_beijing(datetime(2026, 12, 7, 20, 0))
     assert offset == 18 and not provisional
     assert date.isoformat() == "2026-12-08T03:59:42+08:00"
+
+
+def full_nav(now_gps, count=8, unhealthy=(), major=3):
+    from datetime import datetime
+    elapsed = (now_gps - datetime(1980, 1, 6)).total_seconds()
+    week, toe = divmod(elapsed, 604800)
+    width = 4 if major == 3 else 3
+
+    def line(*fields):
+        return " " * width + "".join(f"{x:19.12E}".replace("E", "D") for x in fields) + "\n"
+
+    out = nav_header(3.05 if major == 3 else 2.11)
+    for prn in range(1, count + 1):
+        header = (f"G{prn:02d} {now_gps:%Y %m %d %H %M %S}" if major == 3 else
+                  f"{prn:2d} {now_gps:%y %m %d %H %M}  0.0")
+        out += header + " 0.0\n"
+        out += line(1, 0, 0, 0) + line(0, 0, 0, 5153)
+        out += line(toe, 0, 0, 0) + line(0, 0, 0, 0)
+        out += line(0, 0, week, 0) + line(0, int(prn in unhealthy), 0, 1)
+        out += line(toe - 7200, 4, 0, 0)
+    return out
+
+
+def test_local_validity_refresh_same_path(tmp_path):
+    from datetime import datetime, timezone, timedelta
+    path = tmp_path / "fixed.rnx"
+    epoch = datetime(2026, 12, 7, 2)
+    now = datetime(2026, 12, 7, 2, tzinfo=timezone.utc)
+    path.write_text(full_nav(epoch), encoding="ascii")
+    data = inspect_ephemeris(path, now)
+    assert data["validity"] == "COVERED"
+    assert data["valid_gps_prns"] == 8
+    assert data["valid_from_beijing"] == "2026-12-07 07:59:42+08:00"
+    assert data["valid_until_beijing"] == "2026-12-07 11:59:42+08:00"
+    assert data["remaining_s"] == 7182
+    assert "覆盖期（北京时间）" in ephemeris_description(data)
+    assert data["loaded"] == "NOT_VERIFIED"
+    assert inspect_ephemeris(path, now + timedelta(hours=2))["validity"] == "EXPIRED"
+    assert inspect_ephemeris(path, now - timedelta(hours=3))["validity"] == "NOT_YET_VALID"
+    path.write_text(full_nav(epoch, unhealthy=(8,)), encoding="ascii")
+    assert inspect_ephemeris(path, now)["validity"] == "INSUFFICIENT"
+    path.write_text(full_nav(epoch, count=7) + full_nav(epoch, count=1).split("END OF HEADER\n")[1], encoding="ascii")
+    assert inspect_ephemeris(path, now)["valid_gps_prns"] == 7
+    path.write_text(full_nav(epoch + timedelta(hours=4)), encoding="ascii")
+    assert inspect_ephemeris(path, now)["validity"] == "NOT_YET_VALID"
+    path.write_text(full_nav(epoch), encoding="ascii")
+    assert inspect_ephemeris(path, now)["validity"] == "COVERED"
