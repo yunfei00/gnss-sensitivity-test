@@ -1,5 +1,8 @@
 """Real USB/ADB phone adapter for P4/P5 using protocol v1 and SQLite event audit."""
 from pathlib import Path
+import json
+from datetime import datetime, timezone
+from .adb import run_adb
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -7,6 +10,10 @@ from .core import DeviceError, LinkError, RunConfig, UserStop
 from .phone import PhoneSession
 from .storage import Store
 from .transports import AdbTransport
+
+
+LOCATION_OFF_S = 2.0
+ASSISTANCE_WAIT_S = 30.0
 
 
 class UsbGnssAdapter:
@@ -25,6 +32,7 @@ class UsbGnssAdapter:
         self.run_id = None
         self.prepared = None
         self.instance_id = None
+        self.restore_location = False
 
     def preflight(self):
         self.usb.check()
@@ -54,28 +62,133 @@ class UsbGnssAdapter:
             self.stop_run()
             raise
 
+    def _check_stop(self):
+        if self.stop is not None and self.stop.is_set():
+            raise UserStop("USER_STOP")
+
+    def _wait_preparation(self, seconds):
+        deadline = monotonic() + seconds
+        while monotonic() < deadline:
+            self._check_stop()
+            self.usb.check()
+            delay = min(0.2, max(0, deadline - monotonic()))
+            if self.stop is not None:
+                self.stop.wait(delay)
+            else:
+                sleep(delay)
+        self._check_stop()
+
+    def _shell(self, *args, cleanup=False):
+        if not cleanup:
+            self._check_stop()
+        self.usb.check()
+        started = monotonic()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        outcome = "ERROR"
+        response = None
+        try:
+            response = run_adb(self.adb, "shell", *args, serial=self.usb.device.serial)
+            if any(word in response.lower() for word in
+                   ("exception", "permission denial", "unknown command", "error:", "not supported")):
+                raise DeviceError("ADB 命令未成功: " + response)
+            outcome = "OK"
+            return response
+        except Exception as exc:
+            response = str(exc)
+            raise
+        finally:
+            if self.store is not None:
+                self.store.device_log(self.run_id, "phone_adb", args[0], list(args),
+                                      response, monotonic() - started, outcome, timestamp)
+            self.log("ADB " + " ".join(args) + ": " + outcome + " " + str(response))
+
+    def _location(self, mode, cleanup=False):
+        self._shell("settings", "put", "secure", "location_mode", str(mode), cleanup=cleanup)
+        actual = self._shell("settings", "get", "secure", "location_mode", cleanup=cleanup)
+        if actual != str(mode):
+            raise DeviceError(f"location_mode 回读失败: 期望 {mode}, 实际 {actual}")
+        enabled = self._shell("cmd", "location", "is-location-enabled", cleanup=cleanup)
+        if enabled.lower() != ("false" if mode == 0 else "true"):
+            raise DeviceError("位置服务实际开关状态与配置不一致")
+        return actual
+
+    def _idle_status(self, mode):
+        status = self.phone.command("PING")
+        if (status.get("ready") is not True or status.get("active_attempt") is not None
+                or status.get("local_stop") is True
+                or (self.instance_id is not None and status.get("instance_id") != self.instance_id)
+                or (self.run_id is not None and status.get("active_run") != self.run_id)):
+            raise DeviceError("手机未就绪、上一轮未结束或会话变化: " + mode)
+        return status
+
+    def _auto_cold(self, mode, attempt_id, before):
+        # This is the requested assisted-cold workflow, not a standalone RF-only cold start.
+        if before.get("cellular_default_network") is not True or before.get("wifi_connected") is not False:
+            raise DeviceError("辅助冷启动要求手机 SIM 蜂窝数据为默认网络且 Wi-Fi 未连接；请核查 APP 版本和网络")
+        started = monotonic()
+        evidence = {"procedure": "AUTO_" + mode, "attempt_id": attempt_id,
+                    "started_utc": datetime.now(timezone.utc).isoformat(),
+                    "cellular_before": True, "location_off_s": LOCATION_OFF_S,
+                    "assistance_wait_s": ASSISTANCE_WAIT_S,
+                    "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
+        outcome = "ERROR"
+        try:
+            self.restore_location = True
+            evidence["location_off_readback"] = self._location(0)
+            self._wait_preparation(LOCATION_OFF_S)
+            self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
+            evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
+            evidence["location_on_readback"] = self._location(3)
+            self.restore_location = False
+            self.log("等待 SIM 网络辅助数据准备 30 秒；此阶段不计入 TTFF")
+            self._wait_preparation(ASSISTANCE_WAIT_S)
+            after = self._idle_status(mode)
+            if after.get("cellular_default_network") is not True or after.get("wifi_connected") is not False:
+                raise DeviceError("辅助准备后蜂窝网络状态无法确认")
+            evidence["cellular_after"] = True
+            evidence["status"] = "PREPARATION_SEQUENCE_COMPLETED"
+            outcome = "OK"
+            return json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        except Exception as exc:
+            evidence["error"] = str(exc)
+            if self.restore_location:
+                try:
+                    self._location(3, cleanup=True)
+                    self.restore_location = False
+                except Exception as restore_exc:
+                    evidence["restore_error"] = str(restore_exc)
+            raise
+        finally:
+            if self.store is not None:
+                self.store.device_log(self.run_id, "phone", "AUTO_COLD_PREPARE",
+                                      {"mode": mode, "attempt_id": attempt_id}, evidence,
+                                      monotonic() - started, outcome, evidence["started_utc"])
+            self.log("启动准备审计: " + json.dumps(evidence, ensure_ascii=False))
+
     def prepare(self, mode):
         if self.phone is None:
             raise LinkError("手机未连接")
         if mode != self.startup_mode:
             raise DeviceError("本轮启动模式与运行配置不一致")
-        if mode != "HOT" and self.preparation is None:
-            raise DeviceError("COLD/WARM/AGPS 需要真实现场准备证据")
-        status = self.phone.command("PING")
-        if status.get("ready") is not True or status.get("active_attempt") is not None:
-            raise DeviceError("手机仍在采集或 GNSS 未就绪，不能开始下一次 " + mode)
-        evidence = (self.preparation(mode) if self.preparation is not None else
-                    "AUTO_HOT: prior attempt stopped; PING ready and no active_attempt; "
-                    "Android GPS_PROVIDER registers a fresh attempt and monotonic t0; "
-                    "GNSS aiding state is intentionally not reset")
+        self.prepared = None
+        self._check_stop()
+        status = self._idle_status(mode)
+        attempt_id = str(uuid4())
+        if mode in ("COLD", "AGPS"):
+            evidence = self._auto_cold(mode, attempt_id, status)
+        elif mode == "WARM":
+            if self.preparation is None:
+                raise DeviceError("WARM 需要真实现场准备证据")
+            evidence = self.preparation(mode)
+            self._idle_status(mode)
+        else:
+            evidence = ("AUTO_HOT: prior attempt stopped; PING ready and no active_attempt; "
+                        "Android GPS_PROVIDER registers a fresh attempt and monotonic t0; "
+                        "GNSS aiding state is intentionally not reset")
         if not isinstance(evidence, str) or not evidence.strip():
             raise DeviceError("缺少本轮 " + mode + " 启动准备证据")
-        if mode != "HOT":
-            status = self.phone.command("PING")
-            if status.get("ready") is not True or status.get("active_attempt") is not None or (
-                    self.instance_id is not None and status.get("instance_id") != self.instance_id):
-                raise DeviceError("现场准备后手机服务状态变化，请重新连接")
-        self.prepared = (str(uuid4()), evidence)
+        self._check_stop()
+        self.prepared = (attempt_id, evidence)
 
     def attempt(self, reference, observation_s):
         if self.prepared is None:
@@ -84,8 +197,10 @@ class UsbGnssAdapter:
             raise DeviceError("本轮观察时间与运行配置不一致")
         attempt_id, evidence = self.prepared
         self.prepared = None
+        self._check_stop()
         self.phone.command("PREPARE_ATTEMPT", attempt_id, {
             "startup_mode": self.startup_mode, "preparation_evidence": evidence})
+        self._check_stop()
         self.phone.command("START_ATTEMPT", attempt_id, {
             "reference": reference,
             "observation_s": observation_s, "satellite_tolerance_ms": 2000})
@@ -108,11 +223,18 @@ class UsbGnssAdapter:
 
     def stop_run(self):
         ok = True
+        if self.restore_location:
+            try:
+                self._location(3, cleanup=True)
+                self.restore_location = False
+            except Exception as exc:
+                self.log("位置服务恢复失败: " + str(exc))
+                ok = False
         try:
             if self.phone is not None:
                 self.phone.command("STOP_RUN")
                 status = self.phone.command("GET_STATUS")
-                ok = status.get("active_attempt") is None
+                ok = ok and status.get("active_attempt") is None
         except Exception as exc:
             self.log("STOP_RUN 失败: " + str(exc))
             ok = False
