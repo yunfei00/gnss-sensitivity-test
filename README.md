@@ -52,3 +52,9 @@ Windows 操作台包括运行监控、测试配置、历史与报告三个页面
 现场模式从「ADB USB 设备」下拉框选择已授权、在线的 USB 手机。程序启动时扫描，后台每 10 秒刷新一次，并监听插拔事件。开始后锁定设备。当前手机掉线时，中断轮次记为 INVALID，重连后选择原手机和历史运行再点击「恢复选中运行」。
 
 在 Windows 仓库根目录运行 `.\android\build-debug.ps1`，或在 [GitHub Actions](https://github.com/yunfei00/gnss-sensitivity-test/actions/workflows/ci.yml?query=branch%3Acodex%2Fphase-1) 选择成功运行，从 **Artifacts → android-debug** 下载 `app-debug.apk`。这是调试签名安装包。构建环境、ADB 版本和安装步骤见 [一期使用说明](docs/phase-one.md)。
+
+## 版本发布与安装包
+
+Git Tag `vMAJOR.MINOR.PATCH` 表示上位机发布版本。Release workflow 从该 tag 对应的源码构建 Windows x64 单文件 EXE，文件名、窗口标题及 Windows 文件属性使用 tag 的版本；无需 Python 环境，USB 通信仍需要本机 ADB（PATH 或 GNSS_ADB）。Android APK 的版本独立取自 android/app/build.gradle.kts 的 versionName/versionCode，不随桌面 tag 自动递增。目前 APK 为 debug 签名，仅供实验室测试，不保证不同 CI 构建可覆盖安装；长期复用同一 APK、稳定签名及独立 Android 发布策略待确认。
+
+已有 tag 无需删除重打。Actions → Package and publish release → Run workflow，选择 main 并填写已有 tag 即可补齐缺失的 Release assets；不覆盖已有同名文件。首次合入发布 workflow 会自动补建 v0.1.0。发布不代表实机验收。
