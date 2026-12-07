@@ -208,6 +208,8 @@ class CollectorService : Service() {
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android_api", Build.VERSION.SDK_INT)
         .put("android_version", Build.VERSION.RELEASE).put("app_version", "0.1.0").put("root", rootEvidence)
         .put("device_id", deviceId).put("instance_id", instanceId)
+        .put("wifi_connected", wifiConnected())
+        .put("cellular_default_network", cellularDefaultNetwork())
         .put("last_error", lastError ?: JSONObject.NULL)
 
     private fun refresh() {
@@ -318,6 +320,13 @@ class CollectorService : Service() {
             }
         }
         return status()
+    }
+
+    private fun cellularDefaultNetwork(): Boolean {
+        val manager = getSystemService(android.net.ConnectivityManager::class.java)
+        val capabilities = manager?.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        return capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun wifiConnected(): Boolean {
