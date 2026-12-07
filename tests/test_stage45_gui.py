@@ -114,7 +114,9 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
                                "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})
         assert page.fields["scenario"].text() == "GPS static"
         assert "运行中" in page.gss_status.text()
-        assert "暂不支持远程回读" in page.check_time.text()
+        assert "连接检查 UTC" in page.check_time.text()
+        assert page.time_sync_button.text() == "立即对齐时间"
+        assert page.auto_time_sync.isChecked()
         page.on_update("PHONE", {"model": "test", "android_version": "15", "app_version": "0.1.0",
                                  "ready": True, "cellular_default_network": True, "wifi_connected": False})
         assert "Android 15" in page.phone_status.text()

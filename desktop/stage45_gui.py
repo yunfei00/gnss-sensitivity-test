@@ -22,7 +22,7 @@ from .phone import PhoneSession
 from .presentation import quantity, reason_text, state_text
 from .stage4_fixed import TaskStop, TestPlan, run_task
 from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
-from .stage45_instruments import GssCalibratedAdapter
+from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import MODES, export_stage45
 from .storage import Store
@@ -167,6 +167,20 @@ class WorkflowWorker(QThread):
                           if self.mock else self.probe())
                 self.completed.emit({"status": "CHECKED", "ready": all(checks[k] for k in ("gss_ready", "phone_ready", "ephemeris_ready")), **checks})
                 return
+            if action == "time_sync":
+                if self.mock:
+                    current = datetime.now(timezone.utc)
+                    evidence = {"source": "MOCK", "readback_utc": current.isoformat(),
+                                "readback_beijing": current.astimezone().isoformat()}
+                else:
+                    def run(commands, expected=None, cleanup=False):
+                        return run_operation(v["host"], int(v["port"]), b"\n", commands, expected,
+                                             self.info, check=None if cleanup else self.stop.check,
+                                             timeout=30, command_timeout=8)
+                    evidence = synchronize_scenario_time(run, v["scenario"], v["version"], log=self.info)
+                self.update.emit("TIME_SYNC", evidence)
+                self.completed.emit({"status": "TIME_SYNCED", "evidence": evidence})
+                return
             if action == "rf_stop":
                 if not self.mock:
                     control = (v["host"], int(v["port"]), b"\n")
@@ -184,7 +198,8 @@ class WorkflowWorker(QThread):
                                              v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
                 gss = GssCalibratedAdapter(v["host"], calibration, int(v["port"]), confirm_power=self.confirm,
                                           log=self.info, power_query=v["query"] or None,
-                                          tolerance_db=float(v["tolerance"]), check=self.check)
+                                          tolerance_db=float(v["tolerance"]), check=self.check,
+                                          auto_time_sync=bool(self.plan and v.get("auto_time_sync")))
                 if self.plan:
                     off, assist = float(v["off"]), float(v["assist"])
                     if not 0 < off <= 30 or not 0 <= assist <= 300:
@@ -273,7 +288,7 @@ class Stage45Page(QWidget):
         self.add_fields(content, CONNECTION, two=True)
         content.addWidget(self.gss_status)
         content.addWidget(self.phone_status)
-        self.check_time = label("连接检查时间 — · 仪表仿真时间暂不支持远程回读", "muted", True)
+        self.check_time = label("连接检查时间 —", "muted", True)
         content.addWidget(self.check_time)
         self.add_fields(content, {"ephemeris_path": ENV["ephemeris_path"]})
         files = QHBoxLayout()
@@ -299,6 +314,17 @@ class Stage45Page(QWidget):
         controls.addWidget(self.rf_stop)
         controls.addStretch()
         content.addLayout(controls)
+        self.time_status = label("场景时间：待对齐（STTIME 起始时间回读）", "muted", True)
+        content.addWidget(self.time_status)
+        time_controls = QHBoxLayout()
+        self.auto_time_sync = QCheckBox("开始测试时自动对齐时间")
+        self.auto_time_sync.setChecked(str(self.settings.value("auto_time_sync", "true")).lower() == "true")
+        self.auto_time_sync.toggled.connect(lambda checked: self.settings.setValue("auto_time_sync", "true" if checked else "false"))
+        self.time_sync_button = self.button("立即对齐时间", lambda: self.begin("time_sync"))
+        time_controls.addWidget(self.auto_time_sync)
+        time_controls.addWidget(self.time_sync_button)
+        time_controls.addStretch()
+        content.addLayout(time_controls)
         body.addWidget(panel)
 
         lane = QHBoxLayout()
@@ -508,7 +534,8 @@ class Stage45Page(QWidget):
         self.invalidate_confirmation()
         self.gss_status.setText(f"桌面 v{__version__} · GSS7000 未验证")
         self.show_usb_pending()
-        self.check_time.setText("连接检查时间 — · 仪表仿真时间暂不支持远程回读")
+        self.check_time.setText("连接检查时间 —")
+        self.time_status.setText("场景时间：待对齐（STTIME 起始时间回读）")
         self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
 
     def show_usb_pending(self):
@@ -548,7 +575,8 @@ class Stage45Page(QWidget):
         v = {key: field.text().strip() for key, field in self.fields.items()}
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
-                 connection_check=self.gss_snapshot, phone_check=self.phone_snapshot)
+                 connection_check=self.gss_snapshot, phone_check=self.phone_snapshot,
+                 auto_time_sync=self.auto_time_sync.isChecked())
         mock, plan, usb = w.mock_mode, None, None
         try:
             if not mock:
@@ -576,7 +604,7 @@ class Stage45Page(QWidget):
                         self.advanced_toggle.setChecked(True)
                         self.advanced.show()
                         raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
-                if action not in ("check", "rf_stop"):
+                if action not in ("check", "rf_stop", "time_sync"):
                     missing = [ADV[k][0] for k in ("measured", "reference", "low", "high", "calibration", "plane") if not v[k]]
                     if missing:
                         self.advanced_toggle.setChecked(True)
@@ -596,10 +624,10 @@ class Stage45Page(QWidget):
                         raise DeviceError("功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
                 plan = build_plan(action, v, mock)
-            if action not in ("check", "rf_stop") and (
+            if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
-            if not mock and action != "rf_stop":
+            if not mock and action not in ("rf_stop", "time_sync"):
                 if action == "check":
                     if device is not None:
                         try:
@@ -627,6 +655,8 @@ class Stage45Page(QWidget):
         self.worker.completed.connect(self.complete)
         self.worker.ask.connect(self.ask)
         self.worker.finished.connect(self.done)
+        if action == "time_sync" or (plan and self.auto_time_sync.isChecked() and not mock):
+            self.time_status.setText("场景时间：正在对齐…")
         self.set_action_status(f"{MODES.get(action, action)}：已启动，正在预检或操作仪表")
         if plan:
             w.show_state("PRECHECK", MODES[action])
@@ -724,7 +754,12 @@ class Stage45Page(QWidget):
             loaded = bool(data["identity"] and data["scenario"] and data["state"] in (2, 4, 5))
             self.gss_status.setText(f"GSS7000：{'连接正常 · 场景已加载' if loaded else '场景未就绪'} · "
                                     f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
-            self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'} · 仪表仿真时间暂不支持远程回读")
+            self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'}")
+        elif kind == "TIME_SYNC":
+            self.current_power = None
+            self.power_label.setText("场景时间已对齐 · 功率待重新核验")
+            self.time_status.setText("场景起始时间回读：" + data["readback_beijing"] +
+                                     " · " + ("MOCK" if data["source"] == "MOCK" else "STTIME 已核验（北京时间）"))
         elif kind == "GSS_ERROR":
             self.gss_snapshot = None
             self.fields["scenario"].clear()
@@ -803,6 +838,8 @@ class Stage45Page(QWidget):
                 summary += " · 本地星历覆盖待核对，请确认仪表场景时间及星历有效性"
                 self.environment_status.setText(summary)
             self.set_action_status(summary + (" · 确认现场条件后开始" if self.established else ""))
+        elif state == "TIME_SYNCED":
+            self.set_action_status("场景起始时间对齐完成，仪表运行中；不需要重新环境检查")
         elif state == "POWER":
             self.current_power = result["reading"]["actual_dbm"]
             self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {result['reading']['source']}")
@@ -810,8 +847,11 @@ class Stage45Page(QWidget):
         elif state == "RF_STOPPED":
             self.current_power = None
             self.power_label.setText("RF 已停止")
+            self.time_status.setText("场景时间：RF 已停止，下次启动重新对齐")
             self.set_action_status("GSS7000 场景已停止并复位")
         else:
+            if self.worker.action == "time_sync" or (self.worker.plan and self.worker.values.get("auto_time_sync") and not self.worker.mock and not result.get("scenario_time_alignment")):
+                self.time_status.setText("场景时间：未完成核验 · " + str(result.get("reason") or state))
             self.report = result.get("report")
             threshold = result.get("confirmed_threshold_dbm")
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
@@ -864,7 +904,7 @@ class Stage45Page(QWidget):
                 self.show_usb_pending()
         for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_refresh,
-                       self.check_button, self.rf_stop, self.formal, *self.quick_actions):
+                       self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal, *self.quick_actions):
             widget.setEnabled(ready)
         self.stop_button.setEnabled(self.worker is not None)
         self.open_report.setEnabled(self.report is not None)

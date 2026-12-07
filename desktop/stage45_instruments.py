@@ -1,20 +1,89 @@
 """SimREPLAYplus control for a manually loaded, operator-verified scenario."""
 import math
+import re
+from datetime import datetime, timezone, timedelta
 
 from .core import DeviceError, verified_readback
 from .gss_remote import run_operation
 from .gss_versions import DIALECTS
 
 
+MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+TIME_DURATION = "9 00:00:00"
+
+
+def format_start_time(value):
+    value = value.astimezone(timezone.utc)
+    # Six-second boundary, independent of Windows locale.
+    value = value.replace(second=value.second - value.second % 6, microsecond=0)
+    return value, f"{value.day:02d}-{MONTHS[value.month-1]}-{value.year:04d} {value:%H:%M:%S}"
+
+
+def parse_start_time(raw):
+    # STTIME is the start epoch, not elapsed simulation time.
+    pattern = (r'(?:STTIME\s*[,=:]\s*)?'
+               r'(\d{1,2})-([A-Z]{3})-(\d{4})\s+(\d{2}):(\d{2}):(\d{2})'
+               r'(?:\.0+)?(?:\s*,\s*\d+\s+\d{2}:\d{2}:\d{2})?')
+    match = re.fullmatch(pattern, raw.strip().strip('"').upper())
+    if not match:
+        raise DeviceError("STTIME 返回格式未识别：" + raw)
+    day, month, year, hour, minute, second = match.groups()
+    try:
+        return datetime(int(year), MONTHS.index(month)+1, int(day), int(hour), int(minute),
+                        int(second), tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise DeviceError("STTIME 日期无效：" + raw) from exc
+
+
+def synchronize_scenario_time(run, scenario_id, version, *, now=None, log=lambda *_: None):
+    """Use the operator-verified V6 sequence, without reloading the scenario."""
+    if version != "6.00.02":
+        raise DeviceError("当前版本未验证 START_TIME 对齐流程，请使用 V6 或手动对齐")
+    now = now or (lambda: datetime.now(timezone.utc))
+    state, raw_scenario = run(["SC_NAME"])
+    if state not in (2, 4, 5, 7) or raw_scenario.strip().strip('"').strip() != scenario_id:
+        raise DeviceError("仪表当前场景不一致或未加载，禁止时间对齐")
+    touched = False
+    try:
+        touched = True
+        run(["EN"])
+        run(["RW"])
+        run(["TR,0"])
+        run(["RU"], 5)
+        target, formatted = format_start_time(now())
+        command = f"START_TIME,{formatted},{TIME_DURATION}"
+        run([command])
+        state, raw = run(["STTIME"])
+        actual = parse_start_time(raw)
+        if state != 5 or actual != target:
+            raise DeviceError(f"STTIME 回读不匹配或场景未运行：期望 {formatted}，实际 {raw}，状态 {state}")
+        evidence = {"source": "STTIME_START_EPOCH_READBACK", "time_system": "UTC_ASSUMED",
+                    "target_utc": target.isoformat(), "readback_utc": actual.isoformat(),
+                    "readback_beijing": actual.astimezone(timezone(timedelta(hours=8))).isoformat(),
+                    "duration": TIME_DURATION, "raw_sttime": raw, "state": state,
+                    "checked_utc": now().isoformat(), "current_simulation_time_verified": False}
+        log("场景起始时间对齐成功（STTIME 回读）: " + raw)
+        return evidence
+    except Exception as exc:
+        if touched:
+            try:
+                run(["-,EN,1"], 2, cleanup=True)
+            except Exception as cleanup:
+                raise DeviceError(f"时间对齐失败: {exc}；RF 停止未确认，请在仪表本地核验: {cleanup}") from exc
+        raise
+
+
 class GssCalibratedAdapter:
     def __init__(self, host, calibration, port=15650, tx_end=b"\n",
                  confirm_power=None, log=None, *, power_query=None, tolerance_db=0.1,
-                 check=lambda: None):
+                 check=lambda: None, auto_time_sync=False):
         self.host, self.port, self.tx_end = host, port, tx_end
         self.calibration = calibration
         self.confirm_power = confirm_power
         self.log = log or (lambda *_: None)
         self.check = check
+        self.auto_time_sync = auto_time_sync
+        self.time_evidence = None
         if power_query and not DIALECTS[calibration.version].read_power:
             raise DeviceError("此版本须使用独立仪器或原厂显示核对功率")
         self.power_query = power_query
@@ -46,6 +115,9 @@ class GssCalibratedAdapter:
             raise DeviceError("仪表当前场景与人工确认名称不一致，请在原厂软件核对")
         self.owned = True
         self.scenario = scenario_id
+        if self.auto_time_sync:
+            self.time_evidence = synchronize_scenario_time(self._run, scenario_id, self.calibration.version, log=self.log)
+            return
         if status["state"] != 5:
             self._run(["TR,0", "RU"], 5)
 

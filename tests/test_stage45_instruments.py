@@ -53,3 +53,43 @@ def test_wrong_scenario_cannot_be_started(monkeypatch):
 def test_v6_rejects_unusable_power_query(monkeypatch):
     with pytest.raises(DeviceError):
         instrument(monkeypatch, remote="unsupported")
+
+
+def test_time_sync_uses_exact_field_verified_order():
+    from datetime import datetime, timezone
+    from desktop.stage45_instruments import synchronize_scenario_time
+    calls = []
+    def run(commands, expected=None, cleanup=False):
+        calls.extend(commands)
+        if commands == ["SC_NAME"]:
+            return 5, "loaded"
+        if commands == ["STTIME"]:
+            return 5, "07-DEC-2026 08:23:48"
+        return expected or 2, ""
+    evidence = synchronize_scenario_time(run, "loaded", "6.00.02",
+        now=lambda: datetime(2026, 12, 7, 8, 23, 51, tzinfo=timezone.utc))
+    assert calls == ["SC_NAME", "EN", "RW", "TR,0", "RU",
+                     "START_TIME,07-DEC-2026 08:23:48,9 00:00:00", "STTIME"]
+    assert evidence["readback_beijing"] == "2026-12-07T16:23:48+08:00"
+    assert not evidence["current_simulation_time_verified"]
+
+
+def test_time_sync_bad_readback_stops_rf():
+    from datetime import datetime, timezone
+    from desktop.stage45_instruments import synchronize_scenario_time
+    calls = []
+    def run(commands, expected=None, cleanup=False):
+        calls.extend(commands)
+        if commands == ["SC_NAME"]:
+            return 5, "loaded"
+        if commands == ["STTIME"]:
+            return 5, "07-DEC-2026 08:00:00"
+        return expected or 2, ""
+    with pytest.raises(DeviceError, match="STTIME 回读不匹配"):
+        synchronize_scenario_time(run, "loaded", "6.00.02",
+            now=lambda: datetime(2026, 12, 7, 8, 23, 48, tzinfo=timezone.utc))
+    assert calls[-1] == "-,EN,1"
+    calls.clear()
+    with pytest.raises(DeviceError, match="未验证"):
+        synchronize_scenario_time(run, "loaded", "10.02.00")
+    assert not calls

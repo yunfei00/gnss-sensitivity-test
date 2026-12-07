@@ -152,6 +152,13 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         stop.check()
         gss_touched = True
         gss.start_scenario(plan.scenario_id)
+        alignment = getattr(gss, "time_evidence", None)
+        if alignment:
+            record["scenario_time_alignment"] = alignment
+            record["environment"]["scenario_time"] = alignment["readback_utc"]
+            record["environment"]["scenario_time_source"] = alignment["source"]
+            _persist(path, record)
+            notify("TIME_SYNC", alignment)
         completed = {}
         while power is not None:
             stop.check()
