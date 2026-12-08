@@ -5,9 +5,9 @@ import re
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QScrollArea, QSplitter
 
-from desktop.adb import AdbSnapshot
+from desktop.adb import AdbDevice, AdbSnapshot
 from desktop.app import MainWindow
-from test_app import app
+from test_app import app, wait_for
 
 
 def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monkeypatch, app):
@@ -286,3 +286,89 @@ def test_configured_environment_settings_stay_in_dialog(tmp_path, monkeypatch, a
         while window.adb_monitor.isRunning() and monotonic() < deadline:
             app.processEvents()
             sleep(.01)
+
+
+
+def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_path, monkeypatch, app):
+    from threading import Event
+    from desktop.stage45_gui import WorkflowWorker
+
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    data = {"status": "GPS_EPOCHS_READ", "validity": "COVERED", "gps_prns": 8,
+            "valid_gps_prns": 8, "file": "fixed.nav", "size_bytes": 10, "mtime_ns": 1}
+    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: dict(data))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.clear()
+    settings.sync()
+    release = Event()
+    calls = []
+
+    def run(self):
+        calls.append(self.action)
+        if self.action == "quick":
+            self.update.emit("ATTEMPT", {"status": "FAIL", "reason": "TIMEOUT", "number": 1,
+                                         "power_dbm": -120, "utc": "2026-12-08T00:00:00+00:00"})
+            while not release.wait(.02) and not self.cancel.is_set():
+                pass
+            self.completed.emit({"status": "STOPPED" if self.cancel.is_set() else "PAUSED",
+                                 "reason": "USER_STOP" if self.cancel.is_set() else "INVALID_LIMIT"})
+
+    monkeypatch.setattr(WorkflowWorker, "run", run)
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        window.show()
+        device = AdbDevice("TEST", 10, model="test")
+        window.adb_monitor.publish(AdbSnapshot((device,)))
+        wait_for(app, lambda: window.serial.currentData() == device)
+        for key, value in {"host": "test", "ephemeris_path": "fixed.nav", "lat": "0", "lon": "0",
+                           "measured": "-120", "reference": "0", "low": "-140", "high": "-110",
+                           "calibration": "test", "plane": "test", "folder": str(tmp_path / "output")}.items():
+            page.fields[key].setText(value)
+        page.fields["scenario"].setText("GPS static")
+        page.established = True
+        page.checked_device = device
+        page.phone_checked_device = device
+        page.confirmed.setChecked(True)
+        page.quick_sweep.setChecked(True)
+        quick = next(b for b in page.quick_actions if b.text() == "开始快速测试")
+        assert page.confirmed.isVisible()
+        assert page.fields["target"].parentWidget() is not page.fields["quick_min"].parentWidget()
+        quick.click()
+        wait_for(app, lambda: page.attempts.rowCount() == 1)
+        assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        release.set()
+        wait_for(app, lambda: page.worker is None)
+        assert quick.isEnabled() and not page.quick_stop.isEnabled()
+        assert page.established and page.confirmed.isChecked()
+        assert not page.environment_dialog.isVisible()
+        release.clear()
+        quick.click()
+        wait_for(app, lambda: len(calls) == 2 and page.attempts.rowCount() == 1)
+        assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        page.quick_stop.click()
+        wait_for(app, lambda: page.worker is None)
+        assert quick.isEnabled() and not page.quick_stop.isEnabled()
+        assert page.established and page.confirmed.isChecked()
+        # Model metadata refresh is not a new USB transport.
+        window.adb_monitor.publish(AdbSnapshot((AdbDevice("TEST", 10, model="renamed"),)))
+        wait_for(app, lambda: window.serial.currentData().model == "renamed")
+        assert page.established and page.confirmed.isChecked()
+        # Real environment invalidation remains effective, but must not cause modal loops.
+        page.confirmed.setChecked(False)
+        quick.click()
+        assert page.worker is None
+        assert "现场条件已确认" in page.status.text()
+        assert not page.environment_dialog.isVisible()
+        page.confirmed.setChecked(True)
+        release.set()
+        quick.click()
+        wait_for(app, lambda: len(calls) == 3 and page.worker is None)
+    finally:
+        release.set()
+        page.stop()
+        wait_for(app, lambda: page.worker is None)
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())

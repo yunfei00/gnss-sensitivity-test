@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
         for widget in (self.mode, self.history, self.search_usb, self.manual_usb):
             widget.setEnabled(not busy)
         self.start.setEnabled(not busy and (self.mock_mode or self.serial.currentData() is not None))
-        self.stop.setEnabled(debugging or stage45_busy)
+        self.stop.setEnabled(debugging or (stage45_busy and not self.stage45_page.worker.cancel.is_set()))
         self.open_report.setEnabled(not busy and self.report is not None)
         self.open_folder.setEnabled(not busy and self.selected() is not None)
 

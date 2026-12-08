@@ -335,7 +335,6 @@ class Stage45Page(QWidget):
         self.auto_time_sync.setChecked(str(self.settings.value("auto_time_sync", "true")).lower() == "true")
         self.auto_time_sync.toggled.connect(lambda checked: self.settings.setValue("auto_time_sync", "true" if checked else "false"))
         self.time_sync_button = self.button("立即对齐时间", lambda: self.begin("time_sync"))
-        content.addWidget(self.confirmed)
         content.addWidget(self.auto_time_sync)
         self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 300)
         self.environment_toggle = self.button("环境设置", self.show_environment)
@@ -349,7 +348,10 @@ class Stage45Page(QWidget):
             env_row.addWidget(widget)
         env_body.addLayout(env_row)
         self.ephemeris_summary_label = self.compact_label("")
-        env_body.addWidget(self.ephemeris_summary_label)
+        env_details = QHBoxLayout()
+        env_details.addWidget(self.ephemeris_summary_label, 1)
+        env_details.addWidget(self.confirmed)
+        env_body.addLayout(env_details)
         body.addWidget(env_card)
 
         actions, actions_layout = card()
@@ -381,12 +383,12 @@ class Stage45Page(QWidget):
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
         fields_row = QHBoxLayout()
+        fields_row.setSpacing(12)
         self.inline_fields(fields_row, QUICK, ("功率 (dBm)", "下限 (dBm)"))
-        fields_row.addWidget(label("步长"))
-        fields_row.addWidget(self.step)
-        fields_row.addWidget(label("次数"))
-        fields_row.addWidget(self.count)
+        self.field_group(fields_row, "步长", self.step)
+        self.field_group(fields_row, "次数", self.count)
         fields_row.addWidget(self.quick_sweep)
+        fields_row.addStretch(1)
         q.addLayout(fields_row)
         buttons = QHBoxLayout()
         self.quick_actions = []
@@ -583,8 +585,24 @@ class Stage45Page(QWidget):
             widget.setMaximumWidth(100)
             widget.editingFinished.connect(lambda key=key, widget=widget: self.settings.setValue(key, widget.text()))
             self.fields[key] = widget
-            row.addWidget(label(short_name))
-            row.addWidget(widget)
+            self.field_group(row, short_name, widget)
+
+    @staticmethod
+    def field_group(row, name, widget):
+        group = QWidget()
+        layout = QHBoxLayout(group)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        caption = label(name)
+        caption.setBuddy(widget)
+        layout.addWidget(caption)
+        layout.addWidget(widget)
+        row.addWidget(group)
+
+    @staticmethod
+    def same_usb(first, second):
+        return (first is not None and second is not None
+                and (first.serial, first.transport_id) == (second.serial, second.transport_id))
 
     def combo(self, key, options):
         widget = QComboBox()
@@ -727,12 +745,11 @@ class Stage45Page(QWidget):
     def set_action_status(self, message):
         self.status.setText(message)
         self.status.setToolTip(message)
+        self.status.setStyleSheet("color: #a22c2c; font-weight: 600;" if message.startswith("未启动") or message.startswith("已暂停") else "")
 
     def reject_start(self, message):
         detail = "未启动： " + str(message)
         self.set_action_status(detail)
-        if not self.worker and not self.window.mock_mode and (not self.established or not self.confirmed.isChecked()):
-            self.show_environment()
         self.add_log("ERROR", detail)
         if not self.worker:
             self.window.show_state("PAUSED", detail)
@@ -745,6 +762,7 @@ class Stage45Page(QWidget):
         self.set_action_status("正在检查启动条件…")
         self.add_log("INFO", f"请求操作：{MODES.get(action, action)}")
         if action == "check":
+            self.environment_dialog.hide()
             self.invalidate()
             self.environment_status.setText("正在检查仪表、手机及星历…")
             self.update_environment_header()
@@ -771,19 +789,20 @@ class Stage45Page(QWidget):
                         self.add_log("INFO", "本地星历覆盖警告；需核对实际仪表场景时间：" + ephemeris_description(data))
                 if action == "rf_stop" and not v["scenario"]:
                     raise ValueError("请先连接检查读取当前仪表场景；紧急情况在仪表本地停止 RF")
-                if action not in ("check", "rf_stop") and (not self.established or not self.confirmed.isChecked() or
-                                           self.checked_device != device or
-                                           not v["scenario"]):
-                    raise DeviceError("先连接检查并确认现场准备")
+                if action not in ("check", "rf_stop"):
+                    if not self.established or not v["scenario"]:
+                        raise DeviceError("请点击主界面「环境检查」，核对仪表、手机和星历")
+                    if not self.same_usb(self.checked_device, device):
+                        raise DeviceError("USB 设备已变化，请重新环境检查")
+                    if not self.confirmed.isChecked():
+                        raise DeviceError("请核对现场条件并勾选主界面「现场条件已确认」")
                 if action in MODES:
                     missing = [MANUAL_ENV[k][0] for k in ("lat", "lon") if not v[k]]
                     if missing:
-                        self.show_advanced()
                         raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
                 if action not in ("check", "rf_stop", "time_sync"):
                     missing = [ADV[k][0] for k in ("measured", "reference", "low", "high", "calibration", "plane") if not v[k]]
                     if missing:
-                        self.show_advanced()
                         raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
                     try:
                         calibration = GssCalibration(v["version"], float(v["measured"]), float(v["reference"]),
@@ -794,8 +813,7 @@ class Stage45Page(QWidget):
                             calibration.to_reference_db(int(v["min"]))
                             calibration.to_reference_db(int(v["max"]))
                     except (ValueError, DeviceError) as exc:
-                        self.show_advanced()
-                        raise DeviceError("功率校准参数无效：" + str(exc)) from exc
+                        raise DeviceError("高级参数：功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
                 if action == "quick" and v["quick_sweep"]:
                     v["quick_floor"] = float(v["quick_min"]) if v["quick_min"] else (-140.0 if mock else float(v["low"]))
@@ -843,9 +861,9 @@ class Stage45Page(QWidget):
         if action == "time_sync" or (plan and self.auto_time_sync.isChecked() and not mock):
             self.time_status.setText("场景时间：正在对齐…")
         self.set_action_status(f"{MODES.get(action, action)}：已启动，正在预检或操作仪表")
+        self.environment_dialog.hide()
+        self.advanced_dialog.hide()
         if plan:
-            self.environment_dialog.hide()
-            self.advanced_dialog.hide()
             self.test_tabs.setCurrentIndex(0 if action == "quick" else 1)
             w.show_state("PRECHECK", MODES[action])
         self.started = monotonic()
@@ -1053,7 +1071,19 @@ class Stage45Page(QWidget):
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
             qualification = (" · HAL 冷启动清理待实机验证"
                              if result.get("environment", {}).get("cold_reset_verification") == "NOT_VERIFIED" else "")
-            self.set_action_status(f"{state_text(state)}{verdict} · {reason_text(result.get('reason'))}{boundary}{cleanup}{qualification}")
+            outcome = ""
+            if self.worker.plan and self.worker.action == "quick":
+                if state == "FINISHED" and not self.worker.plan.quick_sweep:
+                    outcome = " · PASS" if self.total["PASS"] == self.worker.plan.quick_count else " · FAIL" if self.total["FAIL"] else " · INVALID"
+                elif state == "PAUSED":
+                    outcome = " · 快速测试已中止"
+            self.set_action_status(f"{state_text(state)}{verdict}{outcome} · {reason_text(result.get('reason'))}{boundary}{cleanup}{qualification}")
+            self.add_log("ERROR" if state == "PAUSED" else "INFO", self.status.text())
+            if result.get("shutdown_issues"):
+                self.established = False
+                self.confirmed.setChecked(False)
+                self.environment_status.setText("安全停止未确认，请核对设备并重新环境检查")
+                self.update_environment_header()
             if self.worker.plan:
                 self.window.show_state(state, f"{MODES[self.worker.action]}{verdict}{boundary}" +
                                        (" · " + reason_text(result.get("reason")) if result.get("reason") else ""))
@@ -1068,7 +1098,8 @@ class Stage45Page(QWidget):
                     + (f" · 区间 {width:g} dB" if width is not None else "") + "（非正式验收）")
                 if found and self.quick_candidate is not None:
                     self.transfer()
-            elif self.worker.action == "quick" and state == "FINISHED":
+            elif (self.worker.action == "quick" and state == "FINISHED" and self.worker.plan
+                  and self.total["PASS"] == self.worker.plan.quick_count):
                 self.transfer()
             if self.worker.plan:
                 self.power_label.setText(f"最近档位 {quantity(self.current_power, 'dBm')} · 任务已结束")
@@ -1090,10 +1121,14 @@ class Stage45Page(QWidget):
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.clock.stop()
-        self.window.update_usb(self.window.adb_monitor.release())
-        if worker.plan:
-            self.window.reload_history(select_latest=True)
-        self.window.set_busy(False)
+        try:
+            self.window.update_usb(self.window.adb_monitor.release())
+            if worker.plan:
+                self.window.reload_history(select_latest=True)
+        except Exception as exc:
+            self.add_log("ERROR", "任务已结束，刷新界面失败：" + str(exc))
+        finally:
+            self.window.set_busy(False)
         if self.window.closing:
             self.window.close()
 
@@ -1106,8 +1141,8 @@ class Stage45Page(QWidget):
         ready = not busy and self.worker is None
         if ready:
             current = self.window.serial.currentData()
-            if ((self.checked_device is not None and current != self.checked_device)
-                    or (self.phone_checked_device is not None and current != self.phone_checked_device)):
+            if ((self.checked_device is not None and not self.same_usb(current, self.checked_device))
+                    or (self.phone_checked_device is not None and not self.same_usb(current, self.phone_checked_device))):
                 self.invalidate()
             if self.phone_snapshot is None and not self.phone_check_error:
                 self.show_usb_pending()
