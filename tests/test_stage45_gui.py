@@ -102,6 +102,12 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert "固定功率测试完成" in page.status.text()
         assert "已完成" in window.state.text()
         assert report != page.report and report.is_file() and page.report.is_file()
+        window.tabs.setCurrentWidget(window.history_page)
+        assert window.history.rowCount() == 2
+        assert window.history_attempts.rowCount() == 20
+        assert window.report == page.report.resolve()
+        assert window.open_report.isEnabled()
+        assert window.open_folder.isEnabled()
         page.settings.sync()
         settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                              "GNSS-Sensitivity", "Workflow-v0.2")

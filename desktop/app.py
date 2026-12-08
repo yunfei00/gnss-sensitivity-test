@@ -1,18 +1,15 @@
 """PySide6 operator console. Instrument work runs off the GUI thread."""
-from collections import Counter
-from dataclasses import asdict
+import json
 import os
 import shutil
-import sqlite3
 from pathlib import Path
 from threading import Event, Lock
-from uuid import uuid4
 
 from dotenv import load_dotenv
 from PySide6.QtCore import QSignalBlocker, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLineEdit,
-                               QInputDialog, QMainWindow, QProgressBar, QPushButton, QTabWidget, QTableWidgetItem,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout,
+                               QInputDialog, QMainWindow, QPushButton, QTabWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import __version__
@@ -20,15 +17,8 @@ from .usb_debug import UsbDebugPage
 from .gss_debug import GssDebugPage
 from .stage45_gui import Stage45Page
 from .adb import AdbSnapshot, UsbRun, monitor_devices
-from .core import SAMPLES, DeviceError, LinkError, RunConfig, UserStop
-from .engine import TestEngine
-from .instruments import SimReplayPlusManual
-from .mock import Faults, mock_devices
 from .presentation import quantity, reason_text, state_text
-from .reports import export
-from .storage import Store
-from .transports import AdbTransport
-from .widgets import STYLE, ConfigurationForm, EvidenceDialog, card, fill_attempt, label, scroll, table
+from .widgets import STYLE, card, label, table
 
 
 class AdbMonitor(QThread):
@@ -67,87 +57,7 @@ class AdbMonitor(QThread):
         monitor_devices(self.publish, self.stop, self.adb)
 
 
-class RunWorker(QThread):
-    update = Signal(str, dict)
-    request_confirmation = Signal(object)
-    finished_run = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, path, stop, config=None, run=None, usb=None, faults=(), adb="adb"):
-        super().__init__()
-        self.path, self.stop = path, stop
-        self.config, self.run_id, self.usb, self.faults = config, run, usb, faults
-        self.adb = adb
-
-    def check_running(self):
-        if self.usb is not None:
-            self.usb.check()
-        if self.stop.is_set():
-            raise UserStop("USER_STOP")
-
-    def confirmation(self, prompt, template, safety=False):
-        if not safety:
-            self.check_running()
-        done = Event()
-        output = {}
-        self.request_confirmation.emit((prompt, template, safety, done, output))
-        while not done.wait(0.1):
-            if not safety:
-                self.check_running()
-        if not safety:
-            self.check_running()
-        value = output.get("value")
-        if not isinstance(value, dict) or not isinstance(value.get("evidence"), str) or not value["evidence"].strip():
-            raise DeviceError("操作取消或缺少现场证据")
-        return value
-
-    def preparation(self, attempt, mode):
-        value = self.confirmation(
-            f"轮次 {attempt}\n按机型已验证的步骤准备 {mode}。记录操作、退出码及前后状态。",
-            {"verified": False, "mode": mode, "evidence": ""}
-        )
-        if value.get("verified") is not True or value.get("mode") != mode:
-            raise DeviceError(f"未验证 {mode} 启动准备")
-        return value["evidence"]
-
-    def run(self):
-        try:
-            with Store(self.path) as store:
-                resume = self.run_id is not None
-                config = store.config(self.run_id) if resume else self.config
-                if not resume:
-                    self.run_id = store.create_run(config)
-                if config.mock:
-                    devices = mock_devices(config, Faults(self.faults))
-                else:
-                    if self.usb is None:
-                        raise LinkError("须选择唯一的 USB 设备")
-                    serial = self.usb.device.serial
-                    recorded = store.run(self.run_id)["evidence"].get("usb_serial")
-                    if recorded and recorded != serial:
-                        raise LinkError(f"恢复须选择原 USB 设备 {recorded}")
-                    if not resume:
-                        store.evidence(self.run_id, usb_serial=serial)
-                    devices = (SimReplayPlusManual(self.confirmation),
-                               AdbTransport(self.usb, self.adb))
-
-                def notify(kind, payload):
-                    if self.usb is not None and kind == "PHONE":
-                        store.evidence(self.run_id, usb_serial=self.usb.device.serial)
-                    self.update.emit(kind, payload)
-
-                controller = TestEngine(store, self.run_id, *devices, stop=self.stop,
-                                        notify=notify, prepare=self.preparation)
-                try:
-                    result = controller.execute(resume=resume)
-                finally:
-                    report = export(store, self.run_id)
-                self.finished_run.emit((result, report))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-ATTEMPT_COLUMNS = ("功率 (dBm)", "试验 ID", "判定", "TTFF (s)", "误差 (m)", "解算卫星", "原因")
+HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因")
 
 
 class MainWindow(QMainWindow):
@@ -160,17 +70,9 @@ class MainWindow(QMainWindow):
         self.adb_monitor = AdbMonitor(self.adb)
         self.adb_monitor.changed.connect(self.update_usb)
         self.adb_monitor.finished.connect(self.close)
-        self.stop_signal = Event()
-        self.confirmation_dialog = None
         self.report = None
-        self.attempt_rows = {}
-        self.level_results = {}
-        self.metrics = {}
-        self.current_power = None
         self.entries = []
-        self.active_run = None
-        self.drafts = {}
-        self.resume_draft = None
+        self.result_roots = set()
         self.mock_mode = None
         self.setWindowTitle(f"GNSS 灵敏度测试 · 操作台 · v{__version__}")
         self.setMinimumSize(880, 440)
@@ -228,8 +130,6 @@ class MainWindow(QMainWindow):
         body.addWidget(self.usb_status)
         self.tabs = QTabWidget()
         body.addWidget(self.tabs, 1)
-        self.build_dashboard()
-        self.build_settings()
         self.build_stage45()
         self.build_history()
         self.debug_page = UsbDebugPage(self)
@@ -243,7 +143,7 @@ class MainWindow(QMainWindow):
         self.change_mode()
         self.reload_history()
         self.set_busy(False)
-        self.tabs.currentChanged.connect(lambda: self.set_busy(self.worker is not None))
+        self.tabs.currentChanged.connect(self.tab_changed)
         self.adb_monitor.start()
 
     @staticmethod
@@ -253,67 +153,6 @@ class MainWindow(QMainWindow):
             button.setProperty("role", role)
         button.clicked.connect(action)
         return button
-
-    def build_dashboard(self):
-        page = QWidget()
-        panel = QVBoxLayout(page)
-        panel.setContentsMargins(0, 10, 0, 0)
-        panel.setSpacing(10)
-        metrics = QHBoxLayout()
-        self.metric_labels = {}
-        for key, title in (("power", "当前功率"), ("ttff_s", "首次定位 TTFF"),
-                           ("horizontal_error_m", "水平误差"), ("used_in_fix", "参与解算卫星")):
-            tile, tile_layout = card(title)
-            value = label("—", "value")
-            value.setAccessibleName(title)
-            tile_layout.addWidget(value)
-            metrics.addWidget(tile, 1)
-            self.metric_labels[key] = value
-        panel.addLayout(metrics)
-        progress, progress_layout = card()
-        progress_row = QHBoxLayout()
-        self.level_progress = label(f"当前档有效样本 0 / {SAMPLES}", "heading")
-        self.level_counts = label("通过 0  ·  失败 0  ·  INVALID 0", "muted")
-        progress_row.addWidget(self.level_progress, 1)
-        progress_row.addWidget(self.level_counts)
-        progress_layout.addLayout(progress_row)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, SAMPLES)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setMaximumHeight(8)
-        self.progress.setAccessibleName("当前档有效样本")
-        progress_layout.addWidget(self.progress)
-        self.devices = label("等待设备预检", "muted", wrap=True)
-        self.live = label("等待遥测 · TTFF、经纬度与卫星关联", "muted", wrap=True)
-        progress_layout.addWidget(self.devices)
-        progress_layout.addWidget(self.live)
-        panel.addWidget(progress)
-
-        attempts, attempt_layout = card("试验明细")
-        self.attempts = table(ATTEMPT_COLUMNS, stretch_last=True)
-        attempt_layout.addWidget(self.attempts, 1)
-        panel.addWidget(attempts, 1)
-        self.tabs.addTab(page, "运行监控")
-
-    def build_settings(self):
-        page = QWidget()
-        panel = QVBoxLayout(page)
-        panel.setContentsMargins(0, 10, 0, 0)
-        panel.setSpacing(12)
-        self.configuration = ConfigurationForm()
-        panel.addWidget(self.configuration)
-        self.fault_group, fault_layout = card("模拟调试")
-        self.faults = QLineEdit()
-        self.faults.setAccessibleName("Mock 故障注入")
-        self.faults.setPlaceholderText("可选，逗号分隔，例如 disconnect,no_satellite")
-        fault_layout.addWidget(self.faults)
-        panel.addWidget(self.fault_group)
-        self.config_issue = label("", "issue", wrap=True)
-        panel.addWidget(self.config_issue)
-        panel.addStretch()
-        self.settings_page = scroll(page)
-        self.tabs.addTab(self.settings_page, "测试配置")
 
     def build_stage45(self):
         self.stage45_page = Stage45Page(self)
@@ -325,26 +164,31 @@ class MainWindow(QMainWindow):
         panel.setContentsMargins(0, 10, 0, 0)
         panel.setSpacing(10)
         records, records_layout = card("历史运行")
-        self.history = table(("开始时间 (UTC)", "模式", "状态", "最后通过档", "运行 ID"))
+        self.history = table(("开始时间 (UTC)", "模式", "状态", "最弱通过档", "运行 ID"))
         self.history.currentCellChanged.connect(self.select_history)
         records_layout.addWidget(self.history, 1)
         self.history_summary = label("暂无运行记录", "muted", wrap=True)
         records_layout.addWidget(self.history_summary)
         buttons = QHBoxLayout()
-        self.resume = self.button("恢复选中运行", self.resume_run, "primary")
         self.open_report = self.button("打开 HTML 报告", self.show_report)
         self.open_folder = self.button("打开数据目录", self.show_folder)
-        for button in (self.resume, self.open_report, self.open_folder):
+        for button in (self.open_report, self.open_folder):
             buttons.addWidget(button)
         buttons.addStretch()
         records_layout.addLayout(buttons)
         panel.addWidget(records, 1)
         detail, detail_layout = card("选中运行的试验明细")
-        self.history_attempts = table(ATTEMPT_COLUMNS, stretch_last=True)
+        self.history_attempts = table(HISTORY_COLUMNS)
         detail_layout.addWidget(self.history_attempts, 1)
         panel.addWidget(detail, 1)
         self.history_page = page
         self.tabs.addTab(page, "历史与报告")
+
+    def tab_changed(self, *_):
+        if self.tabs.currentWidget() is self.history_page:
+            self.reload_history()
+        else:
+            self.set_busy(False)
 
     def show_state(self, state, reason=None):
         self.state.setProperty("state", state)
@@ -359,18 +203,8 @@ class MainWindow(QMainWindow):
 
     def change_mode(self, *_):
         mock = self.mode.currentIndex() == 1
-        if self.mock_mode is not None:
-            self.drafts[self.mock_mode] = self.configuration.draft()
-        defaults = asdict(RunConfig(-122, 3))
-        if not mock:
-            for key in ("scenario_id", "scenario_hash", "calibration_ref", "scenario_signals", "power_definition",
-                        "reference_lat", "reference_lon", "min_power_dbm", "max_levels"):
-                defaults[key] = None
-        self.configuration.set_values(self.drafts.get(mock, defaults))
         self.mock_mode = mock
         self.stage45_page.invalidate()
-        self.fault_group.setVisible(mock)
-        self.config_issue.clear()
         self.show_mode(mock)
         self.set_busy(self.worker is not None)
 
@@ -393,19 +227,6 @@ class MainWindow(QMainWindow):
             usb = self.stage45_page.worker.usb
             if usb is not None and usb.lost.is_set():
                 self.usb_status.setText(usb.reason)
-                if self.stage45_page.dialog is not None:
-                    self.stage45_page.dialog.reject()
-            return
-        if self.worker is not None:
-            self.usb_status.show()
-            usb = self.worker.usb
-            if usb is not None and usb.lost.is_set():
-                self.usb_status.setText(f"{usb.reason} · 须人工恢复 · {snapshot.description}")
-                self.reject_run_dialog()
-            elif usb is not None:
-                self.usb_status.setText(f"本次锁定 {usb.device.serial} · {snapshot.description}")
-            else:
-                self.usb_status.setText(snapshot.description)
             return
 
         selected = self.serial.currentData()
@@ -431,34 +252,22 @@ class MainWindow(QMainWindow):
             self.usb_status.setText(f"未确认指定 USB 设备 {self.requested_serial}；{snapshot.description}")
         self.set_busy(False)
 
-    def resume_allowed(self, run):
-        return run["config"]["mock"] and run["status"] != "FINISHED"
-
     def set_busy(self, busy):
-        selection = self.selected()
-        real_history = selection is not None and not selection[1]["config"]["mock"]
-        debugging = hasattr(self, 'debug_page') and self.debug_page.worker is not None
-        gss_busy = hasattr(self, 'gss_page') and self.gss_page.worker is not None
+        debugging = hasattr(self, "debug_page") and self.debug_page.worker is not None
+        gss_busy = hasattr(self, "gss_page") and self.gss_page.worker is not None
         stage45_busy = hasattr(self, "stage45_page") and self.stage45_page.worker is not None
-        self.serial.setEnabled(not busy and not debugging and not gss_busy and not stage45_busy and (not self.mock_mode or real_history or (hasattr(self, 'debug_page') and self.tabs.currentWidget() is self.debug_page)) and self.serial.count() > 0)
-        if hasattr(self, 'debug_page'):
-            self.debug_page.refresh(busy or gss_busy or stage45_busy)
-        if hasattr(self, 'gss_page'):
-            self.gss_page.refresh(busy or debugging or stage45_busy)
-        if hasattr(self, "stage45_page"):
-            self.stage45_page.refresh(busy or debugging or gss_busy)
         busy = busy or debugging or gss_busy or stage45_busy
-        for widget in (self.mode, self.configuration, self.history, self.faults):
+        self.serial.setEnabled(not busy and (not self.mock_mode or self.tabs.currentWidget() is self.debug_page)
+                               and self.serial.count() > 0)
+        self.debug_page.refresh(gss_busy or stage45_busy)
+        self.gss_page.refresh(debugging or stage45_busy)
+        self.stage45_page.refresh(debugging or gss_busy)
+        for widget in (self.mode, self.history, self.search_usb, self.manual_usb):
             widget.setEnabled(not busy)
-        self.search_usb.setEnabled(not busy)
-        self.manual_usb.setEnabled(not busy)
         self.start.setEnabled(not busy and (self.mock_mode or self.serial.currentData() is not None))
-        self.stop.setEnabled((self.worker is not None and not self.stop_signal.is_set()) or debugging or stage45_busy)
-        self.resume.setEnabled(not busy and selection is not None and self.resume_allowed(selection[1]))
-        recorded = selection[1]["evidence"].get("usb_serial") if real_history else None
-        self.resume.setToolTip(f"选择原 USB 设备 {recorded} 后点击恢复" if recorded else "")
+        self.stop.setEnabled(debugging or stage45_busy)
         self.open_report.setEnabled(not busy and self.report is not None)
-        self.open_folder.setEnabled(not busy and selection is not None)
+        self.open_folder.setEnabled(not busy and self.selected() is not None)
 
     def selected(self):
         row = self.history.currentRow()
@@ -466,254 +275,67 @@ class MainWindow(QMainWindow):
 
     def reload_history(self, preferred=None):
         prior = self.selected()
-        preferred = preferred or (prior[1]["id"] if prior else None)
+        preferred = preferred or (prior[1]["run_id"] if prior else None)
+        folder = self.stage45_page.fields["folder"].text().strip() or "results/v0.2"
+        self.result_roots.add(Path(folder).resolve())
         entries = []
-        for path in self.root.glob("*/run.sqlite"):
-            try:
-                with Store(path) as store:
-                    entries.extend((path, run) for run in store.history())
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                self.show_state("ERROR", str(exc))
-        self.entries = sorted(entries, key=lambda entry: entry[1]["started_utc"], reverse=True)
+        for root in self.result_roots:
+            for path in root.glob("*/task.json"):
+                try:
+                    task = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(task, dict) or not task.get("run_id") or not isinstance(task.get("levels"), list):
+                        continue
+                    entries.append((path.parent, task))
+                except (OSError, ValueError):
+                    continue
+        self.entries = sorted(entries, key=lambda entry: entry[1].get("started_utc", ""), reverse=True)
         with QSignalBlocker(self.history):
-            self.history.setRowCount(0)
             self.history.setRowCount(len(self.entries))
-            for row, (_, run) in enumerate(self.entries):
-                values = (run["started_utc"][:19].replace("T", " "), "MOCK" if run["config"]["mock"] else "现场",
-                          state_text(run["status"]), quantity(run["threshold_dbm"], "dBm"), run["id"][:8])
-                for column, text in enumerate(values):
-                    item = QTableWidgetItem(text)
-                    item.setToolTip(run["id"] if column == 4 else text)
+            for row, (_, task) in enumerate(self.entries):
+                passed = task.get("quick_candidate_dbm") if task.get("mode") == "quick" else task.get("weakest_tested_pass_dbm")
+                values = (task.get("started_utc", "")[:19].replace("T", " "),
+                          ("MOCK · " if task.get("mock") else "现场 · ") + {"quick":"快速","fixed":"固定","search":"搜索"}.get(task.get("mode"), "未知"),
+                          state_text(task.get("status")), quantity(passed, "dBm"), task["run_id"][:8])
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(task["run_id"] if column == 4 else value)
                     self.history.setItem(row, column, item)
-            match = next((row for row, (_, run) in enumerate(self.entries) if run["id"] == preferred), 0)
             if self.entries:
-                self.history.selectRow(match)
+                row = next((i for i, (_, task) in enumerate(self.entries) if task["run_id"] == preferred), 0)
+                self.history.selectRow(row)
         self.select_history()
 
-    def read_attempts(self, path, run_id):
-        with Store(path) as store:
-            return [{**attempt["metrics"], "attempt_id": attempt["id"], "status": attempt["status"],
-                     "reason": attempt["reason"], "power_dbm": level["power_dbm"]}
-                    for level in store.levels(run_id) for attempt in store.attempts(level["id"])]
-
     def select_history(self, *_):
-        if self.worker is not None:
-            return
         selection = self.selected()
         self.report = None
         self.history_attempts.setRowCount(0)
         self.history_summary.setText("暂无运行记录" if not self.entries else "选择一条运行查看试验和报告")
         if selection is not None:
-            path, run = selection
-            candidate = path.parent / "report.html"
+            directory, task = selection
+            candidate = directory / "report.html"
             self.report = candidate if candidate.is_file() else None
-            try:
-                attempts = self.read_attempts(path, run["id"])
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                self.history_summary.setText(f"无法读取试验明细 · {exc}")
-            else:
-                self.history_attempts.setRowCount(len(attempts))
-                for row, attempt in enumerate(attempts):
-                    fill_attempt(self.history_attempts, row, attempt)
-                self.history_summary.setText(
-                    f"{state_text(run['status'])} · {reason_text(run['reason'])} · {len(attempts)} 条试验记录"
-                )
+            attempts = [item for level in task["levels"] for item in level.get("attempts", [])]
+            self.history_attempts.setRowCount(len(attempts))
+            for row, item in enumerate(attempts):
+                values = (quantity(item.get("number")), quantity(item.get("power_dbm"), digits=1),
+                          quantity(item.get("ttff_s"), digits=3), quantity(item.get("horizontal_error_m"), digits=2),
+                          quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")))
+                for column, value in enumerate(values):
+                    cell = QTableWidgetItem(value)
+                    cell.setToolTip(value)
+                    self.history_attempts.setItem(row, column, cell)
+            self.history_summary.setText(f"{state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
         self.set_busy(False)
 
     def start_run(self):
-        if not self.mock_mode or self.tabs.currentWidget() is self.stage45_page:
-            self.tabs.setCurrentWidget(self.stage45_page)
-            self.stage45_page.start_formal()
-            return
-        try:
-            config = RunConfig(**self.configuration.config_values(), mock=self.mock_mode)
-            self.begin(self.root / str(uuid4()) / "run.sqlite", config=config)
-        except (TypeError, ValueError) as exc:
-            self.config_issue.setText(str(exc))
-            self.show_state("ERROR", str(exc))
-            self.tabs.setCurrentWidget(self.settings_page)
-        except LinkError as exc:
-            self.show_state("ERROR", str(exc))
-
-    def resume_run(self):
-        selection = self.selected()
-        if selection is not None and self.resume_allowed(selection[1]):
-            path, run = selection
-            try:
-                self.begin(path, config=RunConfig(**run["config"]), run=run["id"])
-            except (LinkError, OSError, ValueError, sqlite3.Error) as exc:
-                self.show_state("ERROR", str(exc))
-
-    def begin(self, path, config, run=None):
-        if (self.worker is not None or self.debug_page.worker is not None
-                or self.gss_page.worker is not None
-                or self.stage45_page.worker is not None):
-            return
-        if config.mock:
-            raise LinkError("现场界面不支持模拟运行")
-        actual_mock = False
-        previous = self.read_attempts(path, run) if run else []
-        usb = None
-        if not actual_mock:
-            device = self.serial.currentData()
-            if device is None:
-                raise LinkError("请选择一台已授权、在线的 USB 设备")
-            usb = self.adb_monitor.claim(device)
-            self.usb_status.setText(f"本次锁定 {device.serial}")
-            self.usb_status.show()
-        self.show_mode(actual_mock)
-        self.show_state("PRECHECK")
-        if run is not None:
-            self.resume_draft = self.configuration.draft()
-            self.configuration.set_values(asdict(config))
-        self.config_issue.clear()
-        self.active_run = run
-        self.attempts.setRowCount(0)
-        self.attempt_rows.clear()
-        self.level_results.clear()
-        self.metrics.clear()
-        self.current_power = None
-        self.update_progress()
-        for item in previous:
-            self.update_attempt(item)
-        for value in self.metric_labels.values():
-            value.setText("—")
-        for key in ("手机", "GSS7000"):
-            self.devices.setProperty(key, None)
-        self.live.setText("等待遥测 · TTFF、经纬度与卫星关联")
-        self.devices.setText("等待设备预检")
-        self.stop_signal.clear()
-        self.tabs.setCurrentIndex(0)
-        self.worker = RunWorker(path, self.stop_signal, config, run, usb,
-                                [part.strip() for part in self.faults.text().split(",")
-                                 if actual_mock and part.strip()], adb=self.adb)
-        self.worker.update.connect(self.update_run)
-        self.worker.request_confirmation.connect(self.ask_confirmation)
-        self.worker.finished_run.connect(self.complete)
-        self.worker.failed.connect(lambda message: self.show_state("ERROR", message))
-        self.worker.finished.connect(self.worker_done)
-        self.set_busy(True)
-        self.worker.start()
-
-    def ask_confirmation(self, request):
-        prompt, template, safety, done, output = request
-        usb = self.worker.usb
-        if not safety and (self.stop_signal.is_set() or (usb is not None and usb.lost.is_set())):
-            done.set()
-            return
-        dialog = EvidenceDialog(self, prompt, template, safety)
-        self.confirmation_dialog = (dialog, safety)
-
-        def closed(result):
-            if result == QDialog.DialogCode.Accepted:
-                output["value"] = dialog.values
-            if self.confirmation_dialog and self.confirmation_dialog[0] is dialog:
-                self.confirmation_dialog = None
-            done.set()
-            dialog.deleteLater()
-
-        dialog.finished.connect(closed)
-        dialog.show()
+        self.tabs.setCurrentWidget(self.stage45_page)
+        self.stage45_page.start_formal()
 
     def stop_run(self):
         if self.stage45_page.worker is not None:
             self.stage45_page.stop()
-            return
-        if self.debug_page.worker is not None:
+        elif self.debug_page.worker is not None:
             self.debug_page.stop()
-            return
-        self.stop_signal.set()
-        self.stop.setEnabled(False)
-        self.show_state("STOPPING", "正在取消采集并确认 RF 安全")
-        self.reject_run_dialog()
-
-    def reject_run_dialog(self):
-        if self.confirmation_dialog:
-            dialog, safety = self.confirmation_dialog
-            if not safety:
-                dialog.reject()
-
-    def update_progress(self):
-        results = Counter(self.level_results.get(self.current_power, {}).values())
-        valid = results["PASS"] + results["FAIL"]
-        self.progress.setValue(valid)
-        self.level_progress.setText(f"当前档有效样本 {valid} / {SAMPLES}")
-        self.level_counts.setText(f"通过 {results['PASS']}  ·  失败 {results['FAIL']}  ·  INVALID {results['INVALID']}")
-
-    def update_run(self, kind, item):
-        if kind == "STATE":
-            self.show_state(item["state"], item.get("reason"))
-        elif kind == "ATTEMPT":
-            self.update_attempt(item)
-            if self.metrics.get("attempt_id") == item["attempt_id"]:
-                self.metrics.update(item)
-                self.paint_metrics()
-        elif kind in {"PHONE", "POWER"}:
-            key = {"PHONE": "手机", "POWER": "GSS7000"}[kind]
-            if kind == "POWER":
-                self.current_power = item["power_dbm"]
-                self.metric_labels["power"].setText(quantity(self.current_power, "dBm"))
-                self.update_progress()
-                value = f"读回 {quantity(item['readback_dbm'], 'dBm')}"
-            else:
-                value = item.get("model" if kind == "PHONE" else "cell") or "—"
-            self.devices.setProperty(key, str(value))
-            self.devices.setText("   |   ".join(f"{name} {self.devices.property(name) or '—'}"
-                                                for name in ("手机", "GSS7000")))
-        elif kind in {"LOCATION_UPDATE", "FIRST_FIX", "SATELLITE_STATUS", "ATTEMPT_RESULT"}:
-            if self.metrics.get("attempt_id") != item["attempt_id"]:
-                self.metrics = {"attempt_id": item["attempt_id"]}
-            payload = item["payload"]
-            if kind == "LOCATION_UPDATE":
-                if not payload.get("mock_location") and not self.metrics.get("first_fix_elapsed_realtime_ns"):
-                    for key in ("latitude", "longitude"):
-                        if key in payload:
-                            self.metrics[key] = payload[key]
-            elif kind == "SATELLITE_STATUS":
-                if not self.metrics.get("satellite_association") and "used_in_fix" in payload:
-                    self.metrics["used_in_fix"] = payload["used_in_fix"]
-            else:
-                if kind == "ATTEMPT_RESULT" and "used_in_fix" not in payload:
-                    self.metrics.pop("used_in_fix", None)
-                self.metrics.update(payload)
-            self.paint_metrics()
-
-    def paint_metrics(self):
-        for key, unit, decimals in (("ttff_s", "s", 3), ("horizontal_error_m", "m", 2),
-                                    ("used_in_fix", "", None)):
-            self.metric_labels[key].setText(quantity(self.metrics.get(key), unit, decimals))
-        attempt = str(self.metrics.get("attempt_id") or "—")
-        latitude = quantity(self.metrics.get("latitude"), "°", 6)
-        longitude = quantity(self.metrics.get("longitude"), "°", 6)
-        self.live.setText(f"试验 {attempt[:8]}   |   纬度 {latitude}   |   经度 {longitude}")
-        self.live.setToolTip(attempt)
-
-    def update_attempt(self, item):
-        key = item["attempt_id"]
-        if key not in self.attempt_rows:
-            self.attempt_rows[key] = self.attempts.rowCount()
-            self.attempts.insertRow(self.attempts.rowCount())
-        fill_attempt(self.attempts, self.attempt_rows[key], item)
-        self.level_results.setdefault(item["power_dbm"], {})[key] = item["status"]
-        self.update_progress()
-        self.attempts.scrollToBottom()
-
-    def complete(self, payload):
-        result, self.report = payload
-        self.active_run = result["id"]
-        self.show_state(result["status"], f"{reason_text(result['reason'])} · 最后通过档 {quantity(result['threshold_dbm'], 'dBm')}")
-
-    def worker_done(self):
-        worker, self.worker = self.worker, None
-        worker.deleteLater()
-        snapshot = self.adb_monitor.release()
-        if self.resume_draft is not None:
-            self.configuration.set_values(self.resume_draft)
-            self.resume_draft = None
-        self.reload_history(self.active_run or worker.run_id)
-        self.update_usb(snapshot)
-        if self.closing:
-            self.close()
 
     def open_path(self, path):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))):
@@ -726,14 +348,11 @@ class MainWindow(QMainWindow):
     def show_folder(self):
         selection = self.selected()
         if selection is not None:
-            self.open_path(selection[0].parent)
+            self.open_path(selection[0])
 
     def closeEvent(self, event):
         self.closing = True
-        if self.worker is not None:
-            self.stop_run()
-            event.ignore()
-        elif self.debug_page.worker is not None:
+        if self.debug_page.worker is not None:
             self.debug_page.worker.stop.set()
             event.ignore()
         elif self.stage45_page.worker is not None:

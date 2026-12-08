@@ -104,7 +104,9 @@ def test_usb_discovery_selection_and_hotplug(app, console):
 def test_real_config_requires_device(console):
     window, _ = console
     assert not window.start.isEnabled()
-    assert window.configuration.fields["min_power_dbm"][0].text() == ""
+    assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == ["测试工作台", "历史与报告", "设备调试", "GSS7000 调试"]
+    assert not hasattr(window, "configuration")
+    assert not hasattr(window, "resume")
 
 
 def test_evidence_form_requires_explicit_safety_and_valid_readback(app):
@@ -124,3 +126,14 @@ def test_evidence_form_requires_explicit_safety_and_valid_readback(app):
     dialog.fields["evidence"].setPlainText("现场日志编号 125")
     dialog.submit()
     assert dialog.values == {"running": False, "power_dbm": None, "rf_off": True, "evidence": "现场日志编号 125"}
+
+
+def test_toolbar_always_uses_workbench(console, monkeypatch):
+    window, _ = console
+    calls = []
+    monkeypatch.setattr(window.stage45_page, "start_formal", lambda: calls.append("formal"))
+    window.mode.setCurrentIndex(1)
+    window.tabs.setCurrentWidget(window.history_page)
+    window.start_run()
+    assert calls == ["formal"]
+    assert window.tabs.currentWidget() is window.stage45_page

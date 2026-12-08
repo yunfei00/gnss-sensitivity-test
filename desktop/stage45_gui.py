@@ -1017,6 +1017,9 @@ class Stage45Page(QWidget):
         worker.deleteLater()
         self.clock.stop()
         self.window.update_usb(self.window.adb_monitor.release())
+        if worker.plan:
+            self.window.result_roots.add(worker.directory.parent.resolve())
+            self.window.reload_history()
         self.window.set_busy(False)
         if self.window.closing:
             self.window.close()
