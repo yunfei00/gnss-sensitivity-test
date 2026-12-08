@@ -507,6 +507,7 @@ class Stage45Page(QWidget):
         self.open_folder = self.button("打开结果目录", lambda: self.open_path(self.output))
         files.addWidget(self.open_report)
         files.addWidget(self.open_folder)
+        files.addWidget(self.button("C/N₀ 趋势 / 历史结果", self.open_cn0_history))
         files.insertWidget(0, self.status, 1)
         rep.addLayout(files)
         logs = QWidget()
@@ -1197,6 +1198,12 @@ class Stage45Page(QWidget):
             self.window.set_busy(False)
         if self.window.closing:
             self.window.close()
+
+    def open_cn0_history(self):
+        from .cn0_history_gui import Cn0HistoryDialog
+        initial = Path(self.output) / "task.json" if self.output else None
+        dialog = Cn0HistoryDialog(self, initial)
+        dialog.exec()
 
     @staticmethod
     def open_path(path):
