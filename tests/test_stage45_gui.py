@@ -12,6 +12,13 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
     monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
         publish(AdbSnapshot()), stop.wait()))
     QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    # Explicitly seed unconfigured values: QSettings can retain an earlier
+    # test's settings in the same process even after setPath.
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("host", "")
+    settings.setValue("ephemeris_path", "")
+    settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
     page = window.stage45_page
@@ -208,6 +215,37 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
         assert not page.confirmed.isChecked()
     finally:
         page.worker = None
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
+
+
+def test_configured_environment_starts_collapsed(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("host", "192.168.1.10")
+    settings.setValue("ephemeris_path", str(tmp_path / "latest_gps.nav"))
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert not page.environment_toggle.isChecked()
+        assert page.environment_panel.isHidden()
+        assert not page.advanced_toggle.isChecked()
+        assert page.advanced.isHidden()
+        assert page.fields["host"].text() == "192.168.1.10"
+        assert page.fields["ephemeris_path"].text().endswith("latest_gps.nav")
+        page.environment_toggle.setChecked(True)
+        assert not page.environment_panel.isHidden()
+        page.environment_toggle.setChecked(False)
+        assert page.environment_panel.isHidden()
+        assert page.fields["host"].text() == "192.168.1.10"
+    finally:
         window.close()
         deadline = monotonic() + 5
         while window.adb_monitor.isRunning() and monotonic() < deadline:
