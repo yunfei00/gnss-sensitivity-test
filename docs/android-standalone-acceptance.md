@@ -2,7 +2,7 @@
 
 ## 1. 目标与验收顺序
 
-适用分支：fix/android-standalone-collector。先 CI，再无仪表手机验证，再 GSS7000 正式测试回归，最后按需 CMW500 A-GPS 回归。不得用模拟器结果代替射频验收。每个用例记录 APK commit、机型、Android 版本、SIM、网络、场景、操作时间、实际结果、PASS/FAIL/BLOCKED、截图和日志。未执行不得标 PASS。
+适用分支：fix/android-standalone-collector。先 CI，再无仪表手机验证，再 GSS7000 正式测试回归，最后核验真实 SIM LTE 辅助定位。不得用模拟器结果代替射频验收。每个用例记录 APK commit、机型、Android 版本、SIM、网络、场景、操作时间、实际结果、PASS/FAIL/BLOCKED、截图和日志。未执行不得标 PASS。
 
 ## 2. 环境准备
 
@@ -17,7 +17,7 @@
 
 ```powershell
 adb devices -l
-adb install -r .\app-debug.apk
+adb -s SERIAL install -r .\gnss-android-v0.2.0-debug.apk
 adb shell am start -n org.gnss.sensitivity/.MainActivity
 adb shell dumpsys package org.gnss.sensitivity
 adb shell dumpsys location
@@ -114,9 +114,9 @@ SELECT run, COUNT(*) FROM events GROUP BY run;
 | D08 | 检查 SATELLITE_STATUS JSON | constellation、svid、cn0_db_hz、used_in_fix 完整 |
 | D09 | 检查系统时间和单调时间 | 同一会话单调时间非递减；系统时间变化不影响 TTFF |
 
-## 7. GSS7000 与 CMW500 现场回归
+## 7. GSS7000 与真实 SIM LTE 现场回归
 
-参考 gss7000-static-scenario.md、stage-2-gss7000-validation.md、stage-3-cmw500-validation.md、stage-5-sensitivity-validation.md。功率、观察窗口、误差门限和冷热启动准备使用已批准的正式测试规范，不自行修改。
+参考 gss7000-static-scenario.md、stage-2-gss7000-validation.md、stage-5-sensitivity-validation.md。功率、观察窗口、误差门限和冷热启动准备使用已批准的正式测试规范，不自行修改。
 
 | ID | 操作 | 预期结果 |
 |---|---|---|
@@ -125,7 +125,7 @@ SELECT run, COUNT(*) FROM events GROUP BY run;
 | R03 | WARM、COLD 各至少 10 轮，逐轮执行规定准备 | TTFF 和误差判定沿用正式规范；无手动状态污染 |
 | R04 | 固定功率及灵敏度扫描 | 与旧版本相同条件对比结果、INVALID 原因、报告完整性 |
 | R05 | 无信号或低于定位门限 | 按正式规范超时或失败，不伪造定位 |
-| R06 | CMW500 LTE、测试 SIM、已验证辅助数据链路 | 执行 AGPS 正式回归；仅 LTE attach 不代表辅助数据已送达，需独立证据 |
+| R06 | 真实 SIM LTE、已验证辅助数据链路 | 执行 AGPS 正式回归；仅 LTE attach 不代表辅助数据已送达，需独立证据 |
 | R07 | 手动采集后执行正式 COLD 准备再开始 | 有明确准备证据；不得把未清除辅助状态的结果标为冷启动 |
 
 R06 若尚未建立 SUPL/LPP 等辅助链路，记录 BLOCKED，不将其算作 A-GPS 验收通过。10 轮是本次建议的工程回归样本量，不替代正式统计规范。

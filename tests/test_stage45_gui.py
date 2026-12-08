@@ -1,24 +1,419 @@
-import os
-from types import SimpleNamespace
+from time import monotonic, sleep
+from datetime import datetime, timedelta, timezone
+import re
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QScrollArea, QSplitter
 
-from desktop.stage45_gui import Stage45Page
+from desktop.adb import AdbDevice, AdbSnapshot
+from desktop.app import MainWindow
+from test_app import app, wait_for
 
 
-def test_stage45_page_has_real_hardware_fields(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    app = QApplication.instance() or QApplication([])
-    page = Stage45Page(SimpleNamespace())
+def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    # Explicitly seed unconfigured values: QSettings can retain an earlier
+    # test's settings in the same process even after setPath.
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("host", "")
+    settings.setValue("ephemeris_path", "")
+    settings.setValue("folder", str(tmp_path / "output"))
+    settings.setValue("report_roots", [])
+    settings.setValue("search_precision", "0.5")
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    window.mode.setCurrentIndex(1)
+    page = window.stage45_page
+
+    def wait_for_worker():
+        limit = monotonic() + 12
+        while page.worker is not None and monotonic() < limit:
+            app.processEvents()
+            sleep(0.01)
+        assert page.worker is None
+
     try:
-        assert page.p4.text().startswith("开始 P4")
-        assert page.p5.text().startswith("开始 P5")
-        assert "gss_host" in page.fields
-        assert "cmw_host" in page.fields
-        assert "calibration" in page.fields
-        assert "reference_db" in page.fields
-        assert "range_min" in page.fields
-        assert page.cancel.isEnabled() is False
+        # 1366×768 at 150% scale, with room for Windows chrome and taskbar.
+        window.resize(900, 470)
+        window.show()
+        app.processEvents()
+        assert window.tabs.currentWidget() is page
+        assert window.height() == 470
+        assert not page.findChildren(QSplitter)
+        assert all(not area.isVisible() for area in page.findChildren(QScrollArea))
+        assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
+        assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
+        assert page.attempts.isVisible()
+        page.environment_toggle.click()
+        app.processEvents()
+        assert page.environment_dialog.isVisible()
+        page.environment_dialog.accept()
+        page.advanced_toggle.click()
+        app.processEvents()
+        assert page.advanced_dialog.isVisible()
+        page.advanced_dialog.accept()
+        page.test_tabs.setCurrentIndex(1)
+        page.mode.setCurrentIndex(1)
+        assert page.search_settings.isVisible()
+        assert page.fields["search_precision"].text() == "0.5"
+        page.fields["search_precision"].setText("0.25")
+        page.fields["search_precision"].editingFinished.emit()
+        assert page.settings.value("search_precision") == "0.25"
+        page.mode.setCurrentIndex(0)
+        page.test_tabs.setCurrentIndex(0)
+        app.processEvents()
+        assert page.quick_stop.isVisible()
+        assert page.attempts.height() >= 65
+        assert page.attempts.columnWidth(7) >= 180
+        assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
+        assert page.attempts.columnWidth(9) >= 280
+        assert page.attempts.horizontalHeader().visualIndex(10) == 3
+        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
+        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
+        page.fields["folder"].setText(str(tmp_path / "output"))
+        quick_button = next(button for button in page.quick_actions if button.text() == "开始快速测试")
+        page.fields["target"].setText("invalid")
+        quick_button.click()
+        assert page.worker is None
+        assert "未启动" in page.quick_status.text()
+        assert page.quick_status.isVisible()
+        assert any(level == "ERROR" for level, _ in page.logs)
+        page.fields["target"].setText("-121")
+        page.quick_sweep.setChecked(False)
+        assert page.quick_stop.text() == "停止快速测试"
+        assert not page.quick_stop.isEnabled()
+        assert {page.step.itemText(i) for i in range(page.step.count())} == {"5", "2", "1", "0.5"}
+        page.count.setCurrentText("3")
+        quick_button.click()
+        assert page.worker is not None
+        assert "已启动" in page.quick_status.text()
+        assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
+        assert page.attempts.isVisible()
+        original = page.worker
+        assert not page.formal.isEnabled()
+        assert page.quick_stop.isEnabled()
+        page.begin("fixed")
+        assert page.worker is original
+        assert "已有操作正在运行" in page.quick_status.text()
+        wait_for_worker()
+        assert not page.quick_stop.isEnabled()
+        assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
+        assert page.quick_status.text() == page.status.text()
+        assert page.fields["start"].text() == "-121"
+        report = page.report
+        assert report.is_file()
+        page.step.setCurrentText("5")
+        page.adjust(1)
+        wait_for_worker()
+        assert page.current_power == -116
+        page.adjust(-1)
+        wait_for_worker()
+        assert page.current_power == -121
+        page.start_formal()
+        wait_for_worker()
+        assert page.attempts.rowCount() == 20 and page.progress.value() == 20
+        assert page.attempts.item(0, 3).text() == "9.00"
+        assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
+        assert float(page.attempts.item(0, 10).text()) >= 0
+        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(19, 10).text()} s（已结束）"
+        assert page.elapsed.text().startswith("总用时 ")
+        assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
+        assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
+        cn0 = page.attempts.item(0, 9)
+        values = [float(v) for v in cn0.text().split(" / ")]
+        assert len(values) == 8 and values == sorted(values, reverse=True)
+        assert "G01" in cn0.toolTip() and "MOCK" in cn0.toolTip()
+        timestamp = page.attempts.item(0, 8)
+        assert timestamp.toolTip().endswith("+00:00")
+        expected = datetime.fromisoformat(timestamp.toolTip()).astimezone(timezone(timedelta(hours=8)))
+        assert timestamp.text() == expected.strftime("%Y-%m-%d %H:%M:%S")
+        assert "固定功率测试完成" in page.status.text()
+        assert "已完成" in window.state.text()
+        assert report != page.report and report.is_file() and page.report.is_file()
+        window.tabs.setCurrentWidget(window.history_page)
+        assert window.history.rowCount() == 2
+        assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
+        assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
+        assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.item(0, 8).text() == page.attempts.item(0, 10).text()
+        assert window.history_attempts.item(0, 9).text() == page.attempts.item(0, 8).text()
+        assert "卫星明细" in window.report_preview.toPlainText()
+        assert "G01" in window.report_preview.toPlainText()
+        assert window.report == page.report.resolve()
+        assert window.open_report.isEnabled()
+        assert window.open_folder.isEnabled()
+        window.history.selectRow(1)
+        assert window.report == report.resolve()
+        assert window.history_attempts.rowCount() == 3
+        assert '快速试验' in window.report_preview.toPlainText()
+        window.history_mode.setCurrentIndex(window.history_mode.findData('fixed'))
+        assert window.history.rowCount() == 1
+        assert window.history_attempts.rowCount() == 20
+        window.history_mode.setCurrentIndex(0)
+        assert window.history.rowCount() == 2
+        assert str((tmp_path / 'output').resolve()) in page.settings.value('report_roots')
+        page.settings.sync()
+        settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                             "GNSS-Sensitivity", "Workflow-v0.2")
+        assert settings.value("folder") == str(tmp_path / "output")
+        assert settings.value("start") == "-121"
     finally:
-        page.close()
+        page.stop()
+        wait_for_worker()
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
+
+
+def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("scenario", "stale scenario")
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert page.fields["scenario"].isReadOnly()
+        assert page.fields["scenario"].text() == ""
+        assert page.fields["ephemeris_path"].isReadOnly()
+        assert page.ephemeris_refresh.text() == "刷新星历"
+        assert page.check_button.text() == "环境检查"
+        assert page.advanced.isAncestorOf(page.fields["lat"])
+        assert page.fields["lat"].maximumWidth() == 135
+        assert page.fields["host"].maximumWidth() == 230
+        assert "cold" not in page.fields
+        assert not page.settings.contains("cold")
+        assert "18765" not in page.phone_status.text()
+        page.on_update("GSS", {"identity": "GSS7000", "scenario": ' "GPS static" ',
+                               "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})
+        assert page.fields["scenario"].text() == "GPS static"
+        assert "运行中" in page.gss_status.text()
+        assert "GPS static" in page.environment_toggle.toolTip()
+        assert any("当前仪表场景：GPS static" in line for _, line in page.logs)
+        assert "连接检查 UTC" in page.check_time.text()
+        assert page.time_sync_button.text() == "立即对齐时间"
+        assert page.auto_time_sync.isChecked()
+        page.on_update("PHONE", {"model": "test", "android_version": "15", "app_version": "0.1.0",
+                                 "ready": True, "cellular_default_network": True, "wifi_connected": False})
+        assert "Android 15" in page.phone_status.text()
+        assert "采集服务已就绪" in page.phone_status.text()
+        assert "LTE 制式待人工确认" in page.phone_status.text()
+        page.on_update("PHONE_ERROR", "test error")
+        assert "采集服务检查失败" in page.phone_status.text()
+        assert "LTE 制式待人工确认" not in page.phone_status.text()
+        assert page.phone_snapshot is None
+        page.confirmed.setChecked(True)
+        page.fields["time"].setText("2026-12-07 00:00:00")
+        assert not page.confirmed.isChecked()
+        assert page.fields["scenario"].text() == "GPS static"
+        page.fields["host"].setText("example.invalid")
+        assert page.fields["scenario"].text() == ""
+        assert not page.established
+    finally:
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
+
+
+def test_environment_checks_independently_when_gss_fails(tmp_path, monkeypatch, app):
+    from desktop.stage45_gui import WorkflowWorker
+
+    def fail(*args, **kwargs):
+        raise OSError("GSS offline")
+
+    monkeypatch.setattr("desktop.stage45_gui.run_operation", fail)
+    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: {"validity": "COVERED", "status": "GPS_EPOCHS_READ"})
+    worker = WorkflowWorker("check", {"host": "test", "port": "15650", "ephemeris_path": "fixed.rnx"},
+                            False, object(), "adb", tmp_path, None)
+    monkeypatch.setattr(worker, "probe_phone", lambda: {"ready": True, "active_attempt": None,
+                         "cellular_default_network": True, "wifi_connected": False})
+    updates = []
+    completed = []
+    worker.update.connect(lambda kind, data: updates.append(kind))
+    worker.completed.connect(completed.append)
+    worker.run()
+    assert "GSS_ERROR" in updates and "EPHEMERIS" in updates
+    assert completed == [{"status": "CHECKED", "ready": False, "gss_ready": False,
+                          "phone_ready": True, "ephemeris_ready": True, "ephemeris_readable": True}]
+    worker.usb = None
+    worker.run()
+    assert completed[-1]["phone_ready"] is False
+    assert completed[-1]["ephemeris_ready"] is True
+
+
+def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        page.worker = SimpleNamespace(usb=None, plan=None)
+        page.complete({"status": "CHECKED", "ready": False, "gss_ready": True,
+                       "phone_ready": True, "ephemeris_ready": False, "ephemeris_readable": True})
+        assert page.established
+        assert "有警告" in page.environment_status.text()
+        assert "2/3" in page.environment_status.text()
+        assert not page.confirmed.isChecked()
+    finally:
+        page.worker = None
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
+
+
+def test_configured_environment_settings_stay_in_dialog(tmp_path, monkeypatch, app):
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
+        publish(AdbSnapshot()), stop.wait()))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.setValue("host", "192.168.1.10")
+    settings.setValue("ephemeris_path", str(tmp_path / "latest_gps.nav"))
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert not page.environment_dialog.isVisible()
+        assert not page.advanced_dialog.isVisible()
+        assert page.fields["host"].text() == "192.168.1.10"
+        assert page.fields["ephemeris_path"].text().endswith("latest_gps.nav")
+        window.show()
+        page.environment_toggle.click()
+        assert page.environment_dialog.isVisible()
+        page.environment_dialog.accept()
+        assert not page.environment_dialog.isVisible()
+        assert page.fields["host"].text() == "192.168.1.10"
+    finally:
+        window.close()
+        deadline = monotonic() + 5
+        while window.adb_monitor.isRunning() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.01)
+
+
+
+def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_path, monkeypatch, app):
+    from threading import Event
+    from desktop.stage45_gui import WorkflowWorker
+
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    data = {"status": "GPS_EPOCHS_READ", "validity": "COVERED", "gps_prns": 8,
+            "valid_gps_prns": 8, "file": "fixed.nav", "size_bytes": 10, "mtime_ns": 1}
+    monkeypatch.setattr("desktop.stage45_gui.inspect_ephemeris", lambda path: dict(data))
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    settings.clear()
+    settings.sync()
+    release = Event()
+    calls = []
+
+    def run(self):
+        calls.append(self.action)
+        if self.action == "quick":
+            self.update.emit("ATTEMPT", {"status": "FAIL", "reason": "TIMEOUT", "number": 1,
+                                         "power_dbm": -120, "utc": "2026-12-08T00:00:00+00:00"})
+            while not release.wait(.02) and not self.cancel.is_set():
+                pass
+            self.completed.emit({"status": "STOPPED" if self.cancel.is_set() else "PAUSED",
+                                 "reason": "USER_STOP" if self.cancel.is_set() else "INVALID_LIMIT"})
+
+    monkeypatch.setattr(WorkflowWorker, "run", run)
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        window.show()
+        device = AdbDevice("TEST", 10, model="test")
+        window.adb_monitor.publish(AdbSnapshot((device,)))
+        wait_for(app, lambda: window.serial.currentData() == device)
+        for key, value in {"host": "test", "ephemeris_path": "fixed.nav", "lat": "0", "lon": "0",
+                           "measured": "-120", "reference": "0", "low": "-140", "high": "-110",
+                           "calibration": "test", "plane": "test", "folder": str(tmp_path / "output")}.items():
+            page.fields[key].setText(value)
+        page.fields["scenario"].setText("GPS static")
+        page.established = True
+        page.checked_device = device
+        page.phone_checked_device = device
+        page.confirmed.setChecked(True)
+        page.quick_sweep.setChecked(True)
+        quick = next(b for b in page.quick_actions if b.text() == "开始快速测试")
+        assert page.confirmed.isVisible()
+        assert page.fields["target"].parentWidget() is not page.fields["quick_min"].parentWidget()
+        quick.click()
+        wait_for(app, lambda: page.attempts.rowCount() == 1)
+        assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        release.set()
+        wait_for(app, lambda: page.worker is None)
+        assert quick.isEnabled() and not page.quick_stop.isEnabled()
+        assert page.established and page.confirmed.isChecked()
+        assert not page.environment_dialog.isVisible()
+        release.clear()
+        quick.click()
+        wait_for(app, lambda: len(calls) == 2 and page.attempts.rowCount() == 1)
+        assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        page.quick_stop.click()
+        wait_for(app, lambda: page.worker is None)
+        assert quick.isEnabled() and not page.quick_stop.isEnabled()
+        assert page.established and page.confirmed.isChecked()
+        # Model metadata refresh is not a new USB transport.
+        window.adb_monitor.publish(AdbSnapshot((AdbDevice("TEST", 10, model="renamed"),)))
+        wait_for(app, lambda: window.serial.currentData().model == "renamed")
+        assert page.established and page.confirmed.isChecked()
+        # Real environment invalidation remains effective, but must not cause modal loops.
+        page.confirmed.setChecked(False)
+        quick.click()
+        assert page.worker is None
+        assert "现场条件已确认" in page.status.text()
+        assert not page.environment_dialog.isVisible()
+        page.confirmed.setChecked(True)
+        release.set()
+        quick.click()
+        wait_for(app, lambda: len(calls) == 3 and page.worker is None)
+    finally:
+        release.set()
+        page.stop()
+        wait_for(app, lambda: page.worker is None)
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())
+
+
+
+def test_trial_timer_resets_and_freezes(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    now = [100.0]
+    monkeypatch.setattr("desktop.stage45_gui.monotonic", lambda: now[0])
+    try:
+        page.started = 90.0
+        page.trial_started = 95.0
+        page.refresh_clock()
+        assert page.elapsed.text() == "总用时 10 s"
+        assert page.trial_elapsed.text() == "本次用时 5.0 s"
+        page.trial_started = None
+        page.trial_elapsed.setText("本次用时 5.2 s（已结束）")
+        now[0] = 103.0
+        page.refresh_clock()
+        assert page.elapsed.text() == "总用时 13 s"
+        assert page.trial_elapsed.text() == "本次用时 5.2 s（已结束）"
+        page.trial_started = now[0]
+        page.refresh_clock()
+        assert page.trial_elapsed.text() == "本次用时 0.0 s"
+    finally:
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())

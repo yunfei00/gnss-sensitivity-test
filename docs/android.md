@@ -22,4 +22,4 @@ Kotlin + Android SDK；前台 GNSS 测试 Service；LocationManager.GPS_PROVIDER
 
 ## 独立采集与自动化模式回归验收
 
-新增双模式功能的安装、手机操作、数据库检查、CI 与 GSS7000/CMW500 回归步骤见 [Android 独立采集与自动化测试验收方案](android-standalone-acceptance.md)。
+新增双模式功能的安装、手机操作、数据库检查、CI 与 GSS7000 与真实 SIM LTE 回归步骤见 [Android 独立采集与自动化测试验收方案](android-standalone-acceptance.md)。

@@ -1,39 +1,70 @@
-# 测试流程与判定规则
+# 流程与判定规则
 
-## 输入
-初始功率 -120 dBm；步进 -1 dB；每档有效样本 20；PASS 门槛 19；TTFF ≤20.3 s；水平误差 ≤101.3 m；参与解算卫星数 ≥4；建议最大观察窗口 30 s（配置化）；每次 INVALID 最多重试 2 次，连续设备错误触发安全停止；最低功率和最大档数必须显式配置以避免无限下探。
+## 整体流程
 
-## 真值与误差
-采用 WGS84 地球模型的测地线逆解，计算手机首次有效定位坐标与 SimREPLAYplus 场景静态真值之间的地表距离，单位 m。Android Location.getAccuracy() 是估计不确定度，不是本测试的水平定位误差。坐标系、精度及场景时间必须一致。
-
-## 首次定位
-- APP 在开始 GNSS request 前记录 SystemClock.elapsedRealtimeNanos() 为 t0。
-- 仅接受本次 request 之后生成、来自 GPS_PROVIDER 的新鲜有效 fix；拒绝 lastKnownLocation、Mock location、无效坐标、旧时间戳。
-- TTFF=(fix.elapsedRealtimeNanos - t0)/1e9；onFirstFix(ttffMillis) 仅辅助诊断。
-- 以时间戳关联 GnssStatus.usedInFix() 与首次 fix；缺失或无法可靠匹配记 INVALID，并保存原始卫星事件供诊断。
-- TTFF>20.3 s、误差>101.3 m、卫星<4 任一条件则 FAIL；超过观察窗口未定位记 TIMEOUT（属于 GNSS FAIL，前提是设备和采集链路健康）。
-- 每轮只锁定首次符合有效性定义的 fix，不能用后续更好的 fix 改写首次结果。
-
-## 功率循环
-```text
-precheck GSS/CMW/phone
-verify static scenario and reference position
-power = -120
-while power >= configured_min_power:
-  set_power(power); verify_readback_and_settle()
-  successes = 0; valid_trials = 0
-  while valid_trials < 20:
-    prepare_phone_start_mode(); verify_preparation()
-    start_attempt(); collect_first_fix_or_timeout()
-    if control/telemetry invalid: retry bounded; else valid_trials += 1
-    if PASS: successes += 1
-    persist attempt, evidence, decision
-    if successes + (20-valid_trials) < 19: # 已不可能达标，可配置提前终止；默认仍记录规则
-       optional early stop of level with explicit reason
-  if successes < 19: finish(last_passing_power or NOT_PASSED_AT_START)
-  else: last_passing_power = power; power -= 1
+```mermaid
+flowchart TD
+    A[人工加载真实星历和 GPS 8 星静态场景] --> B[核对真实 SIM LTE 与屏蔽箱]
+    B --> C[连接检查与校准确认]
+    C --> D[快速调功率与试验 1 / 3 / 5 次]
+    D --> E[候选功率带入正式测试]
+    E --> F{固定或自动搜索}
+    F --> G[运行并保存独立任务报告]
 ```
-默认应完成每档 20 次有效试验，除非用户显式启用提前判失败且报告清楚标注。测试期间 GNSS 场景持续运行，档内不变功率；是否能在连续场景下复现指定启动模式，必须现场验证。
 
-## 安全与恢复
-用户停止：先禁止新 attempt，取消当前请求、持久化未完成状态，再安全结束；不得把 STOP/INVALID 计入失败。重启恢复须读取真实仪器功率与场景、CMW500 LTE 状态、手机 attempt 状态，确认一致后才允许继续。未知状态优先暂停而非盲目继续。
+## 统一单次冷启动
+
+```mermaid
+flowchart TD
+    A[检查 GSS 状态、已核验功率与手机 PING] --> B[确认上一轮已结束、SIM 蜂窝与 Wi-Fi 状态]
+    B --> C[关闭定位并读回，默认等待 2 秒]
+    C --> D[恢复定位，请求清理辅助状态并等待网络准备]
+    D --> E[关联唯一 attempt，清空本次首定位与卫星快照]
+    E --> F[GPS_PROVIDER 请求前记录手机单调 t0]
+    F --> G[判定新鲜首次定位或观测超时，释放请求]
+    G --> H[复核环境，持久化原始结果和判定]
+```
+
+沿用既有现场方案，Android HAL 可能在定位关闭时停止，因此删除辅助数据请求在恢复定位后发送。默认辅助准备等待 30 秒，冷启动准备时间完全在 TTFF 之外。软件自动记录删除请求、定位状态和网络检查，无需填写人工冷启动依据。HAL 清理和实际网络注入须在现场按机型确认；未核验时报告明确标注，不将测量指标通过等同于正式冷启动条件验收。
+
+首个有效定位必须来自 GPS_PROVIDER，且在本轮手机单调 t0 后产生。拒绝缓存、模拟和其他来源。WGS84 测地线计算水平误差。以现有 APP 的第一个可靠后置卫星快照关联首次锁定定位；缺少必要卫星证据时记 INVALID。有效超时记 FAIL。
+
+灭屏运行时，任务级 WakeLock 覆盖准备和采集阶段。准备与功率稳定等待中每约 3 秒用 PING 检查任务、手机服务实例和锁状态，主动关闭定位期间允许 `ready=false`。采集中继续使用原有数据请求。位置权限丢失、GPS 异常停止、服务实例变化及链路错误触发 INVALID。信号弱、无卫星快照且始终无定位时，若定位请求成功注册且观察期间未检测到采集故障，则保留原有 FAIL/TIMEOUT。正式纯灭屏样本还须具备完整屏幕边界和变化记录。
+
+## 正式档位循环
+
+```mermaid
+flowchart TD
+    A[设定目标功率并稳定等待] --> B[核验功率并启动单轮]
+    B --> C{单轮判定}
+    C -->|PASS 或 FAIL| D[计入有效样本]
+    C -->|INVALID| E[单独计数并检查限值]
+    D --> F{20 个有效样本?}
+    F -->|否| B
+    F -->|是| G[至少 19 PASS 判定该档通过]
+    E -->|未超限| B
+    E -->|超限或链路失联| H[停止并保留原始数据]
+```
+
+PASS 要求 TTFF ≤20.3 秒、水平误差 ≤101.3 米、参与定位卫星 ≥4。FAIL 与 PASS 均计入 20 次有效样本。即使出现两次 FAIL 仍收满有效样本。固定功率完成即停止。快速测试按指定总轮数结束，结果独立保存。
+
+## 自动临界点搜索
+
+```mermaid
+flowchart TD
+    A[从配置的起始功率测试] --> B[保留已完成档位]
+    B --> C{非单调或有相邻边界?}
+    C -->|相邻 PASS / FAIL| D[报告相邻档确认的最弱通过档]
+    C -->|非单调| E[报告冲突并保留原始档位]
+    C -->|否| F{已找到通过档?}
+    F -->|是| G[降低 1 dB]
+    F -->|否| H[提高 1 dB]
+    G --> I{超范围或档数上限?}
+    H --> I
+    I -->|否| B
+    I -->|是| J[报告停止边界与最弱已测试通过档]
+```
+
+单档与连续 INVALID 均有独立限值。整体任务、单轮观察、手机或仪表掉线及用户停止均会触发保护。没有相邻通过和失败档时，报告保持确认临界点为空。
+
+网络排查：冷启动准备前、定位恢复后、辅助准备结束及定位后记录 APP 返回的蜂窝默认网络和 Wi-Fi 状态。字段缺失或类型异常提示核查实际 APP 协议；Wi-Fi 或默认蜂窝网络异常分别报告。此检查不等同于 LTE 制式、SUPL/LCS 或辅助数据注入验证。未通过仍记 INVALID，不放宽判定。

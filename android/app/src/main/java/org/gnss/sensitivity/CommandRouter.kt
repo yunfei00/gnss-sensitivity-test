@@ -2,7 +2,8 @@ package org.gnss.sensitivity
 
 import org.json.JSONObject
 
-class CommandRouter(private val journal: Journal, private val control: (JSONObject) -> JSONObject) {
+class CommandRouter(private val journal: Journal, private val observe: (JSONObject) -> Unit = {},
+                    private val control: (JSONObject) -> JSONObject) {
     fun dispatch(raw: String): JSONObject {
         val command = JSONObject(raw)
         val run = command.optString("run_id", "invalid")
@@ -13,6 +14,7 @@ class CommandRouter(private val journal: Journal, private val control: (JSONObje
 
         return try {
             validateCommand(command)
+            observe(command)
             val args = command.getJSONObject("payload")
             when (command.getString("type")) {
                 "FETCH_EVENTS" -> reply("DEVICE_STATUS", JSONObject().put("events",

@@ -34,19 +34,6 @@ class SimulatorAdapter(ABC):
     def safe_stop(self): ...
 
 
-class CellularAdapter(ABC):
-    mock = False
-
-    @abstractmethod
-    def connect(self): ...
-
-    @abstractmethod
-    def verify_lte_environment(self): ...
-
-    @abstractmethod
-    def capture_evidence(self): ...
-
-
 class SimReplayPlusManual(SimulatorAdapter):
     """Operator reads SimREPLAYplus controls and attaches local evidence."""
 
@@ -87,29 +74,6 @@ class SimReplayPlusManual(SimulatorAdapter):
     def safe_stop(self):
         return self.confirm("在 SimREPLAYplus 停止场景并确认 GNSS RF 已关闭",
                             {"running": True, "rf_off": False, "evidence": ""}, safety=True)
-
-
-class Cmw500Manual(CellularAdapter):
-    def __init__(self, confirm):
-        self.confirm = confirm
-        self.evidence = None
-
-    def connect(self):
-        return {"model": "CMW500", "control": "MANUAL", "role": "LTE environment"}
-
-    def verify_lte_environment(self):
-        self.evidence = self.confirm(
-            "在 CMW500 核对预期主频 LTE 小区与本次 DUT 的真实注册。试验后核对整个观察窗口的注册日志。",
-            {"registered": False, "model": "CMW500", "firmware": "", "options": "",
-             "cell": "", "band": "", "dut": "", "evidence": ""}
-        )
-        if not all(isinstance(self.evidence.get(key), str) and self.evidence[key].strip()
-                   for key in ("model", "firmware", "options", "cell", "band", "dut", "evidence")):
-            raise DeviceError("CMW500 LTE 证据字段不完整")
-        return self.evidence
-
-    def capture_evidence(self):
-        return self.evidence
 
 
 def audited(store, run_id, device, operation, call, *args):

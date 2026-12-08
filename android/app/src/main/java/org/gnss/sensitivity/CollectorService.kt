@@ -7,7 +7,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
@@ -17,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import net.sf.geographiclib.Geodesic
 import org.json.JSONArray
@@ -41,6 +46,41 @@ class CollectorService : Service() {
     private lateinit var handler: Handler
     private lateinit var journal: SQLiteJournal
     private lateinit var location: LocationManager
+    private lateinit var power: CollectionPower
+    private lateinit var lease: CollectionLease
+    private var lastPower: PowerSnapshot? = null
+    private var lastGnssCallback: Long? = null
+    private var lastRunContact: Long? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) = Unit
+        override fun onDisplayRemoved(id: Int) = Unit
+        override fun onDisplayChanged(id: Int) { if (!closed) auditPower("STATE_CHANGED") }
+    }
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!closed) auditPower(when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> "INTERACTIVE_ON"
+                Intent.ACTION_SCREEN_OFF -> "INTERACTIVE_OFF"
+                else -> "STATE_CHANGED"
+            })
+        }
+    }
+    private val supervise = object : Runnable {
+        override fun run() {
+            if (closed) return
+            try {
+                if (run != null || manual != null) {
+                    val fault = lease.tick() ?: if (manual != null || active != null) locationFault() else null
+                    if (fault != null) {
+                        if (run != null) endRun(fault) else stopManual(fault)
+                        refresh()
+                    }
+                }
+            } finally {
+                if (run != null || manual != null) handler.postDelayed(this, 1000)
+            }
+        }
+    }
     @Volatile private var server: ServerSocket? = null
     @Volatile private var client: Socket? = null
     @Volatile private var closed = false
@@ -76,6 +116,18 @@ class CollectorService : Service() {
         journal = SQLiteJournal(this)
         worker = HandlerThread("gnss-events").also { it.start() }
         handler = Handler(worker.looper)
+        power = CollectionPower(this)
+        lease = CollectionLease(power.cpuLock, SystemClock::elapsedRealtime)
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, handler)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(powerReceiver, filter, null, handler)
         running = true
         Thread(::serve, "gnss-loopback").start()
         handler.post { refresh() }
@@ -86,16 +138,13 @@ class CollectorService : Service() {
         if (intent?.action == "STOP_MANUAL") handler.post { stopManual(); refresh() }
         if (intent?.action == "STOP_RUN_LOCAL") handler.post {
             localStop = true
-            stopActive("USER_STOP")
-            prepared = null
-            run = null
+            endRun("USER_STOP")
             refresh()
         }
         if (intent?.action == "STOP") handler.post {
             stopManual()
             localStop = true
-            stopActive("USER_STOP")
-            prepared = null
+            endRun("USER_STOP")
             refresh()
         }
         return START_NOT_STICKY
@@ -106,20 +155,23 @@ class CollectorService : Service() {
     override fun onDestroy() {
         running = false
         closed = true
+        lease.stop()
+        uiSnapshot = CollectorDisplay()
+        unregisterReceiver(powerReceiver)
+        getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
         runCatching { server?.close() }
         runCatching { client?.close() }
         handler.post {
             stopManual("SERVICE_STOP")
-            stopActive("SERVICE_STOP")
+            endRun("SERVICE_STOP")
             journal.close()
-            uiSnapshot = uiSnapshot.copy(listening = false, connected = false, activeAttempt = null, preparedAttempt = null, manualActive = false)
         }
         worker.quitSafely()
         super.onDestroy()
     }
 
     private fun serve() {
-        val router = CommandRouter(journal, ::control)
+        val router = CommandRouter(journal, ::observeCommand, ::control)
         try {
             ServerSocket(18765, 1, InetAddress.getByName("127.0.0.1")).use { listening ->
                 server = listening
@@ -135,12 +187,14 @@ class CollectorService : Service() {
                             val input = socket.getInputStream().buffered()
                             val output = socket.getOutputStream().buffered()
                             while (!closed) {
-                                val line = input.readFrame { active == null && !closed } ?: break
+                                val line = input.readFrame { !closed } ?: break
                                 val task = FutureTask {
-                                    router.dispatch(line).also { refresh() }.toString()
+                                    if (closed || socket.isClosed) "" else router.dispatch(line).also { refresh() }.toString()
                                 }
                                 if (!handler.post(task)) break
-                                val response = task.get(4, TimeUnit.SECONDS)
+                                val response = try { task.get(4, TimeUnit.SECONDS) }
+                                catch (error: Exception) { task.cancel(false); throw error }
+                                if (response.isEmpty()) break
                                 output.write((response + "\n").toByteArray(Charsets.UTF_8))
                                 output.flush()
                             }
@@ -148,7 +202,7 @@ class CollectorService : Service() {
                     }
                     client = null
                     handler.post {
-                        stopActive("TRANSPORT_ERROR")
+                        endRun("TRANSPORT_ERROR")
                         refresh()
                     }
                 }
@@ -156,14 +210,14 @@ class CollectorService : Service() {
         } catch (error: Exception) {
             if (!closed) handler.post {
                 lastError = "TCP: ${error.message}"
-                stopActive("TRANSPORT_ERROR")
+                endRun("TRANSPORT_ERROR")
                 refresh()
             }
         }
     }
 
     private fun startManual() {
-        if (manual != null) return
+        if (closed || manual != null) return
         if (!ManualPolicy.canStart(ready(), active != null, prepared != null, run != null)) {
             lastError = "MANUAL_NOT_READY_OR_RUN_CONFIGURED"
             refresh()
@@ -175,11 +229,15 @@ class CollectorService : Service() {
             lastError = reason
             stopManual(reason)
             refresh()
-        }, { kind, body -> journal.appendManual(id, kind, body) })
+        }, { kind, body -> journal.appendManual(id, kind, body) }, { lastGnssCallback = it })
         manual = session
         manualId = id
         try {
+            lease.start(null)
+            scheduleSupervision()
+            lastGnssCallback = null
             journal.appendManual(id, "SESSION_START", JSONObject().put("device_id", deviceId))
+            auditPower("MANUAL_START")
             session.start()
         } catch (error: Exception) {
             stopManual("MANUAL_START_FAILED")
@@ -189,30 +247,89 @@ class CollectorService : Service() {
     }
 
     private fun stopManual(reason: String = "USER_STOP") {
-        manual?.stop()
+        val session = manual ?: return
+        auditPower("MANUAL_END", reason = reason)
         manual = null
         val id = manualId
         manualId = null
+        lease.stop()
+        if (!closed) uiSnapshot = uiSnapshot.copy(wakeLockHeld = false)
+        session.stop()
         if (id != null) runCatching {
             journal.appendManual(id, "SESSION_STOP", JSONObject().put("reason", reason))
         }.onFailure { lastError = "MANUAL_JOURNAL_ERROR: ${it.message}" }
     }
 
-    private fun ready(): Boolean =
-        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
-            location.isProviderEnabled(LocationManager.GPS_PROVIDER)
+    private fun locationFault(): String? = when {
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED -> "LOCATION_PERMISSION_LOST"
+        Build.VERSION.SDK_INT >= 28 && !location.isLocationEnabled -> "GPS_DISABLED"
+        !location.isProviderEnabled(LocationManager.GPS_PROVIDER) -> "GPS_DISABLED"
+        else -> null
+    }
+
+    private fun ready() = locationFault() == null
+
+    private fun scheduleSupervision() {
+        handler.removeCallbacks(supervise)
+        handler.postDelayed(supervise, 1000)
+    }
+
+    private fun observeCommand(command: JSONObject) {
+        if (run == null) return
+        val fault = lease.check()
+        if (fault != null) { endRun(fault); return }
+        if (command.getString("run_id") == run) {
+            lease.contact()
+            lastRunContact = SystemClock.elapsedRealtimeNanos()
+        }
+    }
+
+    private fun auditPower(stage: String, attempt: String? = active?.id, reason: String? = null): PowerSnapshot {
+        val state = power.snapshot()
+        if (stage == "STATE_CHANGED" && state == lastPower) return state
+        lastPower = state
+        val payload = state.json().put("power_event", stage).put("reason", reason ?: JSONObject.NULL)
+        val time = SystemClock.elapsedRealtimeNanos()
+        val task = run
+        runCatching {
+            if (task != null) journal.append(envelope("DEVICE_STATUS", task, attempt, payload, monotonicNs = time))
+            manualId?.let { journal.appendManual(it, "POWER_STATE", payload.put("elapsed_ns", time)) }
+        }.onFailure { lastError = "JOURNAL_ERROR: ${it.message}" }
+        return state
+    }
+
+    private fun endRun(reason: String) {
+        if (run == null) return
+        val stopping = active
+        lease.stop()
+        if (!closed) uiSnapshot = uiSnapshot.copy(wakeLockHeld = false)
+        if (reason != "RUN_STOPPED") lastError = reason
+        auditPower("RUN_END", reason = reason)
+        stopping?.complete("INVALID", reason)
+        run = null
+        prepared = null
+    }
 
     private fun status() = JSONObject()
         .put("ready", ready() && manual == null).put("active_run", run ?: JSONObject.NULL)
         .put("active_attempt", active?.id ?: JSONObject.NULL).put("local_stop", localStop)
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android_api", Build.VERSION.SDK_INT)
-        .put("android_version", Build.VERSION.RELEASE).put("app_version", "0.1.0").put("root", rootEvidence)
+        .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", rootEvidence)
         .put("device_id", deviceId).put("instance_id", instanceId)
         .put("wifi_connected", wifiConnected())
         .put("cellular_default_network", cellularDefaultNetwork())
         .put("last_error", lastError ?: JSONObject.NULL)
+        .put("screen_off_monitor", true)
+        .put("last_gnss_callback_elapsed_ns", lastGnssCallback ?: JSONObject.NULL)
+        .put("last_run_contact_elapsed_ns", lastRunContact ?: JSONObject.NULL)
+        .put("power_sample_elapsed_ns", SystemClock.elapsedRealtimeNanos())
+        .also { result ->
+            val state = auditPower("STATE_CHANGED").json()
+            state.keys().forEach { result.put(it, state.get(it)) }
+        }
 
     private fun refresh() {
+        if (closed) return
         manual?.let { session ->
             val fix = session.fix
             uiSnapshot = CollectorDisplay(
@@ -222,7 +339,8 @@ class CollectorService : Service() {
                 latitude = fix?.latitude, longitude = fix?.longitude, ttff = session.ttff,
                 usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
                 satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
-                liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount()
+                liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
+                wakeLockHeld = lease.held
             )
             return
         }
@@ -246,7 +364,7 @@ class CollectorService : Service() {
             liveErrorM = live.optDouble("horizontal_error_m").takeIf { it.isFinite() },
             liveAgeMs = live.optLong("age_ms", -1).takeIf { it >= 0 },
             liveFixCount = live.optLong("fix_count", 0), result = text("status"), reason = text("reason"),
-            lastError = lastError, recordCount = journal.count()
+            lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held
         )
     }
 
@@ -260,6 +378,10 @@ class CollectorService : Service() {
             "CONFIGURE_RUN" -> {
                 check(ready() && active == null && manual == null) { "GPS disabled, precise location denied, or attempt active" }
                 if (run != target) {
+                    check(run == null) { "Another run is already configured" }
+                    val duration = if (args.optBoolean("screen_off_monitor")) 15_000L else 600_000L
+                    lease.start(duration)
+                    scheduleSupervision()
                     started.clear()
                     latest = JSONObject()
                     live = JSONObject()
@@ -268,11 +390,12 @@ class CollectorService : Service() {
                 prepared = null
                 localStop = false
                 lastError = null
+                lastGnssCallback = null
+                lastRunContact = SystemClock.elapsedRealtimeNanos()
+                auditPower("RUN_START")
             }
             "STOP_RUN" -> if (run == target) {
-                stopActive("USER_STOP")
-                prepared = null
-                run = null
+                endRun(if (active == null) "RUN_STOPPED" else "USER_STOP")
             }
             else -> {
                 check(run == target) { "Run must be configured on this service instance" }
@@ -305,10 +428,11 @@ class CollectorService : Service() {
                         live = JSONObject()
                         active = attempt
                         try {
+                            lastGnssCallback = null
+                            auditPower("ATTEMPT_START", id)
                             attempt.start()
                         } catch (error: Exception) {
-                            active = null
-                            attempt.release()
+                            endRun("COLLECTOR_START_ERROR")
                             throw error
                         }
                     }
@@ -351,20 +475,21 @@ class CollectorService : Service() {
         private val timeout = Runnable {
             guard {
                 if (selection.fix == null) {
-                    if (ready() && receiverStarted) complete("FAIL", "TIMEOUT")
-                    else complete("INVALID", "GNSS_NOT_READY")
+                    val fault = locationFault()
+                    if (fault == null) complete("FAIL", "TIMEOUT") else endRun(fault)
                 }
             }
         }
         private val gnss = object : GnssStatus.Callback() {
             override fun onStarted() = guard { receiverStarted = true }
-            override fun onStopped() = guard { complete("INVALID", "GNSS_STOPPED") }
+            override fun onStopped() = guard { endRun("GNSS_STOPPED") }
             override fun onFirstFix(ttffMillis: Int) = guard {
                 publish("DEVICE_STATUS", JSONObject().put("android_ttff_ms", ttffMillis))
             }
             override fun onSatelliteStatusChanged(status: GnssStatus) = guard {
                 receiverStarted = true
                 val now = SystemClock.elapsedRealtimeNanos()
+                lastGnssCallback = now
                 val used = mutableSetOf<Pair<Int, Int>>()
                 val satellites = JSONArray()
                 for (i in 0 until status.satelliteCount) {
@@ -434,7 +559,9 @@ class CollectorService : Service() {
             publish("LOCATION_UPDATE", payload, now)
         }
 
-        override fun onProviderDisabled(provider: String) = guard { complete("INVALID", "GPS_DISABLED") }
+        override fun onProviderDisabled(provider: String) = guard {
+            if (provider == LocationManager.GPS_PROVIDER) endRun("GPS_DISABLED")
+        }
 
         override fun onProviderEnabled(provider: String) = Unit
 
@@ -453,11 +580,14 @@ class CollectorService : Service() {
         }
 
         fun complete(status: String, reason: String, satellite: SatelliteSnapshot? = null) {
+            val state = auditPower("ATTEMPT_END", id, reason)
             active = null
-            release()
             val fix = if (::selection.isInitialized) selection.fix else null
             val payload = (fix?.let(::metrics) ?: JSONObject())
                 .put("t0_monotonic_ns", t0).put("status", status).put("reason", reason)
+                .put("power_at_end", state.json())
+                .put("gnss_started_callback", receiverStarted)
+                .put("last_gnss_callback_elapsed_ns", lastGnssCallback ?: JSONObject.NULL)
                 .put("integrity", if (status == "INVALID") "INVALID" else "COMPLETE")
             if (satellite != null) payload.put("used_in_fix", satellite.count)
                 .put("satellite_elapsed_ns", satellite.receivedNs)
@@ -465,6 +595,7 @@ class CollectorService : Service() {
             if (status == "INVALID") lastError = reason
             runCatching { publish("ATTEMPT_RESULT", payload) }
                 .onFailure { lastError = "JOURNAL_ERROR: ${it.message}" }
+            release()
             refresh()
         }
 
@@ -473,7 +604,7 @@ class CollectorService : Service() {
             try {
                 block()
             } catch (error: Exception) {
-                complete("INVALID", "COLLECTOR_ERROR: ${error.message}")
+                endRun("COLLECTOR_ERROR: ${error.message}")
             }
         }
 

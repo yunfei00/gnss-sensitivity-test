@@ -1,98 +1,96 @@
-"""P5 stepped sensitivity scan using the P4 validated fixed-power contract.
-
-One shared calibration reference, a fresh 20-valid-attempt batch per level,
-and no fabricated measurement or readback. Each P4 batch performs its own
-preflight and safe shutdown; failures halt the sweep.
-"""
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from threading import Event
-import json
-from .core import START_DBM, DeviceError
-from .stage4_fixed import FixedPowerPlan, run_fixed_power, _persist
+"""Bounded power search: bracket first, then bisect on the configured resolution grid."""
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 
-@dataclass(frozen=True)
-class SweepPlan:
-    minimum_dbm: int
-    maximum_levels: int
-    reference_lat: float
-    reference_lon: float
-    scenario_id: str
-    calibration_ref: str
-    startup_mode: str = "HOT"
-    observation_s: float = 30.0
-
-    def __post_init__(self):
-        if type(self.minimum_dbm) is not int or self.minimum_dbm > START_DBM:
-            raise ValueError("最低功率必须是 <= -120 dBm 的整数")
-        if type(self.maximum_levels) is not int or not 1 <= self.maximum_levels <= 200:
-            raise ValueError("档数必须在 1 到 200 之间")
-        FixedPowerPlan(float(START_DBM), self.reference_lat, self.reference_lon,
-                       self.scenario_id, self.calibration_ref, self.startup_mode,
-                       self.observation_s)
+FORMAL_PRECISION_DB = 0.5
+FORMAL_INITIAL_STEP_DB = 2.0
 
 
-def run_sensitivity_sweep(plan, cmw, gss, phone, directory, stop=None, notify=None):
-    """Factory objects may be callables returning a new adapter per level.
+def non_monotonic(completed):
+    return any(weak < strong and a == "PASS" and b == "FAIL"
+               for weak, a in completed.items() for strong, b in completed.items())
 
-    Each level creates a separate immutable JSON file. Existing output is never
-    overwritten. This also permits post-crash inspection of all prior levels.
+
+def next_power(completed, current, minimum, maximum, maximum_levels,
+               precision=FORMAL_PRECISION_DB, origin=None):
+    """Only completed formal levels establish the boundary; never interpolate a PASS.
+
+    Expand geometrically from a single-sided result; bisect a bracket on a
+    decimal grid anchored to the starting power. Off-grid configured endpoints
+    may be tested exactly when clipping, but the search never leaves bounds.
     """
-    stop = stop if stop is not None else Event()
-    notify = notify or (lambda *_: None)
-    directory = Path(directory)
-    summary_path = directory / "sweep.json"
-    if summary_path.exists() or directory.exists() and any(directory.iterdir()):
-        raise FileExistsError("测试目录非空，禁止覆盖或混用历史数据")
-    directory.mkdir(parents=True, exist_ok=True)
-    summary = {"phase": "P5", "mode": "REAL_HARDWARE", "status": "RUNNING",
-               "started_utc": datetime.now(timezone.utc).isoformat(),
-               "plan": vars(plan).copy(), "levels": [], "threshold_dbm": None}
-    _persist(summary_path, summary)
-    try:
-        for index in range(plan.maximum_levels):
-            power = START_DBM - index
-            if power < plan.minimum_dbm:
-                break
-            if stop.is_set():
-                summary["status"] = "STOPPED"
-                summary["reason"] = "USER_STOP"
-                break
-            notify("LEVEL_START", {"power_dbm": power, "index": index})
-            level = FixedPowerPlan(float(power), plan.reference_lat, plan.reference_lon,
-                                   plan.scenario_id, plan.calibration_ref,
-                                   plan.startup_mode, plan.observation_s)
-            devices = tuple(device() if callable(device) else device for device in (cmw, gss, phone))
-            result = run_fixed_power(level, *devices, directory / f"level_{power}.json",
-                                     stop=stop, notify=notify)
-            summary["levels"].append({"power_dbm": power, "status": result["status"],
-                                      "verdict": result.get("verdict"),
-                                      "valid": result["valid"], "passed": result["passed"],
-                                      "file": f"level_{power}.json"})
-            _persist(summary_path, summary)
-            notify("LEVEL_DONE", summary["levels"][-1])
-            if result["status"] != "FINISHED":
-                summary["status"] = result["status"]
-                summary["reason"] = result.get("reason", "DEVICE_ERROR")
-                break
-            if result["verdict"] == "FAIL":
-                summary["status"] = "FINISHED"
-                summary["reason"] = "NOT_PASSED_AT_START" if index == 0 else "LEVEL_FAILED"
-                break
-            summary["threshold_dbm"] = power
-        else:
-            summary["status"] = "FINISHED"
-            summary["reason"] = "MAX_LEVELS_REACHED"
-        if summary["status"] == "RUNNING":
-            summary["status"] = "FINISHED"
-            summary["reason"] = "MIN_POWER_REACHED"
-    except Exception as exc:
-        summary["status"] = "PAUSED"
-        summary["reason"] = str(exc)
-    finally:
-        summary["finished_utc"] = datetime.now(timezone.utc).isoformat()
-        _persist(summary_path, summary)
-        notify("SWEEP_DONE", summary)
-    return summary
+    if non_monotonic(completed):
+        return None, "NON_MONOTONIC"
+    d = lambda value: Decimal(str(value))
+    quantum = d(precision)
+    if not quantum.is_finite() or quantum <= 0:
+        raise ValueError("搜索精度必须为正有限值")
+    anchor = d(next(iter(completed), current) if origin is None else origin)
+    lo, hi, cur = map(d, (minimum, maximum, current))
+    passed, failed = quick_bracket(completed)
+    if passed is not None and failed is not None and d(passed) - d(failed) <= quantum:
+        return None, "ADJACENT_BOUNDARY"
+    if len(completed) >= maximum_levels:
+        return None, "MAX_LEVELS_REACHED"
+    if passed is None or failed is None:
+        # 2, 4, 8, ... dB (rounded up to a whole resolution increment).
+        initial = max(quantum, (d(FORMAL_INITIAL_STEP_DB) / quantum).to_integral_value(rounding=ROUND_CEILING) * quantum)
+        step = initial * (2 ** max(0, len(completed) - 1))
+        candidate = min(hi, cur + step) if passed is None else max(lo, cur - step)
+    else:
+        weak, strong = d(failed), d(passed)
+        first = ((weak - anchor) / quantum).to_integral_value(rounding=ROUND_FLOOR) + 1
+        last = ((strong - anchor) / quantum).to_integral_value(rounding=ROUND_CEILING) - 1
+        midpoint = ((weak + strong) / 2 - anchor) / quantum
+        index = min(last, max(first, midpoint.to_integral_value(rounding=ROUND_HALF_UP)))
+        candidate = anchor + index * quantum
+        if not weak < candidate < strong:
+            raise ValueError("无法在通过/失败区间内生成新的搜索档位")
+    value = float(candidate)
+    if not lo <= candidate <= hi or value == current or value in completed:
+        return None, "POWER_BOUND_REACHED"
+    return value, None
+
+
+QUICK_PRECISION_DB = 0.5
+
+
+def quick_bracket(completed):
+    """Weakest PASS and strongest FAIL, assuming a monotonic boundary."""
+    passed = min((p for p, v in completed.items() if v == "PASS"), default=None)
+    failed = max((p for p, v in completed.items() if v == "FAIL"), default=None)
+    return passed, failed
+
+
+def next_quick_power(completed, current, minimum, maximum, initial_step, maximum_levels):
+    """Bracket first, then refine with 5/2/1/0.5 dB steps to <=0.5 dB."""
+    passed, failed = quick_bracket(completed)
+    if non_monotonic(completed):
+        return None, "NON_MONOTONIC", None
+    if passed is not None and failed is not None:
+        width = round(passed - failed, 8)
+        if 0 < width <= QUICK_PRECISION_DB:
+            return None, "QUICK_BOUNDARY", None
+    if len(completed) >= maximum_levels:
+        return None, "MAX_LEVELS_REACHED", None
+    if passed is None:
+        candidate = min(maximum, round(current + initial_step, 8))
+        step = initial_step
+        reason = "QUICK_NO_PASS"
+    elif failed is None:
+        candidate = max(minimum, round(current - initial_step, 8))
+        step = initial_step
+        reason = "MIN_POWER_REACHED"
+    else:
+        # A step no larger than half the bracket shrinks it efficiently.
+        # If the bracket is between 0.5 and 1 dB, 0.5 remains strictly inside.
+        step = next((s for s in (5, 2, 1, 0.5) if s <= width / 2), 0.5)
+        candidate = round(passed - step, 8)
+        reason = "NON_MONOTONIC"
+        if not failed < candidate < passed:
+            return None, reason, None
+    if candidate == current or candidate in completed:
+        return None, reason, None
+    if not minimum <= candidate <= maximum:
+        return None, "POWER_BOUND_REACHED", None
+    return candidate, None, step

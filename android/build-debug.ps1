@@ -9,14 +9,14 @@ if (-not $gradleCommand) {
     throw 'Gradle not found. Add Gradle 8.9 to PATH or pass -Gradle C:\path\to\gradle.bat.'
 }
 
-& $gradleCommand.Source -p $PSScriptRoot --no-daemon testDebugUnitTest lintDebug assembleDebug
+& $gradleCommand.Source -p $PSScriptRoot --no-daemon testDebugUnitTest lintDebug assembleDebug versionedDebugApk
 if ($LASTEXITCODE -ne 0) {
     throw "Android build failed with exit code $LASTEXITCODE."
 }
 
-$apk = Join-Path $PSScriptRoot 'app\build\outputs\apk\debug\app-debug.apk'
-if (-not (Test-Path -LiteralPath $apk -PathType Leaf)) {
-    throw "Expected debug APK was not generated: $apk"
+$apk = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app\build\outputs\versioned-apk') -Filter '*.apk' -File
+if (-not $apk) {
+    throw 'Expected versioned debug APK was not generated.'
 }
 
-Write-Output "Debug APK: $apk"
+Write-Output "Debug APK: $($apk.FullName)"

@@ -50,6 +50,7 @@ class AdbTransport(PhoneTransport):
         try:
             self._port = int(self._run_adb("forward", "tcp:0", "tcp:18765"))
             self._socket = socket.create_connection(("127.0.0.1", self._port), timeout=2)
+            self._socket.settimeout(5)  # Android bounds command dispatch at four seconds.
             self._reader = self._socket.makefile("rb")
             self.check_connection()
         except (OSError, ValueError, LinkError) as exc:

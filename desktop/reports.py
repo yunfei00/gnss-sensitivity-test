@@ -37,7 +37,7 @@ def snapshot(store, run_id):
         "audit_path": store.path.name,
         "limitations": [
             "合成设备与定位，仅用于流程验证。" if mock else "仪器证据为现场人工记录。",
-            "SimREPLAYplus 与 CMW500 远控接口待按现场版本验证。",
+            "SimREPLAYplus 控制能力按现场版本验证。",
             "使用配置所述功率定义和参考平面。正式阈值需评估 USB 对 GNSS 的影响。",
             "Android 卫星关联与启动状态须经目标机型现场验证。",
         ],
@@ -78,7 +78,7 @@ def _html(report):
         ("场景", config["scenario_id"]), ("启动模式", config["startup_mode"]),
         ("校准引用", config["calibration_ref"]), ("功率定义", config["power_definition"]),
         ("手机", evidence.get("phone", {}).get("model")),
-        ("LTE 小区", evidence.get("lte", {}).get("cell")),
+
     )
     overview = "".join(f"<div><dt>{name}</dt><dd>{escape(str(value or '—'))}</dd></div>" for name, value in fields)
     return f"""<!doctype html>

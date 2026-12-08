@@ -1,78 +1,7 @@
-"""Regression coverage for P4/P5 GUI startup and observation settings."""
-import csv
 import json
-
 import pytest
-
 from desktop.core import DeviceError
-from desktop.stage45_gui import build_plan
 from desktop.stage45_phone import UsbGnssAdapter
-from desktop.stage45_reports import export_stage45
-from desktop.stage4_fixed import run_fixed_power
-from desktop.stage5_sweep import run_sensitivity_sweep
-from test_stage4_fixed import Gss, Phone
-
-
-def values(**overrides):
-    return dict(lat="0", lon="0", scenario="real-scenario",
-                calibration="calibration-2026", min_power="-121", levels="2",
-                startup_mode="COLD", observation_s="45.5", **overrides)
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-def test_build_plan_propagates_settings(mode):
-    plan = build_plan(mode, values())
-    assert plan.startup_mode == "COLD"
-    assert plan.observation_s == 45.5
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-@pytest.mark.parametrize("key,value", [("startup_mode", "UNKNOWN"),
-                                       ("observation_s", "20"),
-                                       ("observation_s", "301"),
-                                       ("observation_s", "nan")])
-def test_build_plan_rejects_invalid_values(mode, key, value):
-    with pytest.raises(ValueError):
-        build_plan(mode, {**values(), key: value})
-
-
-class RecordingPhone(Phone):
-    def prepare(self, mode):
-        assert mode == "COLD"
-
-    def attempt(self, reference, observation_s):
-        assert observation_s == 45.5
-        return super().attempt(reference, observation_s)
-
-
-class SweepGss(Gss):
-    def set_power_dbm(self, value):
-        assert value in (-120, -121)
-
-
-@pytest.mark.parametrize("mode", ["P4", "P5"])
-def test_parameters_reach_all_attempts_and_reports(tmp_path, mode):
-    plan = build_plan(mode, values())
-    if mode == "P4":
-        result = run_fixed_power(plan, None, Gss(), RecordingPhone(),
-                                 tmp_path / "fixed.json")
-        records = [result]
-    else:
-        result = run_sensitivity_sweep(plan, None, SweepGss, RecordingPhone, tmp_path)
-        records = [json.loads((tmp_path / item["file"]).read_text(encoding="utf-8"))
-                   for item in result["levels"]]
-        assert len(records) == 2
-    assert result["status"] == "FINISHED"
-    assert all(r["valid"] == 20 and r["passed"] == 20 for r in records)
-    assert all(r["plan"]["startup_mode"] == "COLD" and
-               r["plan"]["observation_s"] == 45.5 for r in records)
-    _, csv_path = export_stage45(tmp_path)
-    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 20 * len(records)
-    assert all(r["startup_mode"] == "COLD" and r["observation_s"] == "45.5"
-               for r in rows)
-
 
 class WirePhone:
     def __init__(self):
@@ -111,11 +40,11 @@ def test_usb_sends_selected_mode_and_observation(tmp_path, mode):
     assert commands["START_ATTEMPT"]["observation_s"] == 45.5
 
 
-def test_usb_rejects_cold_without_evidence(tmp_path):
+def test_usb_rejects_cold_without_cellular_network(tmp_path):
     adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None,
                              startup_mode="COLD")
     adapter.phone = WirePhone()
-    with pytest.raises(DeviceError, match="蜂窝数据"):
+    with pytest.raises(DeviceError, match="网络状态字段缺失"):
         adapter.prepare("COLD")
 
 
@@ -167,6 +96,8 @@ def test_assisted_cold_preparation_order_and_evidence(tmp_path, mode, monkeypatc
         assert evidence["procedure"] == "AUTO_" + mode
         assert evidence["aid_deletion"] == "REQUEST_SENT_HAL_UNVERIFIED"
         assert evidence["aid_download"] == "NOT_VERIFIED"
+        assert evidence["cold_reset_verification"] == "NOT_VERIFIED"
+        assert "field_cold_evidence" not in evidence
 
 
 def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
@@ -184,4 +115,49 @@ def test_cancellation_restores_location_before_start(tmp_path, monkeypatch):
         adapter._auto_cold("AGPS", "attempt", {"cellular_default_network": True, "wifi_connected": False})
     assert actions == [(0, False), (3, True)]
     assert adapter.restore_location is False
+    assert adapter.prepared is None
+
+
+@pytest.mark.parametrize("network,cause", [
+    ({"cellular_default_network": False, "wifi_connected": False}, "蜂窝数据不是默认网络"),
+    ({"cellular_default_network": False, "wifi_connected": True}, "默认网络为 Wi-Fi"),
+    ({"wifi_connected": False}, "网络状态字段缺失"),
+    ({"cellular_default_network": True, "wifi_connected": "false"}, "网络状态字段缺失"),
+])
+def test_network_diagnostics_keeps_strict_gate(tmp_path, network, cause):
+    logs = []
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, log=logs.append)
+    with pytest.raises(DeviceError, match=cause) as exc:
+        adapter._require_cellular({**network, "app_version": "0.1.0"}, "辅助准备后")
+    assert "辅助准备后" in str(exc.value)
+    assert "cellular_default_network" in str(exc.value)
+    assert "wifi_connected" in str(exc.value)
+    assert "0.1.0" in str(exc.value)
+    assert logs
+    adapter._require_cellular({"cellular_default_network": True, "wifi_connected": False}, "辅助准备后")
+
+
+def test_failed_network_after_preparation_is_audited(tmp_path, monkeypatch):
+    logs = []
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, log=logs.append,
+                             startup_mode="COLD")
+    good = {"cellular_default_network": True, "wifi_connected": False, "app_version": "0.1.0"}
+    bad = {**good, "cellular_default_network": False}
+    from desktop import stage45_phone
+    clock = [0.0]
+    statuses = iter([good, bad])
+    monkeypatch.setattr(stage45_phone, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses, bad))
+    monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: str(mode))
+    monkeypatch.setattr(adapter, "_shell", lambda *args: "")
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    with pytest.raises(DeviceError, match="辅助准备后.*蜂窝数据不是默认网络.*网络恢复等待已达 30 秒"):
+        adapter._auto_cold("COLD", "attempt", good)
+    audit = json.loads(next(line.split(": ", 1)[1] for line in logs if line.startswith("启动准备审计: ")))
+    assert audit["network_before"]["cellular_default_network"] is True
+    assert audit["network_after"]["cellular_default_network"] is False
+    recovery = audit["network_recovery"][-1]
+    assert recovery["stage"] == "辅助准备后"
+    assert recovery["elapsed_s"] == 30.0 and len(recovery["checks"]) == 16
+    assert not recovery["recovered"]
     assert adapter.prepared is None
