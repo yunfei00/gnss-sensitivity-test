@@ -5,12 +5,15 @@ from desktop.stage5_sweep import next_power
 from test_stage4_fixed import Gss, Phone, plan
 
 
-@pytest.mark.parametrize("start, expected", [(-120, [-120, -121, -122]), (-124, [-124, -123, -122, -121])])
+@pytest.mark.parametrize("start, expected", [(-120, [-120, -122, -121, -121.5]),
+                                            (-124, [-124, -122, -118, -120, -121, -121.5])])
 def test_search_two_directions(tmp_path, start, expected):
     gss = Gss()
     result = run_task(plan(mode="search", power_dbm=start), gss, Phone(gss=gss, passing_through=-121), tmp_path)
     assert result["confirmed_threshold_dbm"] == -121
     assert result["reason"] == "ADJACENT_BOUNDARY"
+    assert result["search_bracket_width_db"] == 0.5
+    assert result["search_fail_dbm"] == -121.5
     assert [item["power_dbm"] for item in result["levels"]] == expected
     assert all(item["valid"] == 20 for item in result["levels"])
 
@@ -26,8 +29,9 @@ def test_search_limit_does_not_invent_boundary(tmp_path, bounds, reason):
 
 def test_completed_results_reused_and_contradiction_reported():
     assert next_power({-122:"FAIL", -123:"PASS"}, -123, -130, -110, 20) == (None, "NON_MONOTONIC")
-    assert next_power({-121:"FAIL", -122:"FAIL"}, -122, -130, -110, 20) == (-120, None)
-    assert next_power({-121:"PASS", -122:"FAIL"}, -121, -130, -110, 20) == (None, "ADJACENT_BOUNDARY")
+    assert next_power({-124:"FAIL", -122:"FAIL"}, -122, -130, -110, 20) == (-118, None)
+    assert next_power({-121:"PASS", -122:"FAIL"}, -121, -130, -110, 20) == (-121.5, None)
+    assert next_power({-121:"PASS", -121.5:"FAIL"}, -121.5, -130, -110, 20) == (None, "ADJACENT_BOUNDARY")
 
 
 def test_result_directory_not_overwritten(tmp_path):
@@ -36,3 +40,37 @@ def test_result_directory_not_overwritten(tmp_path):
     with pytest.raises(FileExistsError):
         run_task(plan(mode="search"), Gss(), Phone(), tmp_path)
     assert evidence.read_text() == "retain"
+
+
+@pytest.mark.parametrize("precision", [0.25, 0.5, 1.0, 0.3])
+@pytest.mark.parametrize("start", [-120.5, -135.25])
+def test_formal_bisection_fractional_powers(tmp_path, precision, start):
+    threshold = -129.31
+    gss = Gss()
+    phone = Phone(gss=gss, passing_through=threshold)
+    result = run_task(plan(mode="search", power_dbm=start, search_precision_db=precision),
+                      gss, phone, tmp_path)
+    assert result["status"] == "FINISHED" and result["reason"] == "ADJACENT_BOUNDARY"
+    assert result["search_fail_dbm"] < threshold <= result["confirmed_threshold_dbm"]
+    assert 0 < result["search_bracket_width_db"] <= precision
+    powers = [level["power_dbm"] for level in result["levels"]]
+    assert len(powers) <= 12 and len(powers) == len(set(powers))
+    assert all(-140 <= value <= -110 for value in powers)
+    assert all(level["valid"] == 20 for level in result["levels"])
+    assert phone.calls == 20 * len(powers)
+
+
+def test_formal_search_off_grid_bounds_and_invalid_precision():
+    for value in (0, -0.5, float("nan"), 31, 0.00001):
+        with pytest.raises(ValueError):
+            plan(mode="search", search_precision_db=value)
+    completed = {-120: "PASS", -121.1: "FAIL"}
+    candidate, reason = next_power(completed, -121.1, -121.1, -110, 25, .5, -120)
+    assert -121.1 < candidate < -120 and reason is None
+
+
+def test_formal_no_pass_never_confirms(tmp_path):
+    gss = Gss()
+    result = run_task(plan(mode="search"), gss, Phone(gss=gss, passing_through=-100), tmp_path)
+    assert result["reason"] == "POWER_BOUND_REACHED"
+    assert result["confirmed_threshold_dbm"] is None

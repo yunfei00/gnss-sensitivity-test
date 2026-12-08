@@ -106,7 +106,7 @@ def render_stage45_html(task, *, preview=False):
 
     def attempt_row(row):
         display, lock, battery, charging = screen_columns(row)
-        values = (shown(row.get("number")), shown(row.get("power_dbm"), 1),
+        values = (shown(row.get("number")), shown(row.get("power_dbm")),
                   shown(row.get("elapsed_s"), 1), shown(row.get("ttff_s"), 3),
                   shown(row.get("horizontal_error_m"), 2),
                   f"{shown(row.get('visible_satellites'))}/{shown(row.get('used_in_fix'))}",
@@ -134,6 +134,10 @@ def render_stage45_html(task, *, preview=False):
         width = task.get("quick_bracket_width_db")
         label = "快速临界区间已找到" if task.get("quick_boundary_found") else "快速临界区间未确认"
         threshold_text = f"正式未确认；{label}：通过档 {candidate if candidate is not None else '—'} dBm，失败档 {failed if failed is not None else '—'} dBm，区间 {width if width is not None else '—'} dB"
+    if task["mode"] == "search" and "search_precision_db" in task.get("plan", {}):
+        passed, failed, width = (task.get(key) for key in ("search_pass_dbm", "search_fail_dbm", "search_bracket_width_db"))
+        sample_info += f"；搜索精度 {task['plan']['search_precision_db']:g} dB"
+        threshold_text += f"；已测通过档 {shown(passed)} dBm，失败档 {shown(failed)} dBm，区间 {shown(width)} dB"
     qualification = ("<p>底层 GNSS HAL 冷启动清理效果及实际辅助数据注入尚未实机核验；"
                      "以下 PASS/FAIL 仅为测量指标判定，不代表正式冷启动条件已验收。</p>"
                      if task.get("environment", {}).get("cold_reset_verification") == "NOT_VERIFIED" else "")

@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("results/mock"))
     parser.add_argument("--min-power", type=int, default=-122)
     parser.add_argument("--max-levels", type=int, default=3)
+    parser.add_argument("--search-precision", type=float, default=0.5, help="正式搜索区间精度 (dB)")
     parser.add_argument("--fault", action="append", choices=FAULTS, default=[])
     args = parser.parse_args()
     if args.workflow_mock:
@@ -28,7 +29,8 @@ def main():
 
         plan = TestPlan(args.start_power, 0, 0, "Mock static", "Mock calibration",
                         mode=args.workflow_mock, minimum_dbm=args.min_power,
-                        maximum_levels=args.max_levels, quick_count=args.quick_count, settle_s=0, mock=True)
+                        maximum_levels=args.max_levels, quick_count=args.quick_count, settle_s=0, mock=True,
+                        search_precision_db=args.search_precision)
         stop = TaskStop(Event(), plan.task_timeout_s)
         result = run_task(plan, *WorkflowMock.build(stop, plan.power_dbm), args.output, stop)
         report, _ = export_stage45(args.output)

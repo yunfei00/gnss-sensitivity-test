@@ -10,7 +10,7 @@ import math
 
 from . import __version__
 from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserStop, evaluate
-from .stage5_sweep import next_power, next_quick_power, quick_bracket
+from .stage5_sweep import next_power, next_quick_power, quick_bracket, FORMAL_PRECISION_DB
 
 
 @dataclass(frozen=True)
@@ -22,8 +22,8 @@ class TestPlan:
     scenario_id: str
     calibration_ref: str
     mode: str = "fixed"
-    minimum_dbm: int = -140
-    maximum_dbm: int = -110
+    minimum_dbm: float = -140
+    maximum_dbm: float = -110
     maximum_levels: int = 25
     quick_count: int = 1
     observation_s: float = 30
@@ -36,6 +36,7 @@ class TestPlan:
     quick_step_db: float = 1.0
     quick_minimum_dbm: float = -140.0
     quick_maximum_dbm: float = -110.0
+    search_precision_db: float = FORMAL_PRECISION_DB
 
     def __post_init__(self):
         numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
@@ -51,8 +52,12 @@ class TestPlan:
                     or not 1 <= self.maximum_levels <= 200):
                 raise ValueError("快速下探步长、功率下限或档数无效")
         if self.mode == "search":
-            if not float(self.power_dbm).is_integer() or not self.minimum_dbm <= self.power_dbm <= self.maximum_dbm:
-                raise ValueError("自动搜索须从范围内的整数 dBm 开始")
+            if (not all(math.isfinite(v) and round(v, 4) == v for v in
+                        (self.power_dbm, self.minimum_dbm, self.maximum_dbm, self.search_precision_db))
+                    or not self.minimum_dbm <= self.power_dbm <= self.maximum_dbm):
+                raise ValueError("自动搜索功率须为范围内的有限值，最多四位小数")
+            if not 0.0001 <= self.search_precision_db <= self.maximum_dbm - self.minimum_dbm:
+                raise ValueError("搜索精度须为正数且不超过搜索范围（最小 0.0001 dB）")
             if not 1 <= self.maximum_levels <= 200:
                 raise ValueError("最大搜索档数须在 1 到 200 之间")
         if not 1 <= self.consecutive_invalid <= self.maximum_invalid or not 1 <= self.task_timeout_s or not 0 <= self.settle_s <= 300:
@@ -258,8 +263,17 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             if plan.mode != "search":
                 record["reason"] = "QUICK_COMPLETE" if plan.mode == "quick" else "FIXED_COMPLETE"
                 break
-            power, reason = next_power(completed, power, plan.minimum_dbm, plan.maximum_dbm, plan.maximum_levels)
-            record["reason"] = reason
+            passed, failed = quick_bracket(completed)
+            candidate, reason = next_power(completed, power, plan.minimum_dbm, plan.maximum_dbm,
+                                           plan.maximum_levels, plan.search_precision_db, plan.power_dbm)
+            width = round(passed - failed, 8) if passed is not None and failed is not None else None
+            record.update(search_pass_dbm=passed, search_fail_dbm=failed, search_bracket_width_db=width, reason=reason)
+            _persist(path, record)
+            notify("SEARCH_LEVEL", {"power_dbm": power, "verdict": level["verdict"],
+                                    "pass_dbm": passed, "fail_dbm": failed, "width_db": width,
+                                    "precision_db": plan.search_precision_db, "next_power_dbm": candidate})
+            stop.check()
+            power = candidate
         passes = [power for power, verdict in completed.items() if verdict == "PASS"]
         record["weakest_tested_pass_dbm"] = min(passes, default=None)
         if record.get("reason") == "ADJACENT_BOUNDARY":

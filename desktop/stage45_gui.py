@@ -42,7 +42,7 @@ QUICK = {"target": ("起始/目标功率 (dBm)", "-120"),
          "quick_min": ("下探下限 (dBm，留空自动)", "")}
 START = {"start": ("起始功率 (dBm)", "-120")}
 SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
-          "levels": ("最大档数", "25")}
+          "levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
 ADV = {
     "measured": ("参考实测功率 (dBm)", ""), "reference": ("对应参考值 (dB)", ""),
     "low": ("校准下限 (dBm)", ""), "high": ("校准上限 (dBm)", ""),
@@ -61,8 +61,9 @@ def build_plan(mode, v, mock=False):
                     float(v["lat"] or ("0" if mock else "")), float(v["lon"] or ("0" if mock else "")),
                     v["scenario"] or ("Mock static" if mock else ""),
                     v["calibration"] or ("Mock calibration" if mock else ""), mode=mode, mock=mock,
-                    minimum_dbm=int(v["min"]) if mode == "search" else -140,
-                    maximum_dbm=int(v["max"]) if mode == "search" else -110,
+                    minimum_dbm=float(v["min"]) if mode == "search" else -140,
+                    maximum_dbm=float(v["max"]) if mode == "search" else -110,
+                    search_precision_db=float(v.get("search_precision", "0.5")) if mode == "search" else 0.5,
                     maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
                     quick_sweep=bool(mode == "quick" and v.get("quick_sweep")),
                     quick_step_db=float(v.get("step", 1)),
@@ -436,8 +437,9 @@ class Stage45Page(QWidget):
         self.search_settings = QWidget()
         search = QHBoxLayout(self.search_settings)
         search.setContentsMargins(0, 0, 0, 0)
-        search.addWidget(label("步长 1 dB"))
-        self.inline_fields(search, SEARCH, ("下限 (dBm)", "上限 (dBm)", "最大档数"))
+        search.setSpacing(10)
+        self.inline_fields(search, SEARCH, ("下限 (dBm)", "上限 (dBm)", "最大档数", "精度 (dB)"))
+        self.fields["search_precision"].setToolTip("正式搜索最终通过/失败区间的最大宽度；先扩展边界，再按精度二分，不是固定步长")
         search.addStretch(1)
         f.addWidget(self.search_settings)
         self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
@@ -841,8 +843,8 @@ class Stage45Page(QWidget):
                         if action != "read":
                             calibration.to_reference_db(float(v["start" if action in ("fixed", "search") else "target"]))
                         if action == "search":
-                            calibration.to_reference_db(int(v["min"]))
-                            calibration.to_reference_db(int(v["max"]))
+                            calibration.to_reference_db(float(v["min"]))
+                            calibration.to_reference_db(float(v["max"]))
                     except (ValueError, DeviceError) as exc:
                         raise DeviceError("高级参数：功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
@@ -1027,6 +1029,15 @@ class Stage45Page(QWidget):
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
             self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
+        elif kind == "SEARCH_LEVEL":
+            text = (f"正式搜索 · 通过档 {quantity(data['pass_dbm'], 'dBm')} · "
+                    f"失败档 {quantity(data['fail_dbm'], 'dBm')}")
+            if data["width_db"] is not None:
+                text += f" · 区间 {data['width_db']:g} dB / 目标 {data['precision_db']:g} dB"
+            if data["next_power_dbm"] is not None:
+                text += f" · 下一档 {data['next_power_dbm']:g} dBm"
+            self.set_action_status(text)
+            self.add_log("INFO", text)
         elif kind == "QUICK_LEVEL":
             self.quick_candidate = data["candidate_dbm"]
             width = data.get("width_db")
@@ -1058,7 +1069,7 @@ class Stage45Page(QWidget):
                 elif key == "cn0":
                     value = cn0_display(data.get("raw"))
                 else:
-                    value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2, "elapsed_s": 1}.get(key))
+                    value = quantity(raw, digits={"ttff_s": 3, "horizontal_error_m": 2, "elapsed_s": 1}.get(key))
                 item = QTableWidgetItem(value)
                 item.setToolTip(cn0_display(data.get("raw"), detailed=True) if key == "cn0"
                                 else value if key == "reason" else quantity(raw))

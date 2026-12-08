@@ -22,6 +22,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
     settings.setValue("ephemeris_path", "")
     settings.setValue("folder", str(tmp_path / "output"))
     settings.setValue("report_roots", [])
+    settings.setValue("search_precision", "0.5")
     settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
@@ -57,6 +58,10 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         page.test_tabs.setCurrentIndex(1)
         page.mode.setCurrentIndex(1)
         assert page.search_settings.isVisible()
+        assert page.fields["search_precision"].text() == "0.5"
+        page.fields["search_precision"].setText("0.25")
+        page.fields["search_precision"].editingFinished.emit()
+        assert page.settings.value("search_precision") == "0.25"
         page.mode.setCurrentIndex(0)
         page.test_tabs.setCurrentIndex(0)
         app.processEvents()
