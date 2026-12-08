@@ -349,7 +349,7 @@ class Stage45Page(QWidget):
         content.addLayout(time_controls)
         self.environment_toggle = self.toggle(body, "测试环境", panel)
         body.addWidget(panel)
-        self.environment_toggle.setChecked(True)
+        self.environment_toggle.setChecked(not bool(self.fields["host"].text() and self.fields["ephemeris_path"].text()))
 
         lane = QHBoxLayout()
         quick, q = card("快速测试")
@@ -427,6 +427,10 @@ class Stage45Page(QWidget):
         self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
         self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
         body.addWidget(self.advanced)
+        body.removeWidget(self.advanced_toggle)
+        body.removeWidget(self.advanced)
+        body.insertWidget(2, self.advanced_toggle)
+        body.insertWidget(3, self.advanced)
 
         body.addStretch(1)
         result, r = card("实时试验结果")
@@ -476,10 +480,10 @@ class Stage45Page(QWidget):
         self.log_view.setMinimumHeight(150)
         log_layout.addWidget(self.log_filter)
         log_layout.addWidget(self.log_view)
-        self.toggle(rep, "显示日志", logs)
+        self.toggle(files, "显示日志", logs)
         rep.addWidget(logs)
         r.addWidget(reports)
-        self.environment_status.setWordWrap(False)
+        self.environment_status.setWordWrap(True)
         self.environment_status.setToolTip(self.environment_status.text())
         self.environment_toggle.toggled.connect(lambda _: self.update_environment_header())
         self.update_environment_header()
@@ -593,6 +597,7 @@ class Stage45Page(QWidget):
         detail = self.environment_status.text()
         summary = detail.split(" · ", 1)[0]
         self.environment_toggle.setText(("▾" if self.environment_toggle.isChecked() else "▸") + " 测试环境 · " + summary)
+        self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)))
 
     def invalidate_confirmation(self, *_):
@@ -635,7 +640,7 @@ class Stage45Page(QWidget):
     def reject_start(self, message):
         detail = "未启动： " + str(message)
         self.set_action_status(detail)
-        if not self.established or not self.confirmed.isChecked():
+        if not self.window.mock_mode and (not self.established or not self.confirmed.isChecked()):
             self.environment_toggle.setChecked(True)
         self.add_log("ERROR", detail)
         if not self.worker:
