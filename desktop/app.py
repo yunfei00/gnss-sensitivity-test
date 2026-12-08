@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from PySide6.QtCore import QSignalBlocker, QThread, QUrl, Signal, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout,
-                               QInputDialog, QMainWindow, QPushButton, QSplitter, QTabWidget, QTableWidgetItem, QTextBrowser,
+                               QInputDialog, QMainWindow, QPushButton, QSplitter, QTabWidget, QTableWidgetItem, QTextBrowser, QSizePolicy,
                                QHeaderView,
                                QVBoxLayout, QWidget)
 
@@ -82,7 +82,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(880, 440)
         work_area = self.screen().availableGeometry()
         self.resize(min(1240, work_area.width() - 32), min(820, work_area.height() - 56))
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(STYLE + 'QTabBar::tab { padding: 5px 12px; } QFrame#topbar QLabel#modeBadge { padding: 3px 8px; }' )
 
         container = QWidget()
         container.setObjectName("workspace")
@@ -93,21 +93,20 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("topbar")
         bar = QHBoxLayout(header)
-        bar.setContentsMargins(24, 16, 24, 16)
-        title = QVBoxLayout()
-        title.setSpacing(3)
-        title.addWidget(label("GNSS 灵敏度测试", "title"))
-        self.state = label("待开始", "muted", wrap=True)
-        title.addWidget(self.state)
-        bar.addLayout(title, 1)
+        bar.setContentsMargins(10, 5, 10, 5)
+        title = label(f"GNSS 灵敏度测试 · v{__version__}", "heading")
+        bar.addWidget(title)
+        self.state = label("待开始", "muted")
+        self.state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        bar.addWidget(self.state, 1)
         self.banner = label("")
         self.banner.setObjectName("modeBadge")
         bar.addWidget(self.banner)
         layout.addWidget(header)
 
         body = QVBoxLayout()
-        body.setContentsMargins(20, 14, 20, 16)
-        body.setSpacing(10)
+        body.setContentsMargins(6, 4, 6, 5)
+        body.setSpacing(4)
         layout.addLayout(body, 1)
         toolbar = QHBoxLayout()
         self.mode = QComboBox()
@@ -130,7 +129,8 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.start)
         toolbar.addWidget(self.stop)
         body.addLayout(toolbar)
-        self.usb_status = label("正在扫描 USB 设备…", "muted", wrap=True)
+        self.usb_status = label("正在扫描 USB 设备…", "muted")
+        self.usb_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         body.addWidget(self.usb_status)
         self.tabs = QTabWidget()
         body.addWidget(self.tabs, 1)
@@ -145,6 +145,7 @@ class MainWindow(QMainWindow):
         self.gss_page = GssDebugPage(self)
         self.tabs.addTab(self.gss_page, "GSS7000 调试")
         self.tabs.setCurrentWidget(self.stage45_page)
+        self.start.hide()
 
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.serial.currentIndexChanged.connect(lambda: self.set_busy(self.worker is not None))
@@ -227,6 +228,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(page, "历史与报告")
 
     def tab_changed(self, *_):
+        self.start.setVisible(self.tabs.currentWidget() is not self.stage45_page)
         if self.tabs.currentWidget() is self.history_page:
             self.reload_history()
         else:

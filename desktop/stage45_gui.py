@@ -8,8 +8,9 @@ from uuid import uuid4
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStackedWidget,
+    QTabBar, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -280,16 +281,10 @@ class Stage45Page(QWidget):
                                   "GNSS-Sensitivity", "Workflow-v0.2")
         self.settings.remove("cold")
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 5, 0, 0)
-        page = QWidget()
-        body = QVBoxLayout(page)
-        body.setContentsMargins(4, 4, 4, 4)
-        body.setSpacing(4)
+        root.setContentsMargins(0, 3, 0, 0)
+        root.setSpacing(4)
         self.setStyleSheet('QPushButton { padding: 3px 8px; min-height: 18px; } QLineEdit, QComboBox { padding: 2px 5px; min-height: 20px; }')
-        self.splitter = QSplitter(Qt.Orientation.Vertical)
-        self.config_scroll = scroll(page)
-        self.splitter.addWidget(self.config_scroll)
-        root.addWidget(self.splitter)
+        body = root
 
         panel, content = card()
         self.environment_panel = panel
@@ -321,103 +316,132 @@ class Stage45Page(QWidget):
         path_grid = content.itemAt(content.count() - 1).layout()
         path_grid.addLayout(files, 0, 2)
         self.ephemeris_status = label("", "muted", True)
-        content.addWidget(self.ephemeris_status)
+        self.ephemeris_status.setParent(panel)
+        self.ephemeris_status.hide()
         self.ephemeris_data = None
         self.ephemeris_summary()
         self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
-        content.addWidget(self.environment_status)
+        self.environment_status.setParent(panel)
+        self.environment_status.hide()
         self.confirmed = QCheckBox("现场条件已确认")
         self.confirmed.setToolTip("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
 
-        controls = QHBoxLayout()
-        self.check_button = self.button("开始环境检查", lambda: self.begin("check"))
+        self.check_button = self.button("环境检查", lambda: self.begin("check"))
         self.rf_stop = self.button("停止仪表 RF", lambda: self.begin("rf_stop"))
-        controls.addWidget(self.check_button)
-        controls.addWidget(self.rf_stop)
-        controls.addWidget(self.confirmed)
-        content.addLayout(controls)
-        self.time_status = label("场景时间：待对齐（STTIME 起始时间回读）", "muted", True)
+        self.rf_stop.setProperty("role", "stop")
+        self.time_status = label("场景时间：待对齐", "muted", True)
         content.addWidget(self.time_status)
-        time_controls = QHBoxLayout()
         self.auto_time_sync = QCheckBox("开始测试时自动对齐时间")
         self.auto_time_sync.setChecked(str(self.settings.value("auto_time_sync", "true")).lower() == "true")
         self.auto_time_sync.toggled.connect(lambda checked: self.settings.setValue("auto_time_sync", "true" if checked else "false"))
         self.time_sync_button = self.button("立即对齐时间", lambda: self.begin("time_sync"))
-        time_controls.addWidget(self.auto_time_sync)
-        time_controls.addWidget(self.time_sync_button)
-        time_controls.addStretch()
-        content.addLayout(time_controls)
-        self.environment_toggle = self.toggle(body, "测试环境", panel)
-        body.addWidget(panel)
-        self.environment_toggle.setChecked(not bool(self.fields["host"].text() and self.fields["ephemeris_path"].text()))
+        content.addWidget(self.confirmed)
+        content.addWidget(self.auto_time_sync)
+        self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 300)
+        self.environment_toggle = self.button("环境设置", self.show_environment)
+        env_card, env_body = card()
+        env_body.setContentsMargins(7, 4, 7, 4)
+        env_body.setSpacing(2)
+        env_row = QHBoxLayout()
+        self.environment_summary = self.compact_label("环境待检查")
+        env_row.addWidget(self.environment_summary, 1)
+        for widget in (self.environment_toggle, self.check_button, self.time_sync_button, self.rf_stop):
+            env_row.addWidget(widget)
+        env_body.addLayout(env_row)
+        self.ephemeris_summary_label = self.compact_label("")
+        env_body.addWidget(self.ephemeris_summary_label)
+        body.addWidget(env_card)
 
-        lane = QHBoxLayout()
-        quick, q = card("快速测试")
-        q.setContentsMargins(8, 5, 8, 5)
+        actions, actions_layout = card()
+        actions_layout.setContentsMargins(7, 4, 7, 4)
+        actions_layout.setSpacing(3)
+        mode_row = QHBoxLayout()
+        self.test_tabs = QTabBar()
+        self.test_tabs.addTab("快速测试")
+        self.test_tabs.addTab("正式测试")
+        self.test_tabs.setExpanding(False)
+        mode_row.addWidget(self.test_tabs)
+        self.power_label = self.compact_label("功率未确认")
+        mode_row.addWidget(self.power_label, 1)
+        self.advanced_toggle = self.button("高级参数", self.show_advanced)
+        mode_row.addWidget(self.advanced_toggle)
+        actions_layout.addLayout(mode_row)
+        self.test_stack = QStackedWidget()
+        self.test_tabs.currentChanged.connect(self.test_stack.setCurrentIndex)
+        actions_layout.addWidget(self.test_stack)
+        body.addWidget(actions)
+
+        quick = QWidget()
+        q = QVBoxLayout(quick)
+        q.setContentsMargins(0, 0, 0, 0)
         q.setSpacing(3)
-        self.power_label = label("功率未确认", "heading")
-        q.addWidget(self.power_label)
-        self.add_fields(q, QUICK)
-        opts = QFormLayout()
         self.step = self.combo("step", ["5", "2", "1", "0.5"])
-        self.quick_sweep = QCheckBox("自动搜索临界点（0.5 dB 精度）")
+        self.count = self.combo("count", ["1", "3", "5"])
+        self.quick_sweep = QCheckBox("自动搜索 0.5 dB")
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
-        q.addWidget(self.quick_sweep)
-        self.count = self.combo("count", ["1", "3", "5"])
-        opts.addRow("初始/手动步长 (dB)", self.step)
-        opts.addRow("每档试验次数", self.count)
-        q.addLayout(opts)
-        buttons = QGridLayout()
+        fields_row = QHBoxLayout()
+        self.inline_fields(fields_row, QUICK, ("功率 (dBm)", "下限 (dBm)"))
+        fields_row.addWidget(label("步长"))
+        fields_row.addWidget(self.step)
+        fields_row.addWidget(label("次数"))
+        fields_row.addWidget(self.count)
+        fields_row.addWidget(self.quick_sweep)
+        q.addLayout(fields_row)
+        buttons = QHBoxLayout()
         self.quick_actions = []
-        for index, (title, action) in enumerate((
+        for title, action in (
             ("设置功率", lambda: self.begin("set")), ("读取功率", lambda: self.begin("read")),
             ("增加功率", lambda: self.adjust(1)), ("降低功率", lambda: self.adjust(-1)),
-            ("开始快速测试", lambda: self.begin("quick")), ("用作正式起始功率", self.transfer),
-        )):
+            ("用作正式起始功率", self.transfer), ("开始快速测试", lambda: self.begin("quick")),
+        ):
             button = self.button(title, action)
             self.quick_actions.append(button)
-            buttons.addWidget(button, index // 2, index % 2)
-        q.addLayout(buttons)
+            if title == "开始快速测试":
+                button.setProperty("role", "primary")
+                buttons.addStretch(1)
+            buttons.addWidget(button)
         self.quick_stop = self.button("停止快速测试", self.stop_quick)
         self.quick_stop.setProperty("role", "stop")
         self.quick_stop.setEnabled(False)
-        q.addWidget(self.quick_stop)
+        buttons.addWidget(self.quick_stop)
+        q.addLayout(buttons)
         self.quick_candidate = None
-        self.quick_candidate_label = label("快速候选通过档 —", "muted", True)
+        self.quick_candidate_label = self.compact_label("快速候选通过档 —")
         q.addWidget(self.quick_candidate_label)
         self.recent = label("最近快速结果 —", "muted", True)
-        q.addWidget(self.recent)
-        self.quick_status = label("待开始 · 点击后显示当前动作或阻断原因", "heading", True)
-        q.addWidget(self.quick_status)
-        lane.addWidget(quick, 1)
+        self.recent.setParent(quick)
+        self.recent.hide()
+        self.test_stack.addWidget(quick)
 
-        formal, f = card("正式测试")
-        f.setContentsMargins(8, 5, 8, 5)
+        formal = QWidget()
+        f = QVBoxLayout(formal)
+        f.setContentsMargins(0, 0, 0, 0)
         f.setSpacing(3)
+        formal_row = QHBoxLayout()
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
-        f.addWidget(self.mode)
-        self.add_fields(f, START)
-        f.addWidget(label(f"每档 {SAMPLES} 个有效样本 · 至少 {PASS_COUNT} PASS"))
-        self.search_settings = QWidget()
-        search = QVBoxLayout(self.search_settings)
-        search.setContentsMargins(0, 0, 0, 0)
-        search.addWidget(label("搜索步长 1 dB"))
-        self.add_fields(search, SEARCH)
-        f.addWidget(self.search_settings)
-        self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
-        self.search_settings.setVisible(self.mode.currentIndex() == 1)
+        formal_row.addWidget(self.mode)
+        self.inline_fields(formal_row, START, ("起始功率 (dBm)",))
+        formal_row.addWidget(label(f"{SAMPLES} 次 / 至少 {PASS_COUNT} PASS"))
+        formal_row.addStretch(1)
         self.formal = self.button("开始正式测试", self.start_formal)
         self.formal.setProperty("role", "primary")
         self.stop_button = self.button("停止当前操作", self.stop)
         self.stop_button.setProperty("role", "stop")
-        f.addWidget(self.formal)
-        f.addWidget(self.stop_button)
-        self.formal_status = label("待开始", "heading", True)
-        f.addWidget(self.formal_status)
-        f.addStretch()
-        lane.addWidget(formal, 1)
-        body.addLayout(lane)
+        formal_row.addWidget(self.formal)
+        formal_row.addWidget(self.stop_button)
+        f.addLayout(formal_row)
+        self.search_settings = QWidget()
+        search = QHBoxLayout(self.search_settings)
+        search.setContentsMargins(0, 0, 0, 0)
+        search.addWidget(label("步长 1 dB"))
+        self.inline_fields(search, SEARCH, ("下限 (dBm)", "上限 (dBm)", "最大档数"))
+        search.addStretch(1)
+        f.addWidget(self.search_settings)
+        self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
+        self.search_settings.setVisible(self.mode.currentIndex() == 1)
+        f.addStretch(1)
+        self.test_stack.addWidget(formal)
 
         self.advanced, adv = card()
         adv.setContentsMargins(8, 5, 8, 5)
@@ -429,25 +453,19 @@ class Stage45Page(QWidget):
         self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True, compact=True)
         self.fields["time"].setPlaceholderText("可选：从仪表记录 UTC")
         self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
-        self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
-        body.addWidget(self.advanced)
-        body.removeWidget(self.advanced_toggle)
-        body.removeWidget(self.advanced)
-        body.insertWidget(2, self.advanced_toggle)
-        body.insertWidget(3, self.advanced)
+        self.advanced_dialog = self.settings_window("高级参数", self.advanced, 740, 440, scrollable=True)
 
-        body.addStretch(1)
         result, r = card("实时试验结果")
         r.setContentsMargins(8, 5, 8, 5)
         r.setSpacing(3)
-        self.status = label("待开始", "heading", True)
+        self.status = self.compact_label("待开始")
+        self.quick_status = self.formal_status = self.status
         self.counts = label("", "muted")
         self.elapsed = label("用时 0 s", "muted")
         self.progress = QProgressBar()
         self.progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.progress.setRange(0, SAMPLES)
         self.progress.setValue(0)
-        r.addWidget(self.status)
         stats = QHBoxLayout()
         for widget in (self.counts, self.elapsed, self.progress):
             stats.addWidget(widget)
@@ -458,13 +476,17 @@ class Stage45Page(QWidget):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(9, QHeaderView.ResizeMode.Interactive)
         self.attempts.setColumnWidth(9, 220)
-        self.attempts.setMinimumHeight(100)
+        self.attempts.setMinimumHeight(65)
+        self.attempts.verticalHeader().setDefaultSectionSize(24)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
+        self.attempts.setColumnWidth(7, 95)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(32)
+        for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42), (6, 65), (8, 100)):
+            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
+            self.attempts.setColumnWidth(index, width)
         r.addWidget(self.attempts, 1)
-        self.splitter.addWidget(result)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setStretchFactor(0, 0)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([300, 500])
+        body.addWidget(result, 1)
 
         reports, rep = card()
         rep.setContentsMargins(6, 3, 6, 3)
@@ -474,7 +496,7 @@ class Stage45Page(QWidget):
         self.open_folder = self.button("打开结果目录", lambda: self.open_path(self.output))
         files.addWidget(self.open_report)
         files.addWidget(self.open_folder)
-        files.addStretch()
+        files.insertWidget(0, self.status, 1)
         rep.addLayout(files)
         logs = QWidget()
         log_layout = QVBoxLayout(logs)
@@ -486,12 +508,11 @@ class Stage45Page(QWidget):
         self.log_view.setMinimumHeight(150)
         log_layout.addWidget(self.log_filter)
         log_layout.addWidget(self.log_view)
-        self.toggle(files, "显示日志", logs)
-        rep.addWidget(logs)
-        r.addWidget(reports)
+        self.logs_dialog = self.settings_window("运行日志", logs, 850, 450)
+        files.addWidget(self.button("运行日志", self.logs_dialog.show))
+        body.addWidget(reports)
         self.environment_status.setWordWrap(True)
         self.environment_status.setToolTip(self.environment_status.text())
-        self.environment_toggle.toggled.connect(lambda _: self.update_environment_header())
         self.update_environment_header()
 
         self.clock = QTimer(self)
@@ -516,13 +537,54 @@ class Stage45Page(QWidget):
         widget.clicked.connect(action)
         return widget
 
-    def toggle(self, layout, text, content):
-        button = QPushButton(text)
-        button.setCheckable(True)
-        button.toggled.connect(content.setVisible)
-        layout.addWidget(button)
-        content.hide()
-        return button
+    @staticmethod
+    def compact_label(text):
+        widget = label(text, "muted")
+        widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        return widget
+
+    def settings_window(self, title, content, width, height, scrollable=False):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal if title != "运行日志" else Qt.WindowModality.NonModal)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.addWidget(scroll(content) if scrollable else content, 1)
+        close = self.button("保存并关闭" if title != "运行日志" else "关闭", dialog.accept)
+        if title != "运行日志":
+            dialog.finished.connect(lambda _: self.save_parameters())
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        screen = self.screen().availableGeometry()
+        dialog.resize(min(width, screen.width() - 40), min(height, screen.height() - 60))
+        return dialog
+
+    def save_parameters(self):
+        for key, field in self.fields.items():
+            if key != "scenario":
+                self.settings.setValue(key, field.text())
+        self.settings.sync()
+
+    def show_environment(self):
+        if self.environment_toggle.isEnabled():
+            self.environment_dialog.show()
+            self.environment_dialog.raise_()
+
+    def show_advanced(self):
+        if self.advanced_toggle.isEnabled():
+            self.advanced_dialog.show()
+            self.advanced_dialog.raise_()
+
+    def inline_fields(self, row, definitions, short_names):
+        for (key, (name, default)), short_name in zip(definitions.items(), short_names):
+            widget = QLineEdit(str(self.settings.value(key, default)))
+            widget.setAccessibleName(name)
+            widget.setToolTip(name)
+            widget.setMinimumWidth(48)
+            widget.setMaximumWidth(100)
+            widget.editingFinished.connect(lambda key=key, widget=widget: self.settings.setValue(key, widget.text()))
+            self.fields[key] = widget
+            row.addWidget(label(short_name))
+            row.addWidget(widget)
 
     def combo(self, key, options):
         widget = QComboBox()
@@ -620,7 +682,11 @@ class Stage45Page(QWidget):
         summary = summary.replace("环境检查：", "").replace("环境检查 ", "")
         if summary.startswith("待检查"):
             summary = "待检查"
-        self.environment_toggle.setText(("▾" if self.environment_toggle.isChecked() else "▸") + " 测试环境 · " + summary)
+        if hasattr(self, "environment_summary"):
+            self.environment_summary.setText("环境：" + summary + (" · 已确认" if self.confirmed.isChecked() else ""))
+            self.ephemeris_summary_label.setText(self.ephemeris_status.text())
+            self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
+            self.power_label.setToolTip(self.power_label.text()) if hasattr(self, "power_label") else None
         self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
                                                      "场景：" + (self.fields["scenario"].text() or "未读取"),
@@ -660,14 +726,13 @@ class Stage45Page(QWidget):
 
     def set_action_status(self, message):
         self.status.setText(message)
-        self.quick_status.setText(message)
-        self.formal_status.setText(message)
+        self.status.setToolTip(message)
 
     def reject_start(self, message):
         detail = "未启动： " + str(message)
         self.set_action_status(detail)
-        if not self.window.mock_mode and (not self.established or not self.confirmed.isChecked()):
-            self.environment_toggle.setChecked(True)
+        if not self.worker and not self.window.mock_mode and (not self.established or not self.confirmed.isChecked()):
+            self.show_environment()
         self.add_log("ERROR", detail)
         if not self.worker:
             self.window.show_state("PAUSED", detail)
@@ -713,14 +778,12 @@ class Stage45Page(QWidget):
                 if action in MODES:
                     missing = [MANUAL_ENV[k][0] for k in ("lat", "lon") if not v[k]]
                     if missing:
-                        self.advanced_toggle.setChecked(True)
-                        self.advanced.show()
+                        self.show_advanced()
                         raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
                 if action not in ("check", "rf_stop", "time_sync"):
                     missing = [ADV[k][0] for k in ("measured", "reference", "low", "high", "calibration", "plane") if not v[k]]
                     if missing:
-                        self.advanced_toggle.setChecked(True)
-                        self.advanced.show()
+                        self.show_advanced()
                         raise DeviceError("请在「高级参数」填写：" + "、".join(missing))
                     try:
                         calibration = GssCalibration(v["version"], float(v["measured"]), float(v["reference"]),
@@ -731,8 +794,7 @@ class Stage45Page(QWidget):
                             calibration.to_reference_db(int(v["min"]))
                             calibration.to_reference_db(int(v["max"]))
                     except (ValueError, DeviceError) as exc:
-                        self.advanced_toggle.setChecked(True)
-                        self.advanced.show()
+                        self.show_advanced()
                         raise DeviceError("功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
                 if action == "quick" and v["quick_sweep"]:
@@ -782,8 +844,9 @@ class Stage45Page(QWidget):
             self.time_status.setText("场景时间：正在对齐…")
         self.set_action_status(f"{MODES.get(action, action)}：已启动，正在预检或操作仪表")
         if plan:
-            self.environment_toggle.setChecked(False)
-            self.advanced_toggle.setChecked(False)
+            self.environment_dialog.hide()
+            self.advanced_dialog.hide()
+            self.test_tabs.setCurrentIndex(0 if action == "quick" else 1)
             w.show_state("PRECHECK", MODES[action])
         self.started = monotonic()
         self.clock.start()
@@ -1018,6 +1081,7 @@ class Stage45Page(QWidget):
         if self.worker:
             self.worker.cancel.set()
             self.quick_stop.setEnabled(False)
+            self.stop_button.setEnabled(False)
             self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
@@ -1049,9 +1113,10 @@ class Stage45Page(QWidget):
                 self.show_usb_pending()
         for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_refresh,
-                       self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal, *self.quick_actions):
+                       self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal,
+                       self.environment_toggle, self.advanced_toggle, self.test_tabs, *self.quick_actions):
             widget.setEnabled(ready)
-        self.stop_button.setEnabled(self.worker is not None)
+        self.stop_button.setEnabled(bool(self.worker and not self.worker.cancel.is_set()))
         self.quick_stop.setEnabled(bool(self.worker and self.worker.action == "quick" and not self.worker.cancel.is_set()))
         self.open_report.setEnabled(self.report is not None)
         self.open_folder.setEnabled(self.output is not None)

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QScrollArea
+from PySide6.QtWidgets import QScrollArea, QSplitter
 
 from desktop.adb import AdbSnapshot
 from desktop.app import MainWindow
@@ -41,24 +41,29 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert window.tabs.currentWidget() is page
         assert window.height() == 470
-        assert page.findChild(QScrollArea).verticalScrollBar().maximum() > 0
+        assert not page.findChildren(QSplitter)
+        assert all(not area.isVisible() for area in page.findChildren(QScrollArea))
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
-        assert not page.search_settings.isVisible() and not page.advanced.isVisible()
-        assert page.environment_panel.isVisible()
+        assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
+        assert page.attempts.isVisible()
         page.environment_toggle.click()
         app.processEvents()
-        assert not page.environment_panel.isVisible()
-        assert page.attempts.isVisible()
-        assert not page.config_scroll.isAncestorOf(page.attempts)
+        assert page.environment_dialog.isVisible()
+        page.environment_dialog.accept()
         page.advanced_toggle.click()
-        assert page.advanced.isVisible()
-        page.advanced_toggle.click()
-        assert not page.advanced.isVisible()
-        page.environment_toggle.click()
-        assert page.environment_panel.isVisible()
+        app.processEvents()
+        assert page.advanced_dialog.isVisible()
+        page.advanced_dialog.accept()
+        page.test_tabs.setCurrentIndex(1)
         page.mode.setCurrentIndex(1)
         assert page.search_settings.isVisible()
         page.mode.setCurrentIndex(0)
+        page.test_tabs.setCurrentIndex(0)
+        app.processEvents()
+        assert page.quick_stop.isVisible()
+        assert page.attempts.height() >= 65
+        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
+        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
         quick_button = next(button for button in page.quick_actions if button.text() == "开始快速测试")
         page.fields["target"].setText("invalid")
@@ -76,7 +81,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         quick_button.click()
         assert page.worker is not None
         assert "已启动" in page.quick_status.text()
-        assert not page.environment_panel.isVisible() and not page.advanced.isVisible()
+        assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
         assert page.attempts.isVisible()
         original = page.worker
         assert not page.formal.isEnabled()
@@ -163,7 +168,7 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         assert page.fields["scenario"].text() == ""
         assert page.fields["ephemeris_path"].isReadOnly()
         assert page.ephemeris_refresh.text() == "刷新星历"
-        assert page.check_button.text() == "开始环境检查"
+        assert page.check_button.text() == "环境检查"
         assert page.advanced.isAncestorOf(page.fields["lat"])
         assert page.fields["lat"].maximumWidth() == 135
         assert page.fields["host"].maximumWidth() == 230
@@ -253,7 +258,7 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
             sleep(.01)
 
 
-def test_configured_environment_starts_collapsed(tmp_path, monkeypatch, app):
+def test_configured_environment_settings_stay_in_dialog(tmp_path, monkeypatch, app):
     monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: (
         publish(AdbSnapshot()), stop.wait()))
     QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
@@ -265,16 +270,15 @@ def test_configured_environment_starts_collapsed(tmp_path, monkeypatch, app):
     window = MainWindow(tmp_path / "runs")
     page = window.stage45_page
     try:
-        assert not page.environment_toggle.isChecked()
-        assert page.environment_panel.isHidden()
-        assert not page.advanced_toggle.isChecked()
-        assert page.advanced.isHidden()
+        assert not page.environment_dialog.isVisible()
+        assert not page.advanced_dialog.isVisible()
         assert page.fields["host"].text() == "192.168.1.10"
         assert page.fields["ephemeris_path"].text().endswith("latest_gps.nav")
-        page.environment_toggle.setChecked(True)
-        assert not page.environment_panel.isHidden()
-        page.environment_toggle.setChecked(False)
-        assert page.environment_panel.isHidden()
+        window.show()
+        page.environment_toggle.click()
+        assert page.environment_dialog.isVisible()
+        page.environment_dialog.accept()
+        assert not page.environment_dialog.isVisible()
         assert page.fields["host"].text() == "192.168.1.10"
     finally:
         window.close()
