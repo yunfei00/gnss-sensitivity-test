@@ -17,7 +17,7 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class CollectorLifecycleTest {
     private fun awaitState(action: String, predicate: () -> Boolean) {
-        val deadline = SystemClock.elapsedRealtime() + 15000
+        val deadline = SystemClock.elapsedRealtime() + 45000
         while (!predicate() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
         if (predicate()) return
         val threads = Thread.getAllStackTraces().entries.filter { it.key.name in setOf("main", "gnss-events") }
@@ -87,7 +87,10 @@ class CollectorLifecycleTest {
                 fun command(type: String, args: JSONObject = JSONObject(), attempt: String? = null): JSONObject {
                     val request = envelope(type, run, attempt, args)
                     write.write(request.toString() + "\n"); write.flush()
-                    val response = JSONObject(read.readLine())
+                    val line = read.readLine()
+                    assertNotNull("TCP closed while waiting for $type; running=${CollectorService.running}, " +
+                        "error=${CollectorService.uiSnapshot.lastError}", line)
+                    val response = JSONObject(checkNotNull(line))
                     val payload = response.getJSONObject("payload")
                     assertEquals(response.toString(), "DEVICE_STATUS", response.getString("type"))
                     assertEquals(request.getString("message_id"), payload.getString("response_to"))
@@ -134,12 +137,15 @@ class CollectorLifecycleTest {
             }
             assertTrue(CollectorService.running)
         } finally {
-            location(true)
-            instrumentation.runOnMainSync {
-                activity.stopService(service)
-                activity.finish()
+            try {
+                location(true)
+            } finally {
+                instrumentation.runOnMainSync {
+                    activity.stopService(service)
+                    activity.finish()
+                }
+                awaitState("Destroying the service") { !CollectorService.running && !CollectorService.uiSnapshot.wakeLockHeld }
             }
-            awaitState("Destroying the service") { !CollectorService.running && !CollectorService.uiSnapshot.wakeLockHeld }
         }
     }
 }

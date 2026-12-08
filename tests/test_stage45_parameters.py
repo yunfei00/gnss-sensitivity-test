@@ -143,14 +143,21 @@ def test_failed_network_after_preparation_is_audited(tmp_path, monkeypatch):
                              startup_mode="COLD")
     good = {"cellular_default_network": True, "wifi_connected": False, "app_version": "0.1.0"}
     bad = {**good, "cellular_default_network": False}
+    from desktop import stage45_phone
+    clock = [0.0]
     statuses = iter([good, bad])
-    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses))
+    monkeypatch.setattr(stage45_phone, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses, bad))
     monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: str(mode))
     monkeypatch.setattr(adapter, "_shell", lambda *args: "")
-    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: None)
-    with pytest.raises(DeviceError, match="辅助准备后.*蜂窝数据不是默认网络"):
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    with pytest.raises(DeviceError, match="辅助准备后.*蜂窝数据不是默认网络.*网络恢复等待已达 30 秒"):
         adapter._auto_cold("COLD", "attempt", good)
     audit = json.loads(next(line.split(": ", 1)[1] for line in logs if line.startswith("启动准备审计: ")))
     assert audit["network_before"]["cellular_default_network"] is True
     assert audit["network_after"]["cellular_default_network"] is False
+    recovery = audit["network_recovery"][-1]
+    assert recovery["stage"] == "辅助准备后"
+    assert recovery["elapsed_s"] == 30.0 and len(recovery["checks"]) == 16
+    assert not recovery["recovered"]
     assert adapter.prepared is None

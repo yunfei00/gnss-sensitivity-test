@@ -89,6 +89,9 @@ jobs:
           api-level: 35
           arch: x86_64
           script: >-
+            adb -s emulator-5554 wait-for-device &&
+            adb -s emulator-5554 shell cmd location set-location-enabled true &&
+            adb -s emulator-5554 shell cmd location is-location-enabled | grep -qx true &&
             gradle -p android --no-daemon connectedDebugAndroidTest ||
             (mkdir -p android/app/build/outputs/androidTest-results;
             adb -s emulator-5554 logcat -d -v threadtime > android/app/build/outputs/androidTest-results/emulator-logcat.txt;

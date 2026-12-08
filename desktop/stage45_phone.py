@@ -303,7 +303,13 @@ class UsbGnssAdapter:
             self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
             self._wait_preparation(self.assistance_wait_s)
             after = self._idle_status(mode)
-            after, recovered = self._wait_cellular(after, "辅助准备后", mode, evidence["network_recovery"])
+            evidence["network_after"] = self._network_evidence(after)
+            try:
+                after, recovered = self._wait_cellular(after, "辅助准备后", mode, evidence["network_recovery"])
+            finally:
+                checks = evidence["network_recovery"][-1]["checks"]
+                if checks:
+                    evidence["network_after"] = self._network_evidence(checks[-1])
             if recovered:
                 # A late recovery must not silently shorten the assistance preparation window.
                 self.notify("CELLULAR_ASSISTANCE_WAIT", {"seconds": self.assistance_wait_s})
