@@ -463,29 +463,37 @@ class Stage45Page(QWidget):
         self.status = self.compact_label("待开始")
         self.quick_status = self.formal_status = self.status
         self.counts = label("", "muted")
-        self.elapsed = label("用时 0 s", "muted")
+        self.elapsed = label("总用时 0 s", "muted")
+        self.trial_elapsed = label("本次用时 —", "heading")
+        self.trial_elapsed.setToolTip("本轮准备、冷启动等待、定位采集及结果核验的实际耗时，不是 TTFF")
+        self.started = None
+        self.trial_started = None
         self.progress = QProgressBar()
         self.progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.progress.setRange(0, SAMPLES)
         self.progress.setValue(0)
         stats = QHBoxLayout()
-        for widget in (self.counts, self.elapsed, self.progress):
+        for widget in (self.counts, self.elapsed, self.trial_elapsed, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
-        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓"))
+        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓", "本次用时 s"))
         header = self.attempts.horizontalHeader()
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
         header.setMinimumSectionSize(32)
+        self.attempts.ensurePolished()
         metrics = self.attempts.fontMetrics()
         reason_width = max(180, metrics.horizontalAdvance("观察窗口内未定位 · 卫星不足") + 24)
         time_width = max(165, metrics.horizontalAdvance("2026-12-08 09:30:15") + 24)
         cn0_width = max(280, metrics.horizontalAdvance("23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2") + 24)
         for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42),
-                             (6, 65), (7, reason_width), (8, time_width), (9, cn0_width)):
+                             (6, 65), (7, reason_width), (8, time_width), (9, cn0_width),
+                             (10, max(85, metrics.horizontalAdvance("本次用时 s") + 20))):
             header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
             self.attempts.setColumnWidth(index, width)
+        header.moveSection(header.visualIndex(10), 3)
         header.setStretchLastSection(True)
+        self.result_widths_initialized = False
         r.addWidget(self.attempts, 1)
         body.addWidget(result, 1)
 
@@ -518,7 +526,7 @@ class Stage45Page(QWidget):
 
         self.clock = QTimer(self)
         self.clock.setInterval(500)
-        self.clock.timeout.connect(lambda: self.elapsed.setText(f"用时 {monotonic() - self.started:.0f} s"))
+        self.clock.timeout.connect(self.refresh_clock)
         for key in ("host", "port"):
             self.fields[key].textChanged.connect(self.invalidate)
         for key in (*MANUAL_ENV, "calibration", "measured", "reference", "query", "plane", "low", "high", "tolerance"):
@@ -558,6 +566,30 @@ class Stage45Page(QWidget):
         screen = self.screen().availableGeometry()
         dialog.resize(min(width, screen.width() - 40), min(height, screen.height() - 60))
         return dialog
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.result_widths_initialized:
+            self.result_widths_initialized = True
+            QTimer.singleShot(0, self.ensure_result_widths)
+
+    def ensure_result_widths(self):
+        # Qt may resolve the final Windows/DPI font only when the widget is shown.
+        metrics = self.attempts.fontMetrics()
+        samples = {7: (180, "观察窗口内未定位 · 卫星不足"),
+                   8: (165, "2026-12-08 09:30:15"),
+                   9: (280, "23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2"),
+                   10: (85, "本次用时 s")}
+        for column, (minimum, text) in samples.items():
+            self.attempts.setColumnWidth(column, max(self.attempts.columnWidth(column),
+                                                     minimum, metrics.horizontalAdvance(text) + 24))
+
+    def refresh_clock(self):
+        now = monotonic()
+        if self.started is not None:
+            self.elapsed.setText(f"总用时 {max(0, now - self.started):.0f} s")
+        if self.trial_started is not None:
+            self.trial_elapsed.setText(f"本次用时 {max(0, now - self.trial_started):.1f} s")
 
     def save_parameters(self):
         for key, field in self.fields.items():
@@ -865,8 +897,12 @@ class Stage45Page(QWidget):
         if plan:
             self.test_tabs.setCurrentIndex(0 if action == "quick" else 1)
             w.show_state("PRECHECK", MODES[action])
-        self.started = monotonic()
-        self.clock.start()
+        if plan:
+            self.started = monotonic()
+            self.trial_started = None
+            self.elapsed.setText("总用时 0 s")
+            self.trial_elapsed.setText("本次用时 —")
+            self.clock.start()
         w.set_busy(False)
         self.worker.start()
 
@@ -978,6 +1014,8 @@ class Stage45Page(QWidget):
         elif kind == "LEVEL":
             self.reset_counts()
         elif kind == "TRIAL":
+            self.trial_started = data.get("started_monotonic", monotonic())
+            self.refresh_clock()
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
             self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
@@ -996,8 +1034,11 @@ class Stage45Page(QWidget):
             else:
                 self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
         elif kind == "ATTEMPT":
+            self.trial_started = None
+            elapsed = data.get("elapsed_s")
+            self.trial_elapsed.setText(f"本次用时 {elapsed:.1f} s（已结束）" if elapsed is not None else "本次用时 —")
             columns = ("number", "power_dbm", "ttff_s", "horizontal_error_m", "visible_satellites",
-                       "used_in_fix", "status", "reason", "utc", "cn0")
+                       "used_in_fix", "status", "reason", "utc", "cn0", "elapsed_s")
             row = self.attempts.rowCount()
             self.attempts.insertRow(row)
             for index, key in enumerate(columns):
@@ -1009,7 +1050,7 @@ class Stage45Page(QWidget):
                 elif key == "cn0":
                     value = cn0_display(data.get("raw"))
                 else:
-                    value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2}.get(key))
+                    value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2, "elapsed_s": 1}.get(key))
                 item = QTableWidgetItem(value)
                 item.setToolTip(cn0_display(data.get("raw"), detailed=True) if key == "cn0"
                                 else value if key == "reason" else quantity(raw))
@@ -1119,6 +1160,11 @@ class Stage45Page(QWidget):
     def done(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
+        if worker.plan:
+            self.refresh_clock()
+            if self.trial_started is not None:
+                self.trial_elapsed.setText("本次用时 —（未完成）")
+            self.trial_started = self.started = None
         self.clock.stop()
         try:
             self.window.update_usb(self.window.adb_monitor.release())

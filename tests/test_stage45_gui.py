@@ -65,6 +65,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.attempts.columnWidth(7) >= 180
         assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
         assert page.attempts.columnWidth(9) >= 280
+        assert page.attempts.horizontalHeader().visualIndex(10) == 3
         assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
         assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
@@ -110,6 +111,10 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         wait_for_worker()
         assert page.attempts.rowCount() == 20 and page.progress.value() == 20
         assert page.attempts.item(0, 3).text() == "9.00"
+        assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
+        assert float(page.attempts.item(0, 10).text()) >= 0
+        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(19, 10).text()} s（已结束）"
+        assert page.elapsed.text().startswith("总用时 ")
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
         assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
         cn0 = page.attempts.item(0, 9)
@@ -128,6 +133,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
         assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.item(0, 8).text() == page.attempts.item(0, 10).text()
         assert window.report == page.report.resolve()
         assert window.open_report.isEnabled()
         assert window.open_folder.isEnabled()
@@ -373,5 +379,33 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         release.set()
         page.stop()
         wait_for(app, lambda: page.worker is None)
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())
+
+
+
+def test_trial_timer_resets_and_freezes(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    now = [100.0]
+    monkeypatch.setattr("desktop.stage45_gui.monotonic", lambda: now[0])
+    try:
+        page.started = 90.0
+        page.trial_started = 95.0
+        page.refresh_clock()
+        assert page.elapsed.text() == "总用时 10 s"
+        assert page.trial_elapsed.text() == "本次用时 5.0 s"
+        page.trial_started = None
+        page.trial_elapsed.setText("本次用时 5.2 s（已结束）")
+        now[0] = 103.0
+        page.refresh_clock()
+        assert page.elapsed.text() == "总用时 13 s"
+        assert page.trial_elapsed.text() == "本次用时 5.2 s（已结束）"
+        page.trial_started = now[0]
+        page.refresh_clock()
+        assert page.trial_elapsed.text() == "本次用时 0.0 s"
+    finally:
         window.close()
         wait_for(app, lambda: not window.adb_monitor.isRunning())

@@ -207,7 +207,7 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 begin_sample = getattr(phone, "begin_sample", None)
                 if begin_sample is not None:
                     begin_sample()
-                notify("TRIAL", {"power_dbm": power, "number": number})
+                notify("TRIAL", {"power_dbm": power, "number": number, "started_monotonic": started})
                 verdict, raw, fault = _attempt(config, power, gss, phone, stop)
                 item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
                         "elapsed_s": round(monotonic() - started, 3), "raw": raw,

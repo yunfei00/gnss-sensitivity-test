@@ -60,7 +60,7 @@ class AdbMonitor(QThread):
         monitor_devices(self.publish, self.stop, self.adb)
 
 
-HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓")
+HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓", "本次用时 (s)")
 
 
 class MainWindow(QMainWindow):
@@ -412,7 +412,7 @@ class MainWindow(QMainWindow):
                 values = (quantity(item.get("number")), quantity(item.get("power_dbm"), digits=1),
                           quantity(item.get("ttff_s"), digits=3), quantity(item.get("horizontal_error_m"), digits=2),
                           quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")),
-                          cn0_display(item.get("raw")))
+                          cn0_display(item.get("raw")), quantity(item.get("elapsed_s"), digits=1))
                 for column, value in enumerate(values):
                     cell = QTableWidgetItem(value)
                     cell.setToolTip(cn0_display(item.get("raw"), detailed=True) if column == 7 else value)
