@@ -134,6 +134,9 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
         assert window.history_attempts.rowCount() == 20
         assert window.history_attempts.item(0, 8).text() == page.attempts.item(0, 10).text()
+        assert window.history_attempts.item(0, 9).text() == page.attempts.item(0, 8).text()
+        assert "卫星明细" in window.report_preview.toPlainText()
+        assert "G01" in window.report_preview.toPlainText()
         assert window.report == page.report.resolve()
         assert window.open_report.isEnabled()
         assert window.open_folder.isEnabled()

@@ -19,7 +19,7 @@ from .gss_debug import GssDebugPage
 from .stage45_gui import Stage45Page
 from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .presentation import quantity, reason_text, state_text
-from .stage45_reports import beijing_time, MODES
+from .stage45_reports import beijing_time, MODES, render_stage45_html, write_stage45_html
 from .satellite_cn0 import cn0_display
 from .widgets import STYLE, card, label, table
 
@@ -60,7 +60,7 @@ class AdbMonitor(QThread):
         monitor_devices(self.publish, self.stop, self.adb)
 
 
-HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓", "本次用时 (s)")
+HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓", "本次用时 (s)", "北京时间")
 
 
 class MainWindow(QMainWindow):
@@ -310,7 +310,7 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not busy)
         self.start.setEnabled(not busy and (self.mock_mode or self.serial.currentData() is not None))
         self.stop.setEnabled(debugging or (stage45_busy and not self.stage45_page.worker.cancel.is_set()))
-        self.open_report.setEnabled(not busy and self.report is not None)
+        self.open_report.setEnabled(not busy and self.selected() is not None)
         self.open_folder.setEnabled(not busy and self.selected() is not None)
 
     def selected(self):
@@ -397,22 +397,19 @@ class MainWindow(QMainWindow):
             directory, task = selection
             candidate = directory / "report.html"
             self.report = candidate if candidate.is_file() else None
-            if self.report is not None:
-                try:
-                    self.report_preview.document().setBaseUrl(QUrl.fromLocalFile(str(directory) + "/"))
-                    self.report_preview.setHtml(self.report.read_text(encoding="utf-8"))
-                    self.report_preview.verticalScrollBar().setValue(0)
-                except (OSError, UnicodeError):
-                    self.report_preview.setPlainText("报告无法读取，可查看试验明细或打开数据目录。")
-            else:
-                self.report_preview.setPlainText("该任务尚未生成 HTML 报告，可查看已保存的试验明细。")
+            try:
+                self.report_preview.setHtml(render_stage45_html(task, preview=True))
+                self.report_preview.document().setBaseUrl(QUrl.fromLocalFile(str(directory) + "/"))
+                self.report_preview.verticalScrollBar().setValue(0)
+            except (ValueError, KeyError, TypeError):
+                self.report_preview.setPlainText("报告无法预览，可查看试验明细或打开数据目录。")
             attempts = [item for level in task["levels"] for item in level.get("attempts", [])]
             self.history_attempts.setRowCount(len(attempts))
             for row, item in enumerate(attempts):
                 values = (quantity(item.get("number")), quantity(item.get("power_dbm"), digits=1),
                           quantity(item.get("ttff_s"), digits=3), quantity(item.get("horizontal_error_m"), digits=2),
                           quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")),
-                          cn0_display(item.get("raw")), quantity(item.get("elapsed_s"), digits=1))
+                          cn0_display(item.get("raw")), quantity(item.get("elapsed_s"), digits=1), beijing_time(item.get("utc")))
                 for column, value in enumerate(values):
                     cell = QTableWidgetItem(value)
                     cell.setToolTip(cn0_display(item.get("raw"), detailed=True) if column == 7 else value)
@@ -435,8 +432,13 @@ class MainWindow(QMainWindow):
             self.history_summary.setText(f"无法用系统默认程序打开 · {path}")
 
     def show_report(self):
-        if self.report is not None:
-            self.open_path(self.report)
+        selection = self.selected()
+        if selection is not None:
+            try:
+                self.report = write_stage45_html(*selection)
+                self.open_path(self.report)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.history_summary.setText("无法生成新版 HTML 报告：" + str(exc))
 
     def show_folder(self):
         selection = self.selected()

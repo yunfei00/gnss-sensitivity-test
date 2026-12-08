@@ -43,3 +43,35 @@ def test_dated_task_directory_uses_beijing_and_never_reuses_name(tmp_path):
     assert first.name.startswith("00-00-01_快速试验_")
     assert first != second
     assert beijing_time(now.isoformat()) == "2026-12-08 00:00:01"
+
+
+def test_compact_report_satellites_span_table_and_beijing_time(tmp_path):
+    from desktop.stage45_reports import render_stage45_html, satellite_inline
+    run_task(plan(mode="quick"), Gss(), Phone(), tmp_path)
+    task_file = tmp_path / "task.json"
+    task = json.loads(task_file.read_text(encoding="utf8"))
+    row = task["levels"][0]["attempts"][0]
+    row["utc"] = "2026-12-07T16:02:03+00:00"
+    row["raw"].update(cn0_basis="ASSOCIATED_FRAME",
+                      cn0_satellites=[{"constellation": 1, "svid": i, "cn0_db_hz": 24 - i,
+                                       "used_in_fix": i <= 4} for i in range(8, 0, -1)])
+    task_file.write_text(json.dumps(task), encoding="utf8")
+    original = task_file.read_bytes()
+    html, csv_file = export_stage45(tmp_path)
+    report = html.read_text(encoding="utf8")
+    assert '<td colspan="8"' in report
+    assert "<th>北京时间</th>" in report and "<th>UTC</th>" not in report
+    assert "2026-12-08 00:02:03" in report
+    assert "G01&nbsp;23.0*" in report and "G08&nbsp;16.0" in report
+    assert report.index("G01&nbsp;23.0*") < report.index("G08&nbsp;16.0")
+    assert "C/N₀ (dB-Hz) 降序" in report
+    preview = render_stage45_html(task, preview=True)
+    assert '<details>' not in preview and '<pre>' not in preview
+    assert task_file.read_bytes() == original
+    with csv_file.open(encoding="utf-8-sig") as fd:
+        record = next(csv.DictReader(fd))
+    assert record["utc"] == row["utc"]
+    assert record["beijing_time"] == "2026-12-08 00:02:03"
+    assert "G01" in record["cn0_satellites_detail"]
+    assert "无卫星回调" in satellite_inline({})
+    assert satellite_inline({"cn0_satellites": []}) == "无信号"
