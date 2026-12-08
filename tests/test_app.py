@@ -137,3 +137,35 @@ def test_toolbar_always_uses_workbench(console, monkeypatch):
     window.start_run()
     assert calls == ["formal"]
     assert window.tabs.currentWidget() is window.stage45_page
+
+
+def test_history_cn0_tab_uses_selected_record(console, tmp_path):
+    import json
+    window, _ = console
+    root = tmp_path / "history-fixture"
+    for name, power in (("first", -140.5), ("second", -141)):
+        folder = root / name
+        folder.mkdir(parents=True)
+        task = {"run_id": name, "mode": "quick", "mock": False, "status": "FINISHED",
+                "started_utc": "2026-12-08T06:00:00Z", "software_version": "0.2.0",
+                "levels": [{"power_dbm": power, "attempts": [
+                    {"number": 1, "power_dbm": power, "status": "FAIL",
+                     "reason": "TIMEOUT", "utc": "2026-12-08T06:01:00Z",
+                     "raw": {"cn0_satellites": [{"constellation": 1, "svid": 3,
+                                                 "cn0_db_hz": 19}]}}]}]}
+        (folder / "task.json").write_text(json.dumps(task), encoding="utf-8")
+    window.result_roots = {root}
+    window.stage45_page.fields["folder"].setText(str(root))
+    window.tabs.setCurrentWidget(window.history_page)
+    window.report_tabs.setCurrentWidget(window.history_cn0)
+    assert window.report_tabs.tabText(2) == "C/N₀ 趋势"
+    assert len(window.entries) == 2
+    for index in range(2):
+        window.history.selectRow(index)
+        directory, task = window.selected()
+        assert window.history_cn0.path == directory / "task.json"
+        assert window.history_cn0.power.currentData() == task["levels"][0]["power_dbm"]
+        assert window.history_cn0.data[0][0][0][1] == {(1, 3): 19}
+    window.history_cn0.clear()
+    assert window.history_cn0.path is None
+    assert not window.history_cn0.plot.keys

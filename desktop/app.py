@@ -21,6 +21,7 @@ from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .presentation import quantity, reason_text, state_text
 from .stage45_reports import beijing_time, MODES, render_stage45_html, write_stage45_html
 from .satellite_cn0 import cn0_display
+from .cn0_history_gui import Cn0HistoryPanel
 from .widgets import STYLE, card, label, table
 
 
@@ -208,6 +209,9 @@ class MainWindow(QMainWindow):
         self.report_tabs.addTab(self.report_preview, "报告预览")
         self.history_attempts = table(HISTORY_COLUMNS)
         self.report_tabs.addTab(self.history_attempts, "试验明细")
+        self.history_cn0 = Cn0HistoryPanel(allow_browse=False)
+        self.report_tabs.addTab(self.history_cn0, "C/N₀ 趋势")
+        self.report_tabs.currentChanged.connect(self.show_history_cn0)
         detail_layout.addWidget(self.report_tabs, 1)
         buttons = QHBoxLayout()
         self.open_report = self.button("浏览器打开报告", self.show_report)
@@ -386,8 +390,20 @@ class MainWindow(QMainWindow):
             if path.parent == selection[0] and path.name in {"report.csv", "task.json"} and path.is_file():
                 self.open_path(path)
 
+    def show_history_cn0(self, *_):
+        if self.report_tabs.currentWidget() is not self.history_cn0:
+            return
+        selection = self.selected()
+        if selection is None:
+            self.history_cn0.clear()
+        else:
+            path = selection[0] / "task.json"
+            if self.history_cn0.path != path:
+                self.history_cn0.load(path)
+
     def select_history(self, *_):
         selection = self.selected()
+        self.history_cn0.clear()
         self.report = None
         self.history_attempts.setRowCount(0)
         self.report_preview.clear()
@@ -415,6 +431,7 @@ class MainWindow(QMainWindow):
                     cell.setToolTip(cn0_display(item.get("raw"), detailed=True) if column == 7 else value)
                     self.history_attempts.setItem(row, column, cell)
             self.history_summary.setText(f"{beijing_time(task.get('started_utc'))} · {state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
+        self.show_history_cn0()
         self.set_busy(False)
 
     def start_run(self):

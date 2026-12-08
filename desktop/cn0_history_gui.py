@@ -13,7 +13,7 @@ from .cn0_history import BEIJING, load_history, plot_data, satellite_label
 class HistoryPlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(440, 280)
+        self.setMinimumSize(320, 240)
         self.segments, self.markers, self.keys = [], [], []
         self.selected = None
 
@@ -39,7 +39,8 @@ class HistoryPlot(QWidget):
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "本档无可绘制的卫星 C/N₀ 数据")
             return
         left, right, top = 58, self.width() - 22, 34
-        legend_rows = (len(keys) + 5) // 6
+        legend_columns = max(2, min(6, (right - left) // 60))
+        legend_rows = (len(keys) + legend_columns - 1) // legend_columns
         bottom = self.height() - 58 - legend_rows * 19
         if bottom <= top:
             return
@@ -96,37 +97,43 @@ class HistoryPlot(QWidget):
                     previous = point
         p.setClipping(False)
         for i, key in enumerate(keys):
-            xx = left + (i % 6) * (right - left) / 6
-            yy = bottom + 63 + (i // 6) * 19
+            xx = left + (i % legend_columns) * (right - left) / legend_columns
+            yy = bottom + 63 + (i // legend_columns) * 19
             p.setPen(QPen(self.color(key), 2))
             p.drawLine(QPointF(xx, yy - 4), QPointF(xx + 14, yy - 4))
             p.setPen(fg)
             p.drawText(QPointF(xx + 17, yy), satellite_label(key))
 
 
-class Cn0HistoryDialog(QDialog):
-    def __init__(self, parent=None, initial=None):
+class Cn0HistoryPanel(QWidget):
+    def __init__(self, parent=None, initial=None, *, allow_browse=True):
         super().__init__(parent)
-        self.setWindowTitle("卫星 C/N₀ 趋势 · 历史结果")
-        self.resize(980, 650)
         self.history = None
         self.path = None
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
-        browse = QPushButton("加载历史测试结果")
-        browse.clicked.connect(self.browse)
-        controls.addWidget(browse)
+        if allow_browse:
+            browse = QPushButton("加载历史测试结果")
+            browse.clicked.connect(self.browse)
+            controls.addWidget(browse)
         self.power = QComboBox()
         self.mode = QComboBox()
-        self.mode.addItem("逐帧时序（有原始事件时）", True)
-        self.mode.addItem("每轮 C/N₀ 快照", False)
+        self.mode.addItem("每轮快照", False)
+        self.mode.addItem("逐帧时序", True)
         self.satellite = QComboBox()
-        for caption, widget in (("功率档位", self.power), ("数据", self.mode), ("卫星", self.satellite)):
+        for caption, widget in (("功率档位", self.power), ("数据", self.mode)):
             controls.addWidget(QLabel(caption))
             controls.addWidget(widget)
         controls.addStretch()
         layout.addLayout(controls)
-        self.info = QLabel("请选择历史结果目录中的 task.json，无需连接仪表或手机。")
+        satellite_controls = QHBoxLayout()
+        satellite_controls.addWidget(QLabel("卫星"))
+        satellite_controls.addWidget(self.satellite)
+        satellite_controls.addStretch()
+        layout.addLayout(satellite_controls)
+        self.info = QLabel("请选择历史结果目录中的 task.json，无需连接仪表或手机。" if allow_browse
+                           else "选择左侧历史记录查看卫星 C/N₀ 趋势。")
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
         self.info.setWordWrap(True)
         layout.addWidget(self.info)
         self.plot = HistoryPlot()
@@ -147,14 +154,19 @@ class Cn0HistoryDialog(QDialog):
         if name:
             self.load(name)
 
+    def clear(self, message="选择左侧历史记录查看卫星 C/N₀ 趋势。"):
+        self.history = self.path = None
+        self.data = ([], [], [])
+        self.power.clear()
+        self.satellite.clear()
+        self.plot.set_data([], [], [], None)
+        self.info.setText(message)
+
     def load(self, path):
         try:
             history = load_history(path)
         except (ValueError, OSError, TypeError, OverflowError) as exc:
-            self.info.setText(f"加载失败：{exc}")
-            self.history = None
-            self.power.clear()
-            self.plot.set_data([], [], [], None)
+            self.clear(f"加载失败：{exc}")
             return
         self.history, self.path = history, Path(path)
         self.power.blockSignals(True)
@@ -189,3 +201,13 @@ class Cn0HistoryDialog(QDialog):
     def refresh_plot(self, *_):
         if self.history is not None and hasattr(self, "data"):
             self.plot.set_data(*self.data, self.satellite.currentData())
+
+
+class Cn0HistoryDialog(QDialog):
+    def __init__(self, parent=None, initial=None):
+        super().__init__(parent)
+        self.setWindowTitle("卫星 C/N₀ 趋势 · 历史结果")
+        self.resize(980, 650)
+        layout = QVBoxLayout(self)
+        self.panel = Cn0HistoryPanel(self, initial)
+        layout.addWidget(self.panel)
