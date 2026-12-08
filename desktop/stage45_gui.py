@@ -9,7 +9,7 @@ from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -282,42 +282,59 @@ class Stage45Page(QWidget):
         root.setContentsMargins(0, 5, 0, 0)
         page = QWidget()
         body = QVBoxLayout(page)
-        root.addWidget(scroll(page))
+        body.setContentsMargins(4, 4, 4, 4)
+        body.setSpacing(4)
+        self.setStyleSheet('QPushButton { padding: 3px 8px; min-height: 18px; } QLineEdit, QComboBox { padding: 2px 5px; min-height: 20px; }')
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.config_scroll = scroll(page)
+        self.splitter.addWidget(self.config_scroll)
+        root.addWidget(self.splitter)
 
-        panel, content = card("测试环境")
+        panel, content = card()
+        self.environment_panel = panel
+        content.setContentsMargins(8, 5, 8, 5)
+        content.setSpacing(3)
         self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
         self.phone_status = label("手机：USB 待检测", "muted", True)
         self.phone_status.setToolTip("USB 设备发现与手机采集服务 HELLO 检查是两个独立状态；APP 端口 18765 由程序自动转发。")
-        self.add_fields(content, CONNECTION, two=True)
-        content.addWidget(self.gss_status)
-        content.addWidget(self.phone_status)
+        self.add_fields(content, {"host": CONNECTION["host"]})
+        self.fields["scenario"] = QLineEdit(panel)
+        self.fields["scenario"].setReadOnly(True)
+        self.fields["scenario"].hide()
+        self.gss_status.setParent(panel)
+        self.gss_status.hide()
+        self.phone_status.setParent(panel)
+        self.phone_status.hide()
         self.phone_power = label("屏幕与后台状态待检查", "muted", True)
-        content.addWidget(self.phone_power)
+        self.phone_power.setParent(panel)
+        self.phone_power.hide()
         self.check_time = label("连接检查时间 —", "muted", True)
-        content.addWidget(self.check_time)
+        self.check_time.setParent(panel)
+        self.check_time.hide()
         self.add_fields(content, {"ephemeris_path": ENV["ephemeris_path"]})
         files = QHBoxLayout()
         self.ephemeris_browse = self.button("浏览星历文件…", self.choose_ephemeris)
         self.ephemeris_refresh = self.button("刷新星历", self.ephemeris_summary)
         files.addWidget(self.ephemeris_browse)
         files.addWidget(self.ephemeris_refresh)
-        files.addStretch()
-        content.addLayout(files)
+        path_grid = content.itemAt(content.count() - 1).layout()
+        path_grid.addLayout(files, 0, 2)
         self.ephemeris_status = label("", "muted", True)
         content.addWidget(self.ephemeris_status)
         self.ephemeris_data = None
         self.ephemeris_summary()
         self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
         content.addWidget(self.environment_status)
-        content.addWidget(label("星历按电脑当前时间检查；实际加载、场景时间和启用的 8 星仍需在仪表核对。", "muted", True))
-        self.confirmed = QCheckBox("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
-        content.addWidget(self.confirmed)
+        self.ephemeris_status.setToolTip("本地星历覆盖不代表仪表已加载；实际场景及8星仍需核对。")
+        self.confirmed = QCheckBox("现场条件已确认")
+        self.confirmed.setToolTip("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
+
         controls = QHBoxLayout()
         self.check_button = self.button("开始环境检查", lambda: self.begin("check"))
         self.rf_stop = self.button("停止仪表 RF", lambda: self.begin("rf_stop"))
         controls.addWidget(self.check_button)
         controls.addWidget(self.rf_stop)
-        controls.addStretch()
+        controls.addWidget(self.confirmed)
         content.addLayout(controls)
         self.time_status = label("场景时间：待对齐（STTIME 起始时间回读）", "muted", True)
         content.addWidget(self.time_status)
@@ -330,7 +347,9 @@ class Stage45Page(QWidget):
         time_controls.addWidget(self.time_sync_button)
         time_controls.addStretch()
         content.addLayout(time_controls)
+        self.environment_toggle = self.toggle(body, "测试环境", panel)
         body.addWidget(panel)
+        self.environment_toggle.setChecked(True)
 
         lane = QHBoxLayout()
         quick, q = card("快速测试")
@@ -397,17 +416,22 @@ class Stage45Page(QWidget):
         body.addLayout(lane)
 
         self.advanced, adv = card()
+        adv.setContentsMargins(8, 5, 8, 5)
+        adv.setSpacing(3)
         self.version = self.combo("version", ["6.00.02", "10.02.00"])
         form = QFormLayout()
         form.addRow("SimREPLAYplus 版本", self.version)
         adv.addLayout(form)
         self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True)
         self.fields["time"].setPlaceholderText("可选：从仪表记录 UTC")
-        adv.addWidget(label("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。", "muted", True))
+        self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
         self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
         body.addWidget(self.advanced)
 
+        body.addStretch(1)
         result, r = card("实时试验结果")
+        r.setContentsMargins(8, 5, 8, 5)
+        r.setSpacing(3)
         self.status = label("待开始", "heading", True)
         self.counts = label("", "muted")
         self.elapsed = label("用时 0 s", "muted")
@@ -415,17 +439,26 @@ class Stage45Page(QWidget):
         self.progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.progress.setRange(0, SAMPLES)
         self.progress.setValue(0)
-        for widget in (self.status, self.counts, self.elapsed, self.progress):
-            r.addWidget(widget)
+        r.addWidget(self.status)
+        stats = QHBoxLayout()
+        for widget in (self.counts, self.elapsed, self.progress):
+            stats.addWidget(widget)
+        r.addLayout(stats)
         self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "UTC"))
         header = self.attempts.horizontalHeader()
         for column in (0, 1, 2, 3, 4, 5, 6, 8):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.attempts.setMinimumHeight(250)
-        r.addWidget(self.attempts)
-        body.addWidget(result)
+        self.attempts.setMinimumHeight(100)
+        r.addWidget(self.attempts, 1)
+        self.splitter.addWidget(result)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([300, 500])
 
-        reports, rep = card("日志与报告")
+        reports, rep = card()
+        rep.setContentsMargins(6, 3, 6, 3)
+        rep.setSpacing(3)
         files = QHBoxLayout()
         self.open_report = self.button("打开导出报告", lambda: self.open_path(self.report))
         self.open_folder = self.button("打开结果目录", lambda: self.open_path(self.output))
@@ -445,7 +478,11 @@ class Stage45Page(QWidget):
         log_layout.addWidget(self.log_view)
         self.toggle(rep, "显示日志", logs)
         rep.addWidget(logs)
-        body.addWidget(reports)
+        r.addWidget(reports)
+        self.environment_status.setWordWrap(False)
+        self.environment_status.setToolTip(self.environment_status.text())
+        self.environment_toggle.toggled.connect(lambda _: self.update_environment_header())
+        self.update_environment_header()
 
         self.clock = QTimer(self)
         self.clock.setInterval(500)
@@ -458,6 +495,8 @@ class Stage45Page(QWidget):
         self.fields["ephemeris_path"].textChanged.connect(self.invalidate_confirmation)
         self.fields["ephemeris_path"].textChanged.connect(lambda *_: self.environment_status.setText("星历路径已更改，请重新环境检查"))
         self.version.currentIndexChanged.connect(self.invalidate)
+        self.fields["ephemeris_path"].textChanged.connect(lambda *_: self.update_environment_header())
+        self.confirmed.toggled.connect(lambda _: self.update_environment_header())
         self.reset_counts()
         self.refresh(False)
 
@@ -483,6 +522,8 @@ class Stage45Page(QWidget):
 
     def add_fields(self, layout, definitions, two=False):
         grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(3)
         for index, (key, (name, default)) in enumerate(definitions.items()):
             widget = QLineEdit("" if key == "scenario" else str(self.settings.value(key, default)))
             widget.setAccessibleName(name)
@@ -518,7 +559,17 @@ class Stage45Page(QWidget):
     def set_ephemeris_data(self, data):
         old = self.ephemeris_data
         self.ephemeris_data = data
-        self.ephemeris_status.setText(ephemeris_description(data))
+        detail = ephemeris_description(data)
+        self.ephemeris_status.setToolTip(detail)
+        validity = (data or {}).get("validity")
+        start = (data or {}).get("valid_from_beijing")
+        end = (data or {}).get("valid_until_beijing")
+        if start and end:
+            start = datetime.fromisoformat(start).strftime("%m-%d %H:%M")
+            end = datetime.fromisoformat(end).strftime("%m-%d %H:%M")
+            self.ephemeris_status.setText(f"星历：{start} 至 {end}（北京时间） · " + ("有效" if validity == "COVERED" else "待核对"))
+        else:
+            self.ephemeris_status.setText("星历：未选择" if not data else "星历：有效期待核对")
         def identity(value):
             return tuple(value.get(k) for k in ("file", "size_bytes", "mtime_ns")) if value else None
         changed = identity(old) != identity(data) or (
@@ -534,6 +585,15 @@ class Stage45Page(QWidget):
         if hasattr(self, "established") and hasattr(self, "confirmed") and not self.window.mock_mode:
             if changed or not readable:
                 self.established = False
+        self.update_environment_header()
+
+    def update_environment_header(self):
+        if not hasattr(self, "environment_toggle"):
+            return
+        detail = self.environment_status.text()
+        summary = detail.split(" · ", 1)[0]
+        self.environment_toggle.setText(("▾" if self.environment_toggle.isChecked() else "▸") + " 测试环境 · " + summary)
+        self.environment_toggle.setToolTip("\n".join(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)))
 
     def invalidate_confirmation(self, *_):
         self.current_power = None
@@ -553,6 +613,7 @@ class Stage45Page(QWidget):
         self.check_time.setText("连接检查时间 —")
         self.time_status.setText("场景时间：待对齐（STTIME 起始时间回读）")
         self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
+        self.update_environment_header()
 
     def show_usb_pending(self):
         device = self.window.serial.currentData()
@@ -574,6 +635,8 @@ class Stage45Page(QWidget):
     def reject_start(self, message):
         detail = "未启动： " + str(message)
         self.set_action_status(detail)
+        if not self.established or not self.confirmed.isChecked():
+            self.environment_toggle.setChecked(True)
         self.add_log("ERROR", detail)
         if not self.worker:
             self.window.show_state("PAUSED", detail)
@@ -588,6 +651,7 @@ class Stage45Page(QWidget):
         if action == "check":
             self.invalidate()
             self.environment_status.setText("正在检查仪表、手机及星历…")
+            self.update_environment_header()
         v = {key: field.text().strip() for key, field in self.fields.items()}
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
@@ -743,6 +807,7 @@ class Stage45Page(QWidget):
             self.gss_status.setText(f"GSS7000：{'连接正常 · 场景已加载' if loaded else '场景未就绪'} · "
                                     f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'}")
+            self.add_log("INFO", self.gss_status.text() + " · 场景：" + self.fields["scenario"].text())
         elif kind == "TIME_SYNC":
             self.current_power = None
             self.power_label.setText("场景时间已对齐 · 功率待重新设置")
@@ -839,6 +904,8 @@ class Stage45Page(QWidget):
             if self.worker.action == "quick":
                 self.recent.setText(f"最近快速结果 {data['status']} · TTFF {quantity(data.get('ttff_s'), 's')}")
 
+        self.update_environment_header()
+
     def complete(self, result):
         state = result["status"]
         if state == "CHECKED":
@@ -855,6 +922,8 @@ class Stage45Page(QWidget):
                 summary += " · 本地星历覆盖待核对，请确认仪表场景时间及星历有效性"
                 self.environment_status.setText(summary)
             self.set_action_status(summary + (" · 确认现场条件后开始" if self.established else ""))
+            self.environment_status.setToolTip(summary)
+            self.update_environment_header()
         elif state == "TIME_SYNCED":
             self.set_action_status("场景起始时间对齐完成，仪表运行中；不需要重新环境检查")
         elif state == "POWER":
