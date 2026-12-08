@@ -104,10 +104,22 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert report != page.report and report.is_file() and page.report.is_file()
         window.tabs.setCurrentWidget(window.history_page)
         assert window.history.rowCount() == 2
+        assert page.report.parent.parent.name == __import__('datetime').datetime.now(__import__('datetime').timezone(__import__('datetime').timedelta(hours=8))).date().isoformat()
+        assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
         assert window.history_attempts.rowCount() == 20
         assert window.report == page.report.resolve()
         assert window.open_report.isEnabled()
         assert window.open_folder.isEnabled()
+        window.history.selectRow(1)
+        assert window.report == report.resolve()
+        assert window.history_attempts.rowCount() == 3
+        assert '快速试验' in window.report_preview.toPlainText()
+        window.history_mode.setCurrentIndex(window.history_mode.findData('fixed'))
+        assert window.history.rowCount() == 1
+        assert window.history_attempts.rowCount() == 20
+        window.history_mode.setCurrentIndex(0)
+        assert window.history.rowCount() == 2
+        assert str((tmp_path / 'output').resolve()) in page.settings.value('report_roots')
         page.settings.sync()
         settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                              "GNSS-Sensitivity", "Workflow-v0.2")

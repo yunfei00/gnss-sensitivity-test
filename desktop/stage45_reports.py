@@ -1,5 +1,7 @@
 """CSV and HTML views over the persistently stored task evidence."""
 import csv
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from html import escape
 import json
 from pathlib import Path
@@ -10,6 +12,23 @@ MODES = {"quick": "快速试验", "fixed": "固定功率", "search": "临界点�
 COLUMNS = ("number", "power_dbm", "elapsed_s", "ttff_s", "horizontal_error_m",
            "visible_satellites", "used_in_fix", "status", "reason", "utc")
 SCREEN_COLUMNS = ("display_during_sample", "wake_lock_held", "battery_level", "charging")
+BEIJING = timezone(timedelta(hours=8))
+
+
+def beijing_time(value):
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            return "—"
+        return moment.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def dated_task_directory(root, mode, now=None):
+    moment = (now or datetime.now(timezone.utc)).astimezone(BEIJING)
+    name = f"{moment:%H-%M-%S}_{MODES[mode]}_{uuid4().hex}"
+    return Path(root) / moment.strftime("%Y-%m-%d") / name
 
 
 def screen_columns(row):
@@ -69,7 +88,8 @@ section{{background:white;padding:18px;margin:12px 0;border:1px solid #d6e0eb;bo
 table{{width:100%;border-collapse:collapse}}th,td{{padding:7px 9px;text-align:left;border-bottom:1px solid #d6e0eb}}
 th{{background:#e6eef7;white-space:nowrap}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
 </style><header><h1>GNSS 灵敏度测试 · {heading}</h1>
-<p>{'MOCK 合成数据' if task['mock'] else '现场测试'} · {sample_info} · {escape(task['run_id'])}</p></header>
+<p>{'MOCK 合成数据' if task['mock'] else '现场测试'} · {sample_info} · {escape(task['run_id'])}</p>
+<p>开始：{beijing_time(task.get('started_utc'))} · 结束：{beijing_time(task.get('finished_utc'))}（北京时间）</p></header>
 <main><section><strong>{escape(task['status'])}</strong> · {explanation} · 确认临界点 {threshold_text}
 {qualification}{power_note}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
 <section><h2>档位汇总</h2><table><thead>{cells(powers, 'th')}</thead><tbody>{power_rows}</tbody></table></section>

@@ -31,3 +31,15 @@ def test_report_labels_command_only_power_as_nominal(tmp_path):
     task_file.write_text(json.dumps(task), encoding="utf8")
     html, _ = export_stage45(tmp_path)
     assert "实际 RF 功率未独立测量或回读" in html.read_text(encoding="utf8")
+
+
+def test_dated_task_directory_uses_beijing_and_never_reuses_name(tmp_path):
+    from datetime import datetime, timezone
+    from desktop.stage45_reports import dated_task_directory, beijing_time
+    now = datetime(2026, 12, 7, 16, 0, 1, tzinfo=timezone.utc)
+    first = dated_task_directory(tmp_path, "quick", now)
+    second = dated_task_directory(tmp_path, "quick", now)
+    assert first.parent.name == "2026-12-08"
+    assert first.name.startswith("00-00-01_快速试验_")
+    assert first != second
+    assert beijing_time(now.isoformat()) == "2026-12-08 00:00:01"

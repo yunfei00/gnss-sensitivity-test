@@ -6,10 +6,11 @@ from pathlib import Path
 from threading import Event, Lock
 
 from dotenv import load_dotenv
-from PySide6.QtCore import QSignalBlocker, QThread, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, QUrl, Signal, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout,
-                               QInputDialog, QMainWindow, QPushButton, QTabWidget, QTableWidgetItem,
+                               QInputDialog, QMainWindow, QPushButton, QSplitter, QTabWidget, QTableWidgetItem, QTextBrowser,
+                               QHeaderView,
                                QVBoxLayout, QWidget)
 
 from . import __version__
@@ -18,6 +19,7 @@ from .gss_debug import GssDebugPage
 from .stage45_gui import Stage45Page
 from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .presentation import quantity, reason_text, state_text
+from .stage45_reports import beijing_time, MODES
 from .widgets import STYLE, card, label, table
 
 
@@ -73,6 +75,7 @@ class MainWindow(QMainWindow):
         self.report = None
         self.entries = []
         self.result_roots = set()
+        self.history_tasks = []
         self.mock_mode = None
         self.setWindowTitle(f"GNSS 灵敏度测试 · 操作台 · v{__version__}")
         self.setMinimumSize(880, 440)
@@ -131,6 +134,10 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         body.addWidget(self.tabs, 1)
         self.build_stage45()
+        stored_roots = self.stage45_page.settings.value("report_roots", [])
+        if isinstance(stored_roots, str):
+            stored_roots = [stored_roots] if stored_roots else []
+        self.result_roots.update(Path(value).resolve() for value in (stored_roots or []))
         self.build_history()
         self.debug_page = UsbDebugPage(self)
         self.tabs.addTab(self.debug_page, "设备调试")
@@ -161,26 +168,60 @@ class MainWindow(QMainWindow):
     def build_history(self):
         page = QWidget()
         panel = QVBoxLayout(page)
-        panel.setContentsMargins(0, 10, 0, 0)
-        panel.setSpacing(10)
-        records, records_layout = card("历史运行")
-        self.history = table(("开始时间 (UTC)", "模式", "状态", "最弱通过档", "运行 ID"))
+        panel.setContentsMargins(0, 4, 0, 0)
+        panel.setSpacing(5)
+        controls = QHBoxLayout()
+        self.history_date = QComboBox()
+        self.history_date.addItem("全部日期", None)
+        self.history_mode = QComboBox()
+        self.history_mode.addItem("全部类型", None)
+        for mode, title in MODES.items():
+            self.history_mode.addItem(title, mode)
+        controls.addWidget(self.history_date)
+        controls.addWidget(self.history_mode)
+        controls.addWidget(self.button("刷新报告", lambda: self.reload_history()))
+        controls.addStretch()
+        self.history_total = label("0 份报告", "muted")
+        controls.addWidget(self.history_total)
+        panel.addLayout(controls)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        records, records_layout = card("历史报告")
+        records_layout.setContentsMargins(8, 6, 8, 6)
+        self.history = table(("开始时间 (北京时间)", "类型", "状态", "最弱通过档"))
+        header = self.history.horizontalHeader()
+        for column in (0, 1, 2, 3):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.history.currentCellChanged.connect(self.select_history)
         records_layout.addWidget(self.history, 1)
+        splitter.addWidget(records)
+        detail, detail_layout = card()
+        detail_layout.setContentsMargins(8, 6, 8, 6)
         self.history_summary = label("暂无运行记录", "muted", wrap=True)
-        records_layout.addWidget(self.history_summary)
+        detail_layout.addWidget(self.history_summary)
+        self.report_tabs = QTabWidget()
+        self.report_preview = QTextBrowser()
+        self.report_preview.setOpenLinks(False)
+        self.report_preview.setOpenExternalLinks(False)
+        self.report_preview.anchorClicked.connect(self.open_report_attachment)
+        self.report_tabs.addTab(self.report_preview, "报告预览")
+        self.history_attempts = table(HISTORY_COLUMNS)
+        self.report_tabs.addTab(self.history_attempts, "试验明细")
+        detail_layout.addWidget(self.report_tabs, 1)
         buttons = QHBoxLayout()
-        self.open_report = self.button("打开 HTML 报告", self.show_report)
+        self.open_report = self.button("浏览器打开报告", self.show_report)
         self.open_folder = self.button("打开数据目录", self.show_folder)
         for button in (self.open_report, self.open_folder):
             buttons.addWidget(button)
         buttons.addStretch()
-        records_layout.addLayout(buttons)
-        panel.addWidget(records, 1)
-        detail, detail_layout = card("选中运行的试验明细")
-        self.history_attempts = table(HISTORY_COLUMNS)
-        detail_layout.addWidget(self.history_attempts, 1)
-        panel.addWidget(detail, 1)
+        detail_layout.addLayout(buttons)
+        splitter.addWidget(detail)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([350, 650])
+        panel.addWidget(splitter, 1)
+        self.history_date.currentIndexChanged.connect(lambda _: self.filter_history())
+        self.history_mode.currentIndexChanged.connect(lambda _: self.filter_history())
         self.history_page = page
         self.tabs.addTab(page, "历史与报告")
 
@@ -273,47 +314,95 @@ class MainWindow(QMainWindow):
         row = self.history.currentRow()
         return self.entries[row] if 0 <= row < len(self.entries) else None
 
-    def reload_history(self, preferred=None):
+    def remember_report_root(self, root):
+        self.result_roots.add(Path(root).resolve())
+        self.stage45_page.settings.setValue("report_roots", sorted(str(p) for p in self.result_roots))
+        self.stage45_page.settings.sync()
+
+    def reload_history(self, preferred=None, select_latest=False):
         prior = self.selected()
-        preferred = preferred or (prior[1]["run_id"] if prior else None)
+        preferred = preferred or (prior[1]["run_id"] if prior and not select_latest else None)
         folder = self.stage45_page.fields["folder"].text().strip() or "results/v0.2"
-        self.result_roots.add(Path(folder).resolve())
-        entries = []
+        self.remember_report_root(folder)
+        entries = {}
         for root in self.result_roots:
-            for path in root.glob("*/task.json"):
+            # New day/task layout and flat v0.2 candidate directories only.
+            for path in (*root.glob("*/*/task.json"), *root.glob("*/task.json")):
                 try:
                     task = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(task, dict) or not task.get("run_id") or not isinstance(task.get("levels"), list):
+                    if not isinstance(task, dict) or not isinstance(task.get("run_id"), str) or not isinstance(task.get("levels"), list):
                         continue
-                    entries.append((path.parent, task))
+                    entries[path.parent.resolve()] = task
                 except (OSError, ValueError):
                     continue
-        self.entries = sorted(entries, key=lambda entry: entry[1].get("started_utc", ""), reverse=True)
+        self.history_tasks = sorted(entries.items(), key=lambda entry: entry[1].get("started_utc", ""), reverse=True)
+        date = self.history_date.currentData()
+        dates = sorted({beijing_time(task.get("started_utc"))[:10] for _, task in self.history_tasks
+                        if beijing_time(task.get("started_utc")) != "—"}, reverse=True)
+        with QSignalBlocker(self.history_date):
+            self.history_date.clear()
+            self.history_date.addItem("全部日期", None)
+            for day in dates:
+                self.history_date.addItem(day, day)
+            index = self.history_date.findData(date)
+            self.history_date.setCurrentIndex(max(index, 0))
+        self.filter_history(preferred)
+
+    def filter_history(self, preferred=None):
+        date, mode = self.history_date.currentData(), self.history_mode.currentData()
+        self.entries = [(directory, task) for directory, task in self.history_tasks
+                        if (date is None or beijing_time(task.get("started_utc"))[:10] == date)
+                        and (mode is None or task.get("mode") == mode)]
+        self.history_total.setText(f"{len(self.entries)} / {len(self.history_tasks)} 份记录")
         with QSignalBlocker(self.history):
+            self.history.clearContents()
             self.history.setRowCount(len(self.entries))
-            for row, (_, task) in enumerate(self.entries):
+            for row, (directory, task) in enumerate(self.entries):
                 passed = task.get("quick_candidate_dbm") if task.get("mode") == "quick" else task.get("weakest_tested_pass_dbm")
-                values = (task.get("started_utc", "")[:19].replace("T", " "),
-                          ("MOCK · " if task.get("mock") else "现场 · ") + {"quick":"快速","fixed":"固定","search":"搜索"}.get(task.get("mode"), "未知"),
-                          state_text(task.get("status")), quantity(passed, "dBm"), task["run_id"][:8])
+                values = (beijing_time(task.get("started_utc")),
+                          ("MOCK · " if task.get("mock") else "") + MODES.get(task.get("mode"), "未知"),
+                          state_text(task.get("status")), quantity(passed, "dBm"))
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
-                    item.setToolTip(task["run_id"] if column == 4 else value)
+                    item.setToolTip(f"{task['run_id']}\\n{directory}")
                     self.history.setItem(row, column, item)
             if self.entries:
                 row = next((i for i, (_, task) in enumerate(self.entries) if task["run_id"] == preferred), 0)
                 self.history.selectRow(row)
         self.select_history()
 
+    def open_report_attachment(self, url):
+        selection = self.selected()
+        if selection is None:
+            return
+        # Only the two known local attachments of the selected report are opened.
+        if url.isRelative():
+            url = QUrl.fromLocalFile(str(selection[0] / url.toString()))
+        if url.isLocalFile():
+            path = Path(url.toLocalFile()).resolve()
+            if path.parent == selection[0] and path.name in {"report.csv", "task.json"} and path.is_file():
+                self.open_path(path)
+
     def select_history(self, *_):
         selection = self.selected()
         self.report = None
         self.history_attempts.setRowCount(0)
+        self.report_preview.clear()
+        self.report_preview.setHtml("<p>选择左侧历史记录查看报告。</p>")
         self.history_summary.setText("暂无运行记录" if not self.entries else "选择一条运行查看试验和报告")
         if selection is not None:
             directory, task = selection
             candidate = directory / "report.html"
             self.report = candidate if candidate.is_file() else None
+            if self.report is not None:
+                try:
+                    self.report_preview.document().setBaseUrl(QUrl.fromLocalFile(str(directory) + "/"))
+                    self.report_preview.setHtml(self.report.read_text(encoding="utf-8"))
+                    self.report_preview.verticalScrollBar().setValue(0)
+                except (OSError, UnicodeError):
+                    self.report_preview.setPlainText("报告无法读取，可查看试验明细或打开数据目录。")
+            else:
+                self.report_preview.setPlainText("该任务尚未生成 HTML 报告，可查看已保存的试验明细。")
             attempts = [item for level in task["levels"] for item in level.get("attempts", [])]
             self.history_attempts.setRowCount(len(attempts))
             for row, item in enumerate(attempts):
@@ -324,7 +413,7 @@ class MainWindow(QMainWindow):
                     cell = QTableWidgetItem(value)
                     cell.setToolTip(value)
                     self.history_attempts.setItem(row, column, cell)
-            self.history_summary.setText(f"{state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
+            self.history_summary.setText(f"{beijing_time(task.get('started_utc'))} · {state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
         self.set_busy(False)
 
     def start_run(self):

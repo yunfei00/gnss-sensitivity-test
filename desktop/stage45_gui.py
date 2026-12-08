@@ -24,7 +24,7 @@ from .stage4_fixed import TaskStop, TestPlan, run_task
 from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
-from .stage45_reports import MODES, export_stage45
+from .stage45_reports import MODES, export_stage45, dated_task_directory
 from .storage import Store
 from .transports import AdbTransport
 from .widgets import card, label, scroll, table
@@ -757,7 +757,10 @@ class Stage45Page(QWidget):
             if key != "scenario":
                 self.settings.setValue(key, v[key])
         self.settings.sync()
-        directory = Path(v["folder"] or "results/v0.2") / str(uuid4())
+        root = Path(v["folder"] or "results/v0.2").resolve()
+        directory = dated_task_directory(root, action) if plan else root / str(uuid4())
+        if plan:
+            w.remember_report_root(root)
         self.worker = WorkflowWorker(action, v, mock, usb, w.adb, directory, plan)
         if plan:
             if action == "quick":
@@ -1018,8 +1021,7 @@ class Stage45Page(QWidget):
         self.clock.stop()
         self.window.update_usb(self.window.adb_monitor.release())
         if worker.plan:
-            self.window.result_roots.add(worker.directory.parent.resolve())
-            self.window.reload_history()
+            self.window.reload_history(select_latest=True)
         self.window.set_busy(False)
         if self.window.closing:
             self.window.close()
