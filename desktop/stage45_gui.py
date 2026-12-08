@@ -858,6 +858,8 @@ class Stage45Page(QWidget):
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
+            if not mock and action == "search" and v["query"] and float(v["tolerance"]) >= plan.search_precision_db / 2:
+                raise ValueError("有功率回读时，核验容差必须小于搜索精度的一半")
             if not mock and action not in ("rf_stop", "time_sync"):
                 if action == "check":
                     if device is not None:

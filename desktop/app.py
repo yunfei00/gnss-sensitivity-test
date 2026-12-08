@@ -406,7 +406,7 @@ class MainWindow(QMainWindow):
             attempts = [item for level in task["levels"] for item in level.get("attempts", [])]
             self.history_attempts.setRowCount(len(attempts))
             for row, item in enumerate(attempts):
-                values = (quantity(item.get("number")), quantity(item.get("power_dbm"), digits=1),
+                values = (quantity(item.get("number")), quantity(item.get("power_dbm")),
                           quantity(item.get("ttff_s"), digits=3), quantity(item.get("horizontal_error_m"), digits=2),
                           quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")),
                           cn0_display(item.get("raw")), quantity(item.get("elapsed_s"), digits=1), beijing_time(item.get("utc")))
