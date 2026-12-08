@@ -1,4 +1,5 @@
 from time import monotonic, sleep
+from datetime import datetime, timedelta, timezone
 import re
 
 from PySide6.QtCore import QSettings
@@ -101,7 +102,11 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         wait_for_worker()
         assert page.attempts.rowCount() == 20 and page.progress.value() == 20
         assert page.attempts.item(0, 3).text() == "9.00"
-        assert page.attempts.item(0, 8).toolTip().endswith("+00:00")
+        assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
+        timestamp = page.attempts.item(0, 8)
+        assert timestamp.toolTip().endswith("+00:00")
+        expected = datetime.fromisoformat(timestamp.toolTip()).astimezone(timezone(timedelta(hours=8)))
+        assert timestamp.text() == expected.strftime("%Y-%m-%d %H:%M:%S")
         assert "固定功率测试完成" in page.status.text()
         assert "已完成" in window.state.text()
         assert report != page.report and report.is_file() and page.report.is_file()

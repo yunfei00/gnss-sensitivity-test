@@ -24,7 +24,7 @@ from .stage4_fixed import TaskStop, TestPlan, run_task
 from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
-from .stage45_reports import MODES, export_stage45, dated_task_directory
+from .stage45_reports import MODES, export_stage45, dated_task_directory, beijing_time
 from .storage import Store
 from .transports import AdbTransport
 from .widgets import card, label, scroll, table
@@ -451,7 +451,7 @@ class Stage45Page(QWidget):
         for widget in (self.counts, self.elapsed, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
-        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "UTC"))
+        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间"))
         header = self.attempts.horizontalHeader()
         for column in (0, 1, 2, 3, 4, 5, 6, 8):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -921,8 +921,8 @@ class Stage45Page(QWidget):
                 raw = data.get(key)
                 if key == "reason":
                     value = reason_text(raw)
-                elif key == "utc" and raw:
-                    value = raw.removesuffix("+00:00").replace("T", " ").split(".", 1)[0]
+                elif key == "utc":
+                    value = beijing_time(raw)
                 else:
                     value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2}.get(key))
                 item = QTableWidgetItem(value)
