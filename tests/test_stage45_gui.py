@@ -65,6 +65,8 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         quick_button.click()
         assert page.worker is not None
         assert "已启动" in page.quick_status.text()
+        assert not page.environment_panel.isVisible() and not page.advanced.isVisible()
+        assert page.attempts.isVisible()
         original = page.worker
         assert not page.formal.isEnabled()
         assert page.quick_stop.isEnabled()
@@ -125,6 +127,8 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
         assert page.ephemeris_refresh.text() == "刷新星历"
         assert page.check_button.text() == "开始环境检查"
         assert page.advanced.isAncestorOf(page.fields["lat"])
+        assert page.fields["lat"].maximumWidth() == 135
+        assert page.fields["host"].maximumWidth() == 230
         assert "cold" not in page.fields
         assert not page.settings.contains("cold")
         assert "18765" not in page.phone_status.text()
@@ -132,6 +136,8 @@ def test_environment_uses_live_scenario_and_explicit_evidence(tmp_path, monkeypa
                                "state": 5, "checked_utc": "2026-12-07T00:00:00+00:00"})
         assert page.fields["scenario"].text() == "GPS static"
         assert "运行中" in page.gss_status.text()
+        assert "GPS static" in page.environment_toggle.toolTip()
+        assert any("当前仪表场景：GPS static" in line for _, line in page.logs)
         assert "连接检查 UTC" in page.check_time.text()
         assert page.time_sync_button.text() == "立即对齐时间"
         assert page.auto_time_sync.isChecked()

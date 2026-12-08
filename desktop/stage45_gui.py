@@ -297,7 +297,7 @@ class Stage45Page(QWidget):
         self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
         self.phone_status = label("手机：USB 待检测", "muted", True)
         self.phone_status.setToolTip("USB 设备发现与手机采集服务 HELLO 检查是两个独立状态；APP 端口 18765 由程序自动转发。")
-        self.add_fields(content, {"host": CONNECTION["host"]})
+        self.add_fields(content, {"host": CONNECTION["host"]}, compact=True)
         self.fields["scenario"] = QLineEdit(panel)
         self.fields["scenario"].setReadOnly(True)
         self.fields["scenario"].hide()
@@ -325,7 +325,6 @@ class Stage45Page(QWidget):
         self.ephemeris_summary()
         self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
         content.addWidget(self.environment_status)
-        self.ephemeris_status.setToolTip("本地星历覆盖不代表仪表已加载；实际场景及8星仍需核对。")
         self.confirmed = QCheckBox("现场条件已确认")
         self.confirmed.setToolTip("已在仪表核对星历有效性、场景时间、静态真值及仅 8 颗 GPS；屏蔽箱、RF、真实 SIM LTE 已确认")
 
@@ -353,6 +352,8 @@ class Stage45Page(QWidget):
 
         lane = QHBoxLayout()
         quick, q = card("快速测试")
+        q.setContentsMargins(8, 5, 8, 5)
+        q.setSpacing(3)
         self.power_label = label("功率未确认", "heading")
         q.addWidget(self.power_label)
         self.add_fields(q, QUICK)
@@ -391,6 +392,8 @@ class Stage45Page(QWidget):
         lane.addWidget(quick, 1)
 
         formal, f = card("正式测试")
+        f.setContentsMargins(8, 5, 8, 5)
+        f.setSpacing(3)
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
         f.addWidget(self.mode)
         self.add_fields(f, START)
@@ -422,7 +425,7 @@ class Stage45Page(QWidget):
         form = QFormLayout()
         form.addRow("SimREPLAYplus 版本", self.version)
         adv.addLayout(form)
-        self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True)
+        self.add_fields(adv, {**MANUAL_ENV, "port": ENV["port"], **ADV}, two=True, compact=True)
         self.fields["time"].setPlaceholderText("可选：从仪表记录 UTC")
         self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
         self.advanced_toggle = self.toggle(body, "高级参数", self.advanced)
@@ -524,10 +527,13 @@ class Stage45Page(QWidget):
         widget.currentTextChanged.connect(lambda value: self.settings.setValue(key, value))
         return widget
 
-    def add_fields(self, layout, definitions, two=False):
+    def add_fields(self, layout, definitions, two=False, compact=False):
         grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(3)
+        if compact:
+            grid.setAlignment(Qt.AlignmentFlag.AlignLeft)
         for index, (key, (name, default)) in enumerate(definitions.items()):
             widget = QLineEdit("" if key == "scenario" else str(self.settings.value(key, default)))
             widget.setAccessibleName(name)
@@ -539,7 +545,12 @@ class Stage45Page(QWidget):
                 widget.editingFinished.connect(lambda key=key, widget=widget: self.settings.setValue(key, widget.text()))
             self.fields[key] = widget
             row, column = divmod(index, 2 if two else 1)
-            grid.addWidget(label(name), row, column * 2)
+            caption = label(name)
+            if compact:
+                widget.setMaximumWidth(230 if key in {"host", "time", "calibration", "plane", "query", "folder"} else 135)
+                widget.setToolTip(name)
+                caption.setToolTip(name)
+            grid.addWidget(caption, row, column * 2)
             grid.addWidget(widget, row, column * 2 + 1)
         layout.addLayout(grid)
 
@@ -568,12 +579,18 @@ class Stage45Page(QWidget):
         validity = (data or {}).get("validity")
         start = (data or {}).get("valid_from_beijing")
         end = (data or {}).get("valid_until_beijing")
+        state = {"COVERED": "有效", "EXPIRED": "过期", "NOT_YET_VALID": "尚未生效",
+                 "INSUFFICIENT": "覆盖不足", "NOT_VERIFIED": "待核对"}.get(validity, "待核对")
         if start and end:
             start = datetime.fromisoformat(start).strftime("%m-%d %H:%M")
             end = datetime.fromisoformat(end).strftime("%m-%d %H:%M")
-            self.ephemeris_status.setText(f"星历：{start} 至 {end}（北京时间） · " + ("有效" if validity == "COVERED" else "待核对"))
+            self.ephemeris_status.setText(f"星历：{state} · {start} 至 {end}（北京时间）")
+        elif not data:
+            self.ephemeris_status.setText("星历：未选择")
+        elif data.get("status") != "GPS_EPOCHS_READ":
+            self.ephemeris_status.setText("星历：不可读")
         else:
-            self.ephemeris_status.setText("星历：未选择" if not data else "星历：有效期待核对")
+            self.ephemeris_status.setText(f"星历：{state} · 有效期待核对")
         def identity(value):
             return tuple(value.get(k) for k in ("file", "size_bytes", "mtime_ns")) if value else None
         changed = identity(old) != identity(data) or (
@@ -596,9 +613,14 @@ class Stage45Page(QWidget):
             return
         detail = self.environment_status.text()
         summary = detail.split(" · ", 1)[0]
+        summary = summary.replace("环境检查：", "").replace("环境检查 ", "")
+        if summary.startswith("待检查"):
+            summary = "待检查"
         self.environment_toggle.setText(("▾" if self.environment_toggle.isChecked() else "▸") + " 测试环境 · " + summary)
         self.environment_status.setToolTip(detail)
-        self.environment_toggle.setToolTip("\n".join(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)))
+        self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
+                                                     "场景：" + (self.fields["scenario"].text() or "未读取"),
+                                                     self.ephemeris_status.toolTip()]))
 
     def invalidate_confirmation(self, *_):
         self.current_power = None
@@ -753,6 +775,8 @@ class Stage45Page(QWidget):
             self.time_status.setText("场景时间：正在对齐…")
         self.set_action_status(f"{MODES.get(action, action)}：已启动，正在预检或操作仪表")
         if plan:
+            self.environment_toggle.setChecked(False)
+            self.advanced_toggle.setChecked(False)
             w.show_state("PRECHECK", MODES[action])
         self.started = monotonic()
         self.clock.start()
@@ -812,6 +836,7 @@ class Stage45Page(QWidget):
             self.gss_status.setText(f"GSS7000：{'连接正常 · 场景已加载' if loaded else '场景未就绪'} · "
                                     f"{data['identity']} · {STATES.get(data['state'], '未知')} (状态 {data['state']})")
             self.check_time.setText(f"连接检查 UTC：{data.get('checked_utc') or 'MOCK'}")
+            self.add_log("INFO", "当前仪表场景：" + self.fields["scenario"].text())
             self.add_log("INFO", self.gss_status.text() + " · 场景：" + self.fields["scenario"].text())
         elif kind == "TIME_SYNC":
             self.current_power = None
@@ -922,11 +947,11 @@ class Stage45Page(QWidget):
             count = sum(bool(ok) for _, ok in checks)
             summary = "环境检查 " + ("通过" if result["ready"] else "有警告" if self.established else "未通过") + f"（{count}/3） · " + " / ".join(
                 name + ("正常" if ok else "异常或未验证") for name, ok in checks)
-            self.environment_status.setText(summary)
+            self.environment_status.setText("环境检查 正常（3/3）" if result["ready"] else summary.split(" · ", 1)[0])
             if self.established and not result["ready"]:
                 summary += " · 本地星历覆盖待核对，请确认仪表场景时间及星历有效性"
-                self.environment_status.setText(summary)
-            self.set_action_status(summary + (" · 确认现场条件后开始" if self.established else ""))
+            self.set_action_status(self.environment_status.text() + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
+            self.add_log("INFO", summary)
             self.environment_status.setToolTip(summary)
             self.update_environment_header()
         elif state == "TIME_SYNCED":
