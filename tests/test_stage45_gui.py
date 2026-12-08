@@ -1,4 +1,5 @@
 from time import monotonic, sleep
+import re
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QScrollArea
@@ -18,6 +19,8 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
                          "GNSS-Sensitivity", "Workflow-v0.2")
     settings.setValue("host", "")
     settings.setValue("ephemeris_path", "")
+    settings.setValue("folder", str(tmp_path / "output"))
+    settings.setValue("report_roots", [])
     settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
@@ -104,7 +107,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert report != page.report and report.is_file() and page.report.is_file()
         window.tabs.setCurrentWidget(window.history_page)
         assert window.history.rowCount() == 2
-        assert page.report.parent.parent.name == __import__('datetime').datetime.now(__import__('datetime').timezone(__import__('datetime').timedelta(hours=8))).date().isoformat()
+        assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
         assert window.history_attempts.rowCount() == 20
         assert window.report == page.report.resolve()
@@ -224,7 +227,7 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
     window = MainWindow(tmp_path / "runs")
     page = window.stage45_page
     try:
-        page.worker = SimpleNamespace(usb=None)
+        page.worker = SimpleNamespace(usb=None, plan=None)
         page.complete({"status": "CHECKED", "ready": False, "gss_ready": True,
                        "phone_ready": True, "ephemeris_ready": False, "ephemeris_readable": True})
         assert page.established

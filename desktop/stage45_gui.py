@@ -514,8 +514,9 @@ class Stage45Page(QWidget):
         return widget
 
     def toggle(self, layout, text, content):
-        button = self.button(text, content.setVisible)
+        button = QPushButton(text)
         button.setCheckable(True)
+        button.toggled.connect(content.setVisible)
         layout.addWidget(button)
         content.hide()
         return button
