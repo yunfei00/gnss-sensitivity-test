@@ -16,6 +16,8 @@ from .transports import AdbTransport
 LOCATION_OFF_S = 2.0
 ASSISTANCE_WAIT_S = 30.0
 HEARTBEAT_S = 3.0
+CELLULAR_RETRY_INTERVAL_S = 2.0
+CELLULAR_RECOVERY_TIMEOUT_S = 30.0
 POWER_FIELDS = ("screen_interactive", "display_state", "wake_lock_held", "power_save_mode",
                 "device_idle_mode", "battery_optimization_exempt", "charging", "battery_level",
                 "last_gnss_callback_elapsed_ns")
@@ -236,18 +238,57 @@ class UsbGnssAdapter:
             cause = "蜂窝数据不是默认网络或当前默认网络不可用，请检查 SIM/LTE 及屏蔽箱内网络"
         raise DeviceError(stage + "蜂窝网络状态无法确认：" + cause + "；" + detail)
 
+    def _wait_cellular(self, status, stage, mode, evidence):
+        """Retry only network availability, not missing protocol fields or broken sessions."""
+        started = monotonic()
+        deadline = started + CELLULAR_RECOVERY_TIMEOUT_S
+        attempts = []
+        recovered = False
+        try:
+            while True:
+                self._check_stop()
+                elapsed = monotonic() - started
+                attempts.append({"elapsed_s": round(elapsed, 3), **self._network_evidence(status)})
+                try:
+                    self._require_cellular(status, stage)
+                except DeviceError as exc:
+                    if any(type(status.get(key)) is not bool for key in
+                           ("cellular_default_network", "wifi_connected")):
+                        raise
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        self.notify("CELLULAR_TIMEOUT", {"stage": stage, "elapsed_s": round(monotonic() - started, 1)})
+                        raise DeviceError(f"{exc}；网络恢复等待已达 {CELLULAR_RECOVERY_TIMEOUT_S:g} 秒") from exc
+                    self.notify("CELLULAR_WAIT", {"stage": stage, "elapsed_s": round(elapsed, 1),
+                                                 "timeout_s": CELLULAR_RECOVERY_TIMEOUT_S})
+                    self._wait_preparation(min(CELLULAR_RETRY_INTERVAL_S, remaining))
+                    self._check_stop()
+                    status = self._idle_status(mode)
+                else:
+                    recovered = len(attempts) > 1
+                    if recovered:
+                        self.log(f"{stage}蜂窝网络已恢复，等待 {elapsed:.1f} 秒")
+                        self.notify("CELLULAR_RECOVERED", {"stage": stage, "elapsed_s": round(elapsed, 1)})
+                    return status, recovered
+        finally:
+            evidence.append({"stage": stage, "elapsed_s": round(monotonic() - started, 3),
+                             "recovered": recovered, "checks": attempts})
+
     def _auto_cold(self, mode, attempt_id, before):
         # This is the requested assisted-cold workflow, not a standalone RF-only cold start.
-        self._require_cellular(before, "辅助准备前")
         started = monotonic()
         evidence = {"procedure": "AUTO_" + mode, "attempt_id": attempt_id,
                     "started_utc": datetime.now(timezone.utc).isoformat(),
-                    "cellular_before": True, "network_before": self._network_evidence(before),
+                    "cellular_before": False, "network_before": self._network_evidence(before),
+                    "network_recovery": [],
                     "location_off_s": self.location_off_s,
                     "assistance_wait_s": self.assistance_wait_s, "cold_reset_verification": "NOT_VERIFIED",
                     "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
         outcome = "ERROR"
         try:
+            before, _ = self._wait_cellular(before, "辅助准备前", mode, evidence["network_recovery"])
+            evidence["cellular_before"] = True
+            evidence["network_before"] = self._network_evidence(before)
             self.restore_location = True
             evidence["location_off_readback"] = self._location(0)
             self._wait_preparation(self.location_off_s)
@@ -262,6 +303,13 @@ class UsbGnssAdapter:
             self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
             self._wait_preparation(self.assistance_wait_s)
             after = self._idle_status(mode)
+            after, recovered = self._wait_cellular(after, "辅助准备后", mode, evidence["network_recovery"])
+            if recovered:
+                # A late recovery must not silently shorten the assistance preparation window.
+                self.notify("CELLULAR_ASSISTANCE_WAIT", {"seconds": self.assistance_wait_s})
+                self.log(f"蜂窝网络恢复后重新等待辅助数据 {self.assistance_wait_s:g} 秒")
+                self._wait_preparation(self.assistance_wait_s)
+                after = self._idle_status(mode)
             evidence["network_after"] = self._network_evidence(after)
             self._require_cellular(after, "辅助准备后")
             evidence["cellular_after"] = True

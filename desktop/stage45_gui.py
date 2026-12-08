@@ -1009,6 +1009,14 @@ class Stage45Page(QWidget):
             self.phone_power.setText(f"屏幕：{screen.get(data.get('display_state'), '未知')} · TCP 已响应 · "
                                      f"WakeLock {held} · 电量 {str(battery) + '%' if battery is not None else '未知'}"
                                      + (" · " + " / ".join(policies) if policies else ""))
+        elif kind == "CELLULAR_WAIT":
+            self.set_action_status(f"{data['stage']}：等待蜂窝网络恢复 {data['elapsed_s']:g}/{data['timeout_s']:g} s")
+        elif kind == "CELLULAR_RECOVERED":
+            self.set_action_status(f"{data['stage']}：蜂窝网络已恢复，继续本轮测试")
+        elif kind == "CELLULAR_ASSISTANCE_WAIT":
+            self.set_action_status(f"蜂窝网络已恢复，重新等待辅助数据 {data['seconds']:g} s")
+        elif kind == "CELLULAR_TIMEOUT":
+            self.set_action_status(f"{data['stage']}：蜂窝网络恢复超时，本轮无效")
         elif kind == "PHONE_LINK_ERROR":
             self.phone_power.setText("TCP 或任务收尾未确认 · " + str(data))
         elif kind == "LEVEL":
