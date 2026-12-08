@@ -474,19 +474,18 @@ class Stage45Page(QWidget):
         r.addLayout(stats)
         self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓"))
         header = self.attempts.horizontalHeader()
-        for column in (0, 1, 2, 3, 4, 5, 6, 8):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(9, 220)
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(7, 95)
-        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         header.setMinimumSectionSize(32)
-        for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42), (6, 65), (8, 100)):
+        metrics = self.attempts.fontMetrics()
+        reason_width = max(180, metrics.horizontalAdvance("观察窗口内未定位 · 卫星不足") + 24)
+        time_width = max(165, metrics.horizontalAdvance("2026-12-08 09:30:15") + 24)
+        cn0_width = max(280, metrics.horizontalAdvance("23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2") + 24)
+        for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42),
+                             (6, 65), (7, reason_width), (8, time_width), (9, cn0_width)):
             header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
             self.attempts.setColumnWidth(index, width)
+        header.setStretchLastSection(True)
         r.addWidget(self.attempts, 1)
         body.addWidget(result, 1)
 

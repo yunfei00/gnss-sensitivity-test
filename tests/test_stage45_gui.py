@@ -62,6 +62,9 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.quick_stop.isVisible()
         assert page.attempts.height() >= 65
+        assert page.attempts.columnWidth(7) >= 180
+        assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
+        assert page.attempts.columnWidth(9) >= 280
         assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
         assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
