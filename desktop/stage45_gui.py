@@ -25,6 +25,7 @@ from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeri
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import MODES, export_stage45, dated_task_directory, beijing_time
+from .satellite_cn0 import cn0_display
 from .storage import Store
 from .transports import AdbTransport
 from .widgets import card, label, scroll, table
@@ -451,10 +452,12 @@ class Stage45Page(QWidget):
         for widget in (self.counts, self.elapsed, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
-        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间"))
+        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓"))
         header = self.attempts.horizontalHeader()
         for column in (0, 1, 2, 3, 4, 5, 6, 8):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Interactive)
+        self.attempts.setColumnWidth(9, 220)
         self.attempts.setMinimumHeight(100)
         r.addWidget(self.attempts, 1)
         self.splitter.addWidget(result)
@@ -914,7 +917,7 @@ class Stage45Page(QWidget):
                 self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
         elif kind == "ATTEMPT":
             columns = ("number", "power_dbm", "ttff_s", "horizontal_error_m", "visible_satellites",
-                       "used_in_fix", "status", "reason", "utc")
+                       "used_in_fix", "status", "reason", "utc", "cn0")
             row = self.attempts.rowCount()
             self.attempts.insertRow(row)
             for index, key in enumerate(columns):
@@ -923,11 +926,14 @@ class Stage45Page(QWidget):
                     value = reason_text(raw)
                 elif key == "utc":
                     value = beijing_time(raw)
+                elif key == "cn0":
+                    value = cn0_display(data.get("raw"))
                 else:
                     value = quantity(raw, digits={"power_dbm": 1, "ttff_s": 3, "horizontal_error_m": 2}.get(key))
                 item = QTableWidgetItem(value)
-                item.setToolTip(value if key == "reason" else quantity(raw))
-                if key not in {"reason", "utc"}:
+                item.setToolTip(cn0_display(data.get("raw"), detailed=True) if key == "cn0"
+                                else value if key == "reason" else quantity(raw))
+                if key not in {"reason", "utc", "cn0"}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if key == "status":
                     item.setForeground(QColor({"PASS": "#12634c", "FAIL": "#9d3328", "INVALID": "#805500"}[value]))

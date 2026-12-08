@@ -103,6 +103,11 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.attempts.rowCount() == 20 and page.progress.value() == 20
         assert page.attempts.item(0, 3).text() == "9.00"
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
+        assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
+        cn0 = page.attempts.item(0, 9)
+        values = [float(v) for v in cn0.text().split(" / ")]
+        assert len(values) == 8 and values == sorted(values, reverse=True)
+        assert "G01" in cn0.toolTip() and "MOCK" in cn0.toolTip()
         timestamp = page.attempts.item(0, 8)
         assert timestamp.toolTip().endswith("+00:00")
         expected = datetime.fromisoformat(timestamp.toolTip()).astimezone(timezone(timedelta(hours=8)))

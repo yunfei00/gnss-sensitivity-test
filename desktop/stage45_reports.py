@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .presentation import reason_text
+from .satellite_cn0 import cn0_display
 
 MODES = {"quick": "快速试验", "fixed": "固定功率", "search": "临界点搜索"}
 COLUMNS = ("number", "power_dbm", "elapsed_s", "ttff_s", "horizontal_error_m",
@@ -45,9 +46,10 @@ def export_stage45(directory):
     csv_path = directory / "report.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow((*COLUMNS, *SCREEN_COLUMNS))
+        writer.writerow((*COLUMNS, *SCREEN_COLUMNS, "cn0_db_hz_desc", "cn0_satellites_detail"))
         for row in rows:
-            values = (*(row.get(key) for key in COLUMNS), *screen_columns(row))
+            values = (*(row.get(key) for key in COLUMNS), *screen_columns(row),
+                      cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True))
             writer.writerow([("'" + value if isinstance(value, str) and value.lstrip().startswith(
                 ("=", "+", "-", "@")) else value) for value in values])
     def cells(values, kind="td"):
@@ -63,7 +65,7 @@ def export_stage45(directory):
                   "临界点仅代表设定功率下的测试结果。</p>" if command_only else "")
     explanation = escape(reason_text(task.get("reason")))
     attempt_rows = "".join(cells([*(reason_text(row.get(k)) if k == 'reason' else row.get(k) for k in COLUMNS),
-                                  *screen_columns(row)]) for row in rows)
+                                  *screen_columns(row), cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True)]) for row in rows)
     screen_headers = ("屏幕期间状态", "最后 WakeLock", "最后电量 %", "最后充电状态")
     heading = MODES[task["mode"]]
     threshold = task.get("confirmed_threshold_dbm")
@@ -86,14 +88,14 @@ body{{margin:0;background:#eef2f7;color:#17283e;font:15px/1.6 system-ui,sans-ser
 header{{background:#142941;color:#fff;padding:20px 5vw}}main{{margin:20px auto;width:90%}}
 section{{background:white;padding:18px;margin:12px 0;border:1px solid #d6e0eb;border-radius:10px;overflow:auto}}
 table{{width:100%;border-collapse:collapse}}th,td{{padding:7px 9px;text-align:left;border-bottom:1px solid #d6e0eb}}
-th{{background:#e6eef7;white-space:nowrap}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
+th{{background:#e6eef7;white-space:nowrap}}td:last-child{{white-space:pre-line}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
 </style><header><h1>GNSS 灵敏度测试 · {heading}</h1>
 <p>{'MOCK 合成数据' if task['mock'] else '现场测试'} · {sample_info} · {escape(task['run_id'])}</p>
 <p>开始：{beijing_time(task.get('started_utc'))} · 结束：{beijing_time(task.get('finished_utc'))}（北京时间）</p></header>
 <main><section><strong>{escape(task['status'])}</strong> · {explanation} · 确认临界点 {threshold_text}
 {qualification}{power_note}<p><a href="report.csv">逐次 CSV</a> · <a href="task.json">任务 JSON 与原始结果</a></p></section>
 <section><h2>档位汇总</h2><table><thead>{cells(powers, 'th')}</thead><tbody>{power_rows}</tbody></table></section>
-<section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC', *screen_headers), 'th')}</thead>
+<section><h2>试验明细</h2><table><thead>{cells(('序号','功率 (dBm)','耗时 (s)','TTFF (s)','误差 (m)','可见卫星','解算卫星','判定','原因','UTC', *screen_headers, 'C/N₀ (dB-Hz) 降序', '卫星明细'), 'th')}</thead>
 <tbody>{attempt_rows}</tbody></table></section>
 <section><details><summary>版本、环境、统计与审计</summary><pre>{escape(json.dumps(details, ensure_ascii=False, indent=2))}</pre></details></section>
 </main></html>"""

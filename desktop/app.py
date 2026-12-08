@@ -20,6 +20,7 @@ from .stage45_gui import Stage45Page
 from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .presentation import quantity, reason_text, state_text
 from .stage45_reports import beijing_time, MODES
+from .satellite_cn0 import cn0_display
 from .widgets import STYLE, card, label, table
 
 
@@ -59,7 +60,7 @@ class AdbMonitor(QThread):
         monitor_devices(self.publish, self.stop, self.adb)
 
 
-HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因")
+HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓")
 
 
 class MainWindow(QMainWindow):
@@ -408,10 +409,11 @@ class MainWindow(QMainWindow):
             for row, item in enumerate(attempts):
                 values = (quantity(item.get("number")), quantity(item.get("power_dbm"), digits=1),
                           quantity(item.get("ttff_s"), digits=3), quantity(item.get("horizontal_error_m"), digits=2),
-                          quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")))
+                          quantity(item.get("used_in_fix")), item.get("status", "—"), reason_text(item.get("reason")),
+                          cn0_display(item.get("raw")))
                 for column, value in enumerate(values):
                     cell = QTableWidgetItem(value)
-                    cell.setToolTip(value)
+                    cell.setToolTip(cn0_display(item.get("raw"), detailed=True) if column == 7 else value)
                     self.history_attempts.setItem(row, column, cell)
             self.history_summary.setText(f"{beijing_time(task.get('started_utc'))} · {state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
         self.set_busy(False)

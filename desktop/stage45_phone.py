@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from .core import DeviceError, LinkError, RunConfig, UserStop
 from .phone import PhoneSession
+from .satellite_cn0 import ranked_satellites, attach_satellite_frame
 from .storage import Store
 from .transports import AdbTransport
 
@@ -340,9 +341,7 @@ class UsbGnssAdapter:
                 if event["attempt_id"] != attempt_id or event["type"] != "SATELLITE_STATUS":
                     continue
                 entries = event["payload"].get("satellites", [])
-                visible = {(item.get("constellation"), item.get("svid")) for item in entries
-                           if isinstance(item, dict) and item.get("cn0_db_hz", 0) > 0}
-                satellite_frames.append((event.get("monotonic_ns"), len(visible)))
+                satellite_frames.append((event.get("monotonic_ns"), ranked_satellites(entries)))
             results = [event for event in events
                        if event["attempt_id"] == attempt_id and event["type"] == "ATTEMPT_RESULT"]
             if len(results) > 1:
@@ -352,16 +351,7 @@ class UsbGnssAdapter:
                 status = self._idle_status(self.startup_mode)
                 if self.startup_mode in ("COLD", "AGPS"):
                     self._require_cellular(status, "定位后")
-                if satellite_frames:
-                    associated = payload.get("satellite_elapsed_ns")
-                    payload["visible_satellites"] = next(
-                        (count for time, count in reversed(satellite_frames) if time == associated),
-                        satellite_frames[-1][1]
-                    )
-                    payload["visible_satellites_basis"] = (
-                        "ASSOCIATED_FRAME" if any(time == associated for time, _ in satellite_frames)
-                        else "LAST_STATUS_FRAME"
-                    )
+                attach_satellite_frame(payload, satellite_frames)
                 self.sample_complete = True
                 return payload
             sleep(0.2)

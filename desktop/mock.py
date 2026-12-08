@@ -6,6 +6,7 @@ from geographiclib.geodesic import Geodesic
 
 from .core import DeviceError, LinkError
 from .protocol import envelope
+from .satellite_cn0 import ranked_satellites, attach_satellite_frame
 from .transports import PhoneTransport
 from .instruments import SimulatorAdapter
 
@@ -190,7 +191,10 @@ class MockPhone(PhoneTransport):
         metrics = {"source": "GPS_PROVIDER", "synthetic": True, "latitude": position["lat2"],
                    "longitude": position["lon2"], "first_fix_elapsed_realtime_ns": fix}
         if not self.faults.take("no_satellite"):
-            self.event("SATELLITE_STATUS", run, attempt, {"used_in_fix": used, "synthetic": True}, fix)
+            satellites = [{"constellation": 1, "svid": i + 1, "cn0_db_hz": 23.5 - i * 0.7,
+                           "used_in_fix": i < used} for i in range(8)]
+            self.event("SATELLITE_STATUS", run, attempt, {"used_in_fix": used, "synthetic": True,
+                                                         "satellites": satellites}, fix)
             metrics.update(used_in_fix=used, satellite_elapsed_ns=fix, satellite_association="MOCK")
         self.event("LOCATION_UPDATE", run, attempt, metrics, fix)
         self.event("FIRST_FIX", run, attempt, metrics, fix)
@@ -239,6 +243,9 @@ class WorkflowMock:
         self.phone._result("mock", str(uuid4()), {"power_dbm": self.power,
                           "reference": reference, "observation_s": observation_s})
         payload = dict(self.phone.events[-1]["payload"], visible_satellites=8)
+        frames = [(event.get("monotonic_ns"), ranked_satellites(event["payload"].get("satellites", [])))
+                  for event in self.phone.events if event["type"] == "SATELLITE_STATUS"]
+        attach_satellite_frame(payload, frames)
         self.phone.events.clear()
         return payload
 
