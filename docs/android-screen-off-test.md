@@ -4,7 +4,7 @@
 
 在 APP 可见时授予精确定位并启动「自动化测试」的 USB 采集，或启动「独立采集」。确认前台服务通知后按电源键。亮屏回到 APP 时，界面从服务快照继续显示状态。按通知中的停止按钮可结束当前试验。仪表测试从桌面安全停止可同时收尾手机和 RF。
 
-APP 使用 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_LOCATION`、精确定位和 `WAKE_LOCK`。通知权限由系统版本和授权决定。采集无需 Root 或后台定位权限。测试 CPU 锁为 `PARTIAL_WAKE_LOCK`，允许显示面板关闭。在 APP「后台运行」查看系统电池优化设置。遇到厂商后台限制，由实验员记录并按现场规程调整专用测试机。非充电 Doze 和厂商限制可能影响调度与定位，需按目标机型验收。APP 不代替用户修改系统策略。
+APP 使用 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_LOCATION`、精确定位和 `WAKE_LOCK`。通知权限由系统版本和授权决定。采集无需 Root 或后台定位权限。测试 CPU 锁为 `PARTIAL_WAKE_LOCK`，允许显示面板关闭。在 APP「设备诊断 → 后台运行」查看系统电池优化及本应用管理。现场已确认某机型必须在应用管理中允许后台活动才能解除灭屏冻结；普通电池优化豁免并不能替代此权限。此为现场经验，不代表所有厂商行为一致。遇到厂商后台限制，由实验员记录并按现场规程调整专用测试机。非充电 Doze 和厂商限制可能影响调度与定位，需按目标机型验收。APP 不代替用户修改系统策略。
 
 ## 任务、心跳和故障处理
 
@@ -17,7 +17,7 @@ APP 使用 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_LOCATION`、精确定位�
 
 APP 0.2.0 与桌面候选版继续使用 JSONL v1、USB 转发和手机 TCP 18765。新版桌面的环境检查和既有诊断可以识别 v0.1.0。灭屏自动化需 v0.2.0 能力字段。新版 APP 与旧桌面继续使用 v1，同任务请求续约采用旧客户端 10 分钟兼容窗口。
 
-本地运行 `./android/build-debug.ps1`，或从 Actions 的 `android-debug` 下载 `gnss-android-v0.2.0-debug.apk`。通过 `adb -s SERIAL install -r gnss-android-v0.2.0-debug.apk` 安装。覆盖安装须使用相同签名。
+本地运行 `./android/build-debug.ps1`，或从 Actions 的 `android-debug` 下载 `gnss-android-v0.3.0-debug.apk`。通过 `adb -s SERIAL install -r gnss-android-v0.3.0-debug.apk` 安装。覆盖安装须使用相同签名。
 
 ## 真机验收记录模板
 

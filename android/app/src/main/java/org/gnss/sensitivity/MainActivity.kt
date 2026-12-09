@@ -49,7 +49,8 @@ class MainActivity : Activity() {
     private lateinit var coordinates: TextView
     private lateinit var result: TextView
     private lateinit var livePosition: TextView
-    private lateinit var satellites: TextView
+    private lateinit var satellites: SatelliteSignalView
+    private lateinit var monitorControls: LinearLayout
     private lateinit var systemChecks: TextView
     private lateinit var rootStatus: TextView
     private lateinit var start: Button
@@ -89,15 +90,17 @@ class MainActivity : Activity() {
             window.statusBarColor = navy
             window.navigationBarColor = navy
         }
-        val header = column(6).apply {
+        val header = LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
             setBackgroundColor(navy)
-            setPadding(dp(20), dp(16), dp(20), dp(18))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
-        header.addView(text(getString(R.string.app_name), 22, Color.WHITE, true))
-        header.addView(text("Android GNSS v${BuildConfig.VERSION_NAME} · 独立采集 / 自动化测试", 13, 0xffc7d7eb.toInt()))
+        header.addView(text(getString(R.string.app_name), 17, Color.WHITE, true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(text("v${BuildConfig.VERSION_NAME}", 12, 0xffc7d7eb.toInt()))
         content.addView(header)
 
-        val tabs = LinearLayout(this).apply { setPadding(dp(16), dp(8), dp(16), dp(2)) }
+        val tabs = LinearLayout(this).apply { setPadding(dp(8), dp(2), dp(8), 0) }
         monitorTab = action("采集监控") { openPage(false) }
         diagnosticsTab = action("设备诊断") { openPage(true) }
         tabs.addView(monitorTab, weighted())
@@ -114,6 +117,8 @@ class MainActivity : Activity() {
             addView(pages)
         }
         content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        monitorControls = buildControls()
+        content.addView(monitorControls)
         setContentView(content)
         openPage(savedInstanceState?.getBoolean("diagnostics") ?: false)
         render()
@@ -126,66 +131,76 @@ class MainActivity : Activity() {
     }
 
     private fun buildMonitor() = page().apply {
-        addView(card("工作模式").apply {
-            val modes = LinearLayout(this@MainActivity)
-            manualModeButton = action("独立采集") { manualMode = true; render() }
-            autoModeButton = action("自动化测试") { manualMode = false; render() }
-            modes.addView(manualModeButton, weighted())
-            modes.addView(autoModeButton, weighted())
-            addView(modes)
-        })
-        addView(card("连接与控制").apply {
-            phase = text("", 20, ink, true)
-            connection = text("", 13, muted)
+        // Satellite telemetry is always the first card, before configuration/details.
+        addView(card("卫星信号 · C/N₀", compact = true).apply {
+            phase = text("", 13, accent, true)
+            connection = text("", 12, muted)
             addView(phase)
             addView(connection)
-            val controls = LinearLayout(this@MainActivity)
-            start = action("开始采集") { requestCollector() }
-            stop = action("停止当前试验") {
-                if (CollectorService.running) {
-                    startService(Intent(this@MainActivity, CollectorService::class.java).setAction(if (manualMode) "STOP_MANUAL" else "STOP_RUN_LOCAL"))
-                }
-            }
-            styleButton(start, accent, Color.WHITE)
-            styleButton(stop, 0xfffbeeea.toInt(), danger)
-            controls.addView(start, weighted())
-            controls.addView(stop, weighted())
-            addView(controls)
+            satellites = SatelliteSignalView(this@MainActivity).apply { tag = "satellite_signals" }
+            addView(satellites)
         })
+        addView(card("试验与定位", compact = true).apply {
+            val line = LinearLayout(this@MainActivity)
+            ttff = metric(line, "TTFF")
+            error = metric(line, "水平误差")
+            accuracyLabel = (error.parent as LinearLayout).getChildAt(0) as TextView
+            used = metric(line, "解算卫星")
+            addView(line)
+            result = text("", 13, ink, true)
+            addView(result)
+        })
+        addView(card("定位详情", compact = true).apply {
+            livePosition = text("等待新的 GPS 定位", 13, ink).also { it.setTextIsSelectable(true) }
+            addView(livePosition)
+            coordinates = text("", 12, muted)
+            addView(coordinates)
+            identifiers = text("", 11, muted).also { it.setTextIsSelectable(true) }
+            addView(identifiers)
+        })
+    }
+
+    private fun buildControls() = column(0).apply {
+        setBackgroundColor(Color.WHITE)
+        setPadding(dp(8), dp(2), dp(8), dp(2))
+        val modes = LinearLayout(this@MainActivity)
+        manualModeButton = action("独立采集") { manualMode = true; render() }
+        autoModeButton = action("自动化测试") { manualMode = false; render() }
+        modes.addView(manualModeButton, weighted())
+        modes.addView(autoModeButton, weighted())
+        addView(modes)
+        val controls = LinearLayout(this@MainActivity)
+        start = action("开始采集") { requestCollector() }
+        stop = action("停止当前试验") {
+            if (CollectorService.running) {
+                startService(Intent(this@MainActivity, CollectorService::class.java)
+                    .setAction(if (manualMode) "STOP_MANUAL" else "STOP_RUN_LOCAL"))
+            }
+        }
+        styleButton(start, accent, Color.WHITE)
+        styleButton(stop, 0xfffbeeea.toInt(), danger)
+        controls.addView(start, weighted())
+        controls.addView(stop, weighted())
+        addView(controls)
+    }
+
+    private fun buildDiagnostics() = page().apply {
         addView(card("后台运行").apply {
             backgroundStatus = text("", 13, muted)
             addView(backgroundStatus)
+            addView(text("如灭屏后采集卡住，请在应用管理中检查「允许后台活动」。电池优化豁免不等同于厂商后台活动授权。", 13, muted))
+            addView(action("打开本应用管理") {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", packageName, null)))
+                }.onFailure { Toast.makeText(this@MainActivity, "请手动打开系统应用管理", Toast.LENGTH_LONG).show() }
+            })
             batterySettings = action("查看系统电池优化设置") {
                 runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                     .onFailure { Toast.makeText(this@MainActivity, "请在系统设置中检查此 APP 的电池策略", Toast.LENGTH_LONG).show() }
             }
             addView(batterySettings)
         })
-        addView(card("试验与定位").apply {
-            identifiers = text("", 13, muted).also { it.setTextIsSelectable(true) }
-            addView(identifiers)
-            val line = LinearLayout(this@MainActivity)
-            ttff = metric(line, "首次定位 TTFF")
-            error = metric(line, "水平误差")
-            accuracyLabel = (error.parent as LinearLayout).getChildAt(0) as TextView
-            used = metric(line, "解算卫星")
-            addView(line)
-            coordinates = text("", 13, muted)
-            result = text("", 13, ink, true)
-            addView(coordinates)
-            addView(result)
-        })
-        addView(card("实时定位（本轮）").apply {
-            livePosition = text("等待新的 GPS 定位", 14, ink).also { it.setTextIsSelectable(true) }
-            addView(livePosition)
-        })
-        addView(card("卫星信号").apply {
-            satellites = text("", 13, ink)
-            addView(satellites)
-        })
-    }
-
-    private fun buildDiagnostics() = page().apply {
         addView(card("设备与权限").apply {
             systemChecks = text("", 14, ink)
             addView(systemChecks)
@@ -220,6 +235,7 @@ class MainActivity : Activity() {
         showDiagnostics = diagnostics
         monitorView.visibility = if (diagnostics) View.GONE else View.VISIBLE
         diagnosticsView.visibility = if (diagnostics) View.VISIBLE else View.GONE
+        monitorControls.visibility = if (diagnostics) View.GONE else View.VISIBLE
         for ((tab, selected) in listOf(monitorTab to !diagnostics, diagnosticsTab to diagnostics)) {
             tab.isSelected = selected
             styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
@@ -290,18 +306,7 @@ class MainActivity : Activity() {
             display.result == "INVALID" -> "本轮无效 · ${readableReason(display.reason)}"
             else -> "等待试验"
         })
-        satellites.show(if (display.satellites.isEmpty()) "等待卫星遥测" else {
-            val strongest = display.satellites.sortedByDescending { it.cn0 }
-            val unique = strongest.groupBy { it.constellation to it.svid }.values
-            fun flag(value: Boolean?) = when (value) { true -> "有"; false -> "无"; null -> "未知" }
-            "可见 ${unique.size} 颗 · 参与解算 ${unique.count { group -> group.any { it.used } }} 颗\n" +
-                "有星历 ${unique.count { group -> group.any { it.ephemeris == true } }} 颗 · 有历书 ${unique.count { group -> group.any { it.almanac == true } }} 颗\n" +
-                strongest.joinToString("\n") {
-                    "${constellation(it.constellation)} ${it.svid}    ${format(it.cn0, 1, " dB-Hz")}" +
-                        "    星历:${flag(it.ephemeris)} 历书:${flag(it.almanac)}" +
-                        (if (it.used) "    已解算" else "    未解算")
-                }
-        })
+        satellites.render(display.satellites)
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
             "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
         records.show("已写入 ${display.recordCount} 条事件\n最近异常  ${readableReason(display.lastError)}")
@@ -385,16 +390,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun page() = column(10).apply { setPadding(dp(16), dp(4), dp(16), dp(18)) }
+    private fun page() = column(6).apply { setPadding(dp(8), dp(2), dp(8), dp(8)) }
 
-    private fun card(title: String) = column(8).apply {
+    private fun card(title: String, compact: Boolean = false) = column(if (compact) 3 else 8).apply {
         background = GradientDrawable().apply {
             setColor(Color.WHITE)
             setStroke(dp(1), 0xffd6e0eb.toInt())
             cornerRadius = dp(12).toFloat()
         }
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        addView(text(title, 15, ink, true))
+        val padding = dp(if (compact) 8 else 12)
+        setPadding(padding, padding, padding, padding)
+        addView(text(title, if (compact) 14 else 15, ink, true))
     }
 
     private fun action(value: String, run: () -> Unit) = Button(this).apply {
@@ -414,9 +420,9 @@ class MainActivity : Activity() {
     private fun weighted() = LinearLayout.LayoutParams(0, -2, 1f)
 
     private fun metric(parent: LinearLayout, title: String): TextView {
-        val block = column(3)
+        val block = column(1)
         block.addView(text(title, 12, muted))
-        val value = text("—", 19, ink, true)
+        val value = text("—", 18, ink, true)
         block.addView(value)
         parent.addView(block, weighted())
         return value
@@ -436,14 +442,4 @@ class MainActivity : Activity() {
         else -> reason
     }
 
-    private fun constellation(type: Int) = when (type) {
-        1 -> "GPS"
-        2 -> "SBAS"
-        3 -> "GLONASS"
-        4 -> "QZSS"
-        5 -> "北斗"
-        6 -> "Galileo"
-        7 -> "NavIC"
-        else -> "其他"
-    }
 }
