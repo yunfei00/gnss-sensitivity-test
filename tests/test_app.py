@@ -167,7 +167,8 @@ def test_history_cn0_tab_uses_selected_record(console, tmp_path):
         assert window.history_cn0.power.currentData() == task["levels"][0]["power_dbm"]
         assert len(window.history_cn0.data[0]) == 1
         assert window.history_cn0.data[0][0]["values"] == {(1, 3): 19}
-        assert window.history_cn0.satellite.currentText() == "G03"
+        assert window.history_cn0.satellite_checks[(1, 3)].text() == "G03"
+        assert window.history_cn0.satellite_checks[(1, 3)].isChecked()
         assert not hasattr(window.history_cn0, "scope")
         assert not hasattr(window.history_cn0, "mode")
         # Exercise Qt painting, including the real time-axis labels.
@@ -228,3 +229,50 @@ def test_attempt_table_screenshot_click_resolves_exact_task_and_missing_file(app
     widget.cellClicked.emit(0, 1)
     assert len(opened) == 2 and "不存在" in errors[0]
     widget.close()
+
+
+def test_cn0_satellite_checkboxes_multi_select_and_stable_colors(app, tmp_path):
+    import json
+    from desktop.cn0_history_gui import Cn0HistoryPanel, HistoryPlot
+    path = tmp_path / "task.json"
+    def row(svids):
+        return {"number": 1, "status": "PASS", "utc": "2026-12-09T04:00:00Z",
+                "raw": {"cn0_satellites": [{"constellation": 1, "svid": svid, "cn0_db_hz": 20+svid}
+                                          for svid in svids]}}
+    path.write_text(json.dumps({"levels": [{"power_dbm": -145, "attempts": [row([1, 3, 7])]},
+                                           {"power_dbm": -146, "attempts": [row([3, 7, 8])]}]}), encoding="utf8")
+    panel = Cn0HistoryPanel(initial=path)
+    panel.resize(700, 500)
+    panel.show()
+    app.processEvents()
+    try:
+        assert set(panel.satellite_checks) == {(1, 1), (1, 3), (1, 7)}
+        assert panel.plot.selected == set(panel.satellite_checks)
+        for key, check in panel.satellite_checks.items():
+            assert HistoryPlot.color(key).name() in check.styleSheet()
+        panel.clear_selection.click()
+        assert not panel.plot.selected
+        assert not panel.clear_selection.isEnabled()
+        panel.satellite_checks[(1, 3)].click()
+        panel.satellite_checks[(1, 7)].click()
+        assert panel.plot.selected == {(1, 3), (1, 7)}
+        assert panel.plot.keys == [(1, 1), (1, 3), (1, 7)]
+        panel.plot.grab()
+        assert len(panel.plot.columns) == 1
+        panel.power.setCurrentIndex(1)
+        assert panel.plot.selected == {(1, 3), (1, 7)}
+        assert set(panel.satellite_checks) == {(1, 3), (1, 7), (1, 8)}
+        panel.select_all.click()
+        assert panel.plot.selected == set(panel.satellite_checks)
+        panel.power.setCurrentIndex(0)
+        assert panel.plot.selected == set(panel.satellite_checks)
+        panel.clear_selection.click()
+        panel.power.setCurrentIndex(1)
+        assert not panel.plot.selected
+        panel.load(path)
+        assert panel.plot.selected == set(panel.satellite_checks)
+        panel.clear()
+        assert not panel.satellite_checks and not panel.plot.selected
+        assert not panel.select_all.isEnabled()
+    finally:
+        panel.close()
