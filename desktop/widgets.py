@@ -1,5 +1,7 @@
 """Qt widgets and styling for the operator console."""
 import math
+from pathlib import Path
+from .failure_screenshot import SCREENSHOT_PATH, screenshot_path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
@@ -100,6 +102,49 @@ def table(headers, stretch_last=False):
             widget.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             widget.setColumnWidth(column, width)
     return widget
+
+
+def screenshot_cell(row):
+    """A clickable, non-editable reference to this exact attempt's archived image."""
+    relative = screenshot_path(row)
+    evidence = row.get("failure_screenshot") or {}
+    if relative:
+        cell = QTableWidgetItem("查看截图")
+        cell.setData(Qt.ItemDataRole.UserRole, relative)
+        cell.setForeground(QColor("#1956a5"))
+        font = cell.font()
+        font.setUnderline(True)
+        cell.setFont(font)
+        cell.setToolTip("单击查看本次试验的手机截图\n" + relative)
+    elif evidence:
+        cell = QTableWidgetItem("截图失败" if evidence.get("status") == "ERROR" else "未截图")
+        cell.setToolTip(str(evidence.get("reason") or "截图不可用"))
+    else:
+        cell = QTableWidgetItem("—")
+        cell.setToolTip("本轮没有已归档的截图（正常通过或旧报告）")
+    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+    return cell
+
+
+def bind_screenshot_column(widget, column, directory, open_path, on_error):
+    """Single-click local image opening; never follow untrusted arbitrary paths."""
+    def open_cell(row, clicked_column):
+        if clicked_column != column:
+            return
+        cell = widget.item(row, column)
+        relative = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        if not isinstance(relative, str) or not SCREENSHOT_PATH.fullmatch(relative):
+            return
+        root = directory()
+        if root is None:
+            return
+        root = Path(root).resolve()
+        path = (root / relative).resolve()
+        if path.parent != root / "screenshots" or not path.is_file():
+            on_error("截图文件不存在或不在本次实验目录：" + relative)
+            return
+        open_path(path)
+    widget.cellClicked.connect(open_cell)
 
 
 def fill_attempt(widget, row, item):

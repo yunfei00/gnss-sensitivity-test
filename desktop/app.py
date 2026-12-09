@@ -23,7 +23,7 @@ from .stage45_reports import beijing_time, MODES, render_stage45_html, write_sta
 from .satellite_cn0 import cn0_display
 from .failure_screenshot import screenshot_path
 from .cn0_history_gui import Cn0HistoryPanel
-from .widgets import STYLE, card, label, table
+from .widgets import STYLE, card, label, table, screenshot_cell, bind_screenshot_column
 
 
 class AdbMonitor(QThread):
@@ -62,7 +62,7 @@ class AdbMonitor(QThread):
         monitor_devices(self.publish, self.stop, self.adb)
 
 
-HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓", "本次用时 (s)", "北京时间")
+HISTORY_COLUMNS = ("序号", "功率 (dBm)", "TTFF (s)", "误差 (m)", "解算卫星", "判定", "原因", "C/N₀ (dB-Hz) ↓", "本次用时 (s)", "北京时间", "手机截图")
 
 
 class MainWindow(QMainWindow):
@@ -209,6 +209,12 @@ class MainWindow(QMainWindow):
         self.report_preview.anchorClicked.connect(self.open_report_attachment)
         self.report_tabs.addTab(self.report_preview, "报告预览")
         self.history_attempts = table(HISTORY_COLUMNS)
+        history_header = self.history_attempts.horizontalHeader()
+        history_header.setSectionResizeMode(10, QHeaderView.ResizeMode.ResizeToContents)
+        history_header.moveSection(history_header.visualIndex(10), history_header.visualIndex(5) + 1)
+        bind_screenshot_column(self.history_attempts, 10,
+                               lambda: self.selected()[0] if self.selected() else None,
+                               self.open_path, self.history_summary.setText)
         self.report_tabs.addTab(self.history_attempts, "试验明细")
         self.history_cn0 = Cn0HistoryPanel(allow_browse=False)
         self.report_tabs.addTab(self.history_cn0, "C/N₀ 趋势")
@@ -440,6 +446,7 @@ class MainWindow(QMainWindow):
                     cell = QTableWidgetItem(value)
                     cell.setToolTip(cn0_display(item.get("raw"), detailed=True) if column == 7 else value)
                     self.history_attempts.setItem(row, column, cell)
+                self.history_attempts.setItem(row, 10, screenshot_cell(item))
             self.history_summary.setText(f"{beijing_time(task.get('started_utc'))} · {state_text(task.get('status'))} · {reason_text(task.get('reason'))} · {len(attempts)} 条试验记录")
         self.show_history_cn0()
         self.set_busy(False)

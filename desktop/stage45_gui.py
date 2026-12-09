@@ -22,14 +22,14 @@ from .mock import WorkflowMock
 from .phone import PhoneSession
 from .presentation import quantity, reason_text, state_text
 from .stage4_fixed import TaskStop, TestPlan, run_task
-from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
+from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description, check_display
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import MODES, export_stage45, dated_task_directory, beijing_time
 from .satellite_cn0 import cn0_display
 from .storage import Store
 from .transports import AdbTransport
-from .widgets import card, label, scroll, table
+from .widgets import card, label, scroll, table, screenshot_cell, bind_screenshot_column
 
 CONNECTION = {"host": ("GSS7000 地址", ""), "scenario": ("当前仪表场景（自动）", "")}
 MANUAL_ENV = {
@@ -300,6 +300,7 @@ class Stage45Page(QWidget):
         self.gss_snapshot = self.phone_snapshot = None
         self.phone_checked_device = None
         self.phone_check_error = False
+        self.environment_checks = None
         self.logs = []
         self.fields = {}
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
@@ -362,7 +363,9 @@ class Stage45Page(QWidget):
         self.auto_time_sync.toggled.connect(lambda checked: self.settings.setValue("auto_time_sync", "true" if checked else "false"))
         self.time_sync_button = self.button("立即对齐时间", lambda: self.begin("time_sync"))
         content.addWidget(self.auto_time_sync)
-        self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 300)
+        self.environment_check_detail = label("仪表、手机、星历：待检查", "muted", True)
+        content.addWidget(self.environment_check_detail)
+        self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 400, scrollable=True)
         self.environment_toggle = self.button("环境设置", self.show_environment)
         env_card, env_body = card()
         env_body.setContentsMargins(7, 4, 7, 4)
@@ -506,7 +509,7 @@ class Stage45Page(QWidget):
         for widget in (self.counts, self.elapsed, self.trial_elapsed, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
-        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓", "本次用时 s"))
+        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓", "本次用时 s", "手机截图"))
         header = self.attempts.horizontalHeader()
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
@@ -522,7 +525,12 @@ class Stage45Page(QWidget):
             header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
             self.attempts.setColumnWidth(index, width)
         header.moveSection(header.visualIndex(10), 3)
+        header.setSectionResizeMode(11, QHeaderView.ResizeMode.Interactive)
+        self.attempts.setColumnWidth(11, 88)
+        header.moveSection(header.visualIndex(11), header.visualIndex(6) + 1)
         header.setStretchLastSection(True)
+        bind_screenshot_column(self.attempts, 11, lambda: self.output, self.open_path,
+                               self.set_action_status)
         self.result_widths_initialized = False
         r.addWidget(self.attempts, 1)
         body.addWidget(result, 1)
@@ -752,6 +760,7 @@ class Stage45Page(QWidget):
         if hasattr(self, "established") and hasattr(self, "confirmed") and not self.window.mock_mode:
             if changed or not readable:
                 self.established = False
+                self.environment_checks = None
         self.update_environment_header()
 
     def update_environment_header(self):
@@ -763,9 +772,20 @@ class Stage45Page(QWidget):
         if summary.startswith("待检查"):
             summary = "待检查"
         if hasattr(self, "environment_summary"):
+            checks = self.environment_checks
             self.environment_summary.setText("环境：" + summary + (" · 已确认" if self.confirmed.isChecked() else ""))
-            self.ephemeris_summary_label.setText(self.ephemeris_status.text())
-            self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
+            self.environment_summary.setToolTip(detail)
+            if checks:
+                compact = " / ".join(f"{name}：{state}" for name, state, _ in checks)
+                failures = "；".join(f"{name}：{reason}" for name, state, reason in checks if state != "通过")
+                self.ephemeris_summary_label.setText(compact + (" · " + failures if failures else " · " + self.ephemeris_status.text()))
+                full = "\n".join(f"{name}：{state} — {reason}" for name, state, reason in checks)
+                self.ephemeris_summary_label.setToolTip(full + "\n" + self.ephemeris_status.toolTip())
+                self.environment_check_detail.setText(full)
+            else:
+                self.ephemeris_summary_label.setText(self.ephemeris_status.text())
+                self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
+                self.environment_check_detail.setText(detail)
             self.power_label.setToolTip(self.power_label.text()) if hasattr(self, "power_label") else None
         self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
@@ -789,6 +809,7 @@ class Stage45Page(QWidget):
         self.show_usb_pending()
         self.check_time.setText("连接检查时间 —")
         self.time_status.setText("场景时间：待对齐（STTIME 起始时间回读）")
+        self.environment_checks = None
         self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
         self.update_environment_header()
 
@@ -1117,6 +1138,7 @@ class Stage45Page(QWidget):
                 if key == "status":
                     item.setForeground(QColor({"PASS": "#12634c", "FAIL": "#9d3328", "INVALID": "#805500"}[value]))
                 self.attempts.setItem(row, index, item)
+            self.attempts.setItem(row, 11, screenshot_cell(data))
             self.attempts.scrollToBottom()
             self.total[data["status"]] += 1
             self.paint_counts()
@@ -1131,17 +1153,20 @@ class Stage45Page(QWidget):
             self.established = bool(result["ready"] or (result.get("gss_ready") and
                                     result.get("phone_ready") and result.get("ephemeris_readable")))
             self.checked_device = self.worker.usb.device if self.established and self.worker.usb else None
-            checks = [("仪表", result.get("gss_ready")), ("手机", result.get("phone_ready")),
-                      ("星历", result.get("ephemeris_ready"))]
-            count = sum(bool(ok) for _, ok in checks)
-            summary = "环境检查 " + ("通过" if result["ready"] else "有警告" if self.established else "未通过") + f"（{count}/3） · " + " / ".join(
-                name + ("正常" if ok else "异常或未验证") for name, ok in checks)
-            self.environment_status.setText("环境检查 正常（3/3）" if result["ready"] else summary.split(" · ", 1)[0])
-            if self.established and not result["ready"]:
-                summary += " · 本地星历覆盖待核对，请确认仪表场景时间及星历有效性"
-            self.set_action_status(self.environment_status.text() + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
-            self.add_log("INFO", summary)
-            self.environment_status.setToolTip(summary)
+            checks = check_display(result, self.gss_snapshot, self.phone_snapshot, self.ephemeris_data,
+                                   self.gss_status.text(), self.phone_status.text())
+            self.environment_checks = checks
+            count = sum(status == "通过" for _, status, _ in checks)
+            state_text_value = "正常" if result["ready"] else "有警告" if self.established else "未通过"
+            failed = "、".join(name for name, status, _ in checks if status != "通过")
+            summary = f"环境检查 {state_text_value}（{count}/3）"
+            if failed:
+                summary += f"：{failed}"
+            details = " / ".join(f"{name}：{status}（{reason}）" for name, status, reason in checks)
+            self.environment_status.setText(summary + " · " + details)
+            self.set_action_status(summary + (" · " + "；".join(reason for _, status, reason in checks if status != "通过") if failed else "")
+                                   + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
+            self.add_log("INFO", self.environment_status.text())
             self.update_environment_header()
         elif state == "TIME_SYNCED":
             self.set_action_status("场景起始时间对齐完成，仪表运行中；不需要重新环境检查")
