@@ -93,7 +93,10 @@ def render_stage45_html(task, *, preview=False):
     if early:
         powers += ("有效次数", "免测次数", "结束原因")
     def power_values(level):
-        values = (level["power_dbm"], level["passed"], level["failed"], level["invalid"],
+        power = level["power_dbm"]
+        if level.get("power_visit", 1) > 1:
+            power = f"{power:g}（第{level['power_visit']}批·复测）"
+        values = (power, level["passed"], level["failed"], level["invalid"],
                   f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
                   level.get("verdict"))
         if early:
@@ -149,6 +152,9 @@ def render_stage45_html(task, *, preview=False):
     if task["mode"] == "search" and "search_precision_db" in task.get("plan", {}):
         passed, failed, width = (task.get(key) for key in ("search_pass_dbm", "search_fail_dbm", "search_bracket_width_db"))
         sample_info += f"；搜索精度 {task['plan']['search_precision_db']:g} dB"
+        if task.get("search_unstable_powers_dbm"):
+            unstable = ", ".join(f"{power:g}" for power in task["search_unstable_powers_dbm"])
+            threshold_text += f"；复测结果不一致档位 {unstable} dBm（保留所有批次，不作稳定临界点确认）"
         if task.get("reason") == "POWER_BOUND_REACHED":
             threshold_text += (f"；已到允许功率边界（{shown(task['plan'].get('minimum_dbm'))}"
                                f"～{shown(task['plan'].get('maximum_dbm'))} dBm）")

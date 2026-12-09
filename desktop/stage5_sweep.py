@@ -1,9 +1,9 @@
-"""Bounded power search: bracket first, then bisect on the configured resolution grid."""
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+"""Bounded linear formal search and existing coarse/fine quick search."""
+from decimal import Decimal
 
 
 FORMAL_PRECISION_DB = 0.5
-FORMAL_INITIAL_STEP_DB = 2.0
+FORMAL_INITIAL_STEP_DB = 1.0
 
 
 def non_monotonic(completed):
@@ -12,12 +12,11 @@ def non_monotonic(completed):
 
 
 def next_power(completed, current, minimum, maximum, maximum_levels,
-               precision=FORMAL_PRECISION_DB, origin=None):
-    """Only completed formal levels establish the boundary; never interpolate a PASS.
-
-    Expand geometrically from a single-sided result; bisect a bracket on a
-    decimal grid anchored to the starting power. Off-grid configured endpoints
-    may be tested exactly when clipping, but the search never leaves bounds.
+               precision=FORMAL_PRECISION_DB, origin=None, *, fine=False):
+    """Walk 1 dB until bracketed, then walk the configured fine step.
+    
+    origin remains accepted for compatibility; no expanding or midpoint grid.
+    Rechecks are scheduled by the runner, which retains both batch records.
     """
     if non_monotonic(completed):
         return None, "NON_MONOTONIC"
@@ -25,27 +24,19 @@ def next_power(completed, current, minimum, maximum, maximum_levels,
     quantum = d(precision)
     if not quantum.is_finite() or quantum <= 0:
         raise ValueError("搜索精度必须为正有限值")
-    anchor = d(next(iter(completed), current) if origin is None else origin)
     lo, hi, cur = map(d, (minimum, maximum, current))
     passed, failed = quick_bracket(completed)
     if passed is not None and failed is not None and d(passed) - d(failed) <= quantum:
         return None, "ADJACENT_BOUNDARY"
     if len(completed) >= maximum_levels:
         return None, "MAX_LEVELS_REACHED"
-    if passed is None or failed is None:
-        # 2, 4, 8, ... dB (rounded up to a whole resolution increment).
-        initial = max(quantum, (d(FORMAL_INITIAL_STEP_DB) / quantum).to_integral_value(rounding=ROUND_CEILING) * quantum)
-        step = initial * (2 ** max(0, len(completed) - 1))
-        candidate = min(hi, cur + step) if passed is None else max(lo, cur - step)
+    step = min(d(FORMAL_INITIAL_STEP_DB), quantum) if fine else d(FORMAL_INITIAL_STEP_DB)
+    if passed is None:
+        candidate = min(hi, cur + step)
+    elif failed is None:
+        candidate = max(lo, cur - step)
     else:
-        weak, strong = d(failed), d(passed)
-        first = ((weak - anchor) / quantum).to_integral_value(rounding=ROUND_FLOOR) + 1
-        last = ((strong - anchor) / quantum).to_integral_value(rounding=ROUND_CEILING) - 1
-        midpoint = ((weak + strong) / 2 - anchor) / quantum
-        index = min(last, max(first, midpoint.to_integral_value(rounding=ROUND_HALF_UP)))
-        candidate = anchor + index * quantum
-        if not weak < candidate < strong:
-            raise ValueError("无法在通过/失败区间内生成新的搜索档位")
+        candidate = d(passed) - min(quantum, d(FORMAL_INITIAL_STEP_DB))
     value = float(candidate)
     if not lo <= candidate <= hi or value == current or value in completed:
         return None, "POWER_BOUND_REACHED"

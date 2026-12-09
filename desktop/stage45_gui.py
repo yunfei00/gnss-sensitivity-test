@@ -467,7 +467,7 @@ class Stage45Page(QWidget):
         self.inline_fields(search, SEARCH, ("最大档数", "精度 (dB)"))
         search.addWidget(label("自动使用已校准功率范围", "muted"))
         self.fields["start"].setToolTip("正式搜索从起始功率独立判定，自动沿用高级参数的已校准功率范围。")
-        self.fields["search_precision"].setToolTip("正式搜索最终通过/失败区间的最大宽度；先扩展边界，再按精度二分，不是固定步长")
+        self.fields["search_precision"].setToolTip("正式搜索先逐档1 dB试探，再按精度逐档细探；相邻失败档复测一次")
         search.addStretch(1)
         f.addWidget(self.search_settings)
         self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
@@ -1071,7 +1071,10 @@ class Stage45Page(QWidget):
             if data["width_db"] is not None:
                 text += f" · 区间 {data['width_db']:g} dB / 目标 {data['precision_db']:g} dB"
             if data["next_power_dbm"] is not None:
-                text += f" · 下一档 {data['next_power_dbm']:g} dBm"
+                text += (f" · {'复测失败档' if data.get('boundary_recheck') else '下一档'} "
+                         f"{data['next_power_dbm']:g} dBm")
+            if data.get("unstable_powers_dbm"):
+                text += " · 存在复测波动"
             self.set_action_status(text)
             self.add_log("INFO", text)
         elif kind == "QUICK_LEVEL":
@@ -1162,6 +1165,8 @@ class Stage45Page(QWidget):
             self.report = result.get("report")
             threshold = result.get("confirmed_threshold_dbm")
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
+            if result.get("reason") == "UNSTABLE_BOUNDARY":
+                boundary += f" · 候选通过档 {quantity(result.get('search_pass_dbm'), 'dBm')} · 复测结果不稳定，未确认"
             verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
             qualification = (" · HAL 冷启动清理待实机验证"

@@ -189,6 +189,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             _persist(path, record)
             notify("TIME_SYNC", alignment)
         completed = {}
+        formal_visits = {}
+        formal_fine = False
         quick_step = plan.quick_step_db
         while power is not None:
             stop.check()
@@ -196,6 +198,11 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                      "passed": 0, "failed": 0, "invalid": 0, "attempts": []}
             if plan.quick_sweep:
                 level["search_step_db"] = quick_step
+            if plan.mode == "search":
+                visits = formal_visits.setdefault(power, [])
+                level["power_visit"] = len(visits) + 1
+                level["search_batch"] = len(record["levels"]) + 1
+                level["boundary_recheck"] = bool(visits)
             record["levels"].append(level)
             _persist(path, record)
             notify("LEVEL", level.copy())
@@ -283,15 +290,33 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             if plan.mode != "search":
                 record["reason"] = "QUICK_COMPLETE" if plan.mode == "quick" else "FIXED_COMPLETE"
                 break
+            formal_visits[power].append(level["verdict"])
+            unstable = sorted(p for p, results in formal_visits.items() if len(set(results)) > 1)
             passed, failed = quick_bracket(completed)
+            formal_fine = formal_fine or (passed is not None and failed is not None)
             candidate, reason = next_power(completed, power, plan.minimum_dbm, plan.maximum_dbm,
-                                           plan.maximum_levels, plan.search_precision_db, plan.power_dbm)
+                                           plan.maximum_levels, plan.search_precision_db, plan.power_dbm,
+                                           fine=formal_fine)
             width = round(passed - failed, 8) if passed is not None and failed is not None else None
-            record.update(search_pass_dbm=passed, search_fail_dbm=failed, search_bracket_width_db=width, reason=reason)
+            # A neighboring PASS/FAIL pair warrants one independent repeat of the
+            # failed batch. If it passes, keep walking at fine resolution.
+            recheck = False
+            if reason == "ADJACENT_BOUNDARY" and len(formal_visits[failed]) == 1:
+                if len(record["levels"]) < plan.maximum_levels:
+                    candidate, reason, recheck = failed, None, True
+                else:
+                    reason = "MAX_LEVELS_REACHED"
+            elif reason == "ADJACENT_BOUNDARY" and unstable:
+                reason = "UNSTABLE_BOUNDARY"
+            if candidate is not None and len(record["levels"]) >= plan.maximum_levels:
+                candidate, reason, recheck = None, "MAX_LEVELS_REACHED", False
+            record.update(search_pass_dbm=passed, search_fail_dbm=failed, search_bracket_width_db=width,
+                          search_unstable_powers_dbm=unstable, reason=reason)
             _persist(path, record)
             notify("SEARCH_LEVEL", {"power_dbm": power, "verdict": level["verdict"],
                                     "pass_dbm": passed, "fail_dbm": failed, "width_db": width,
-                                    "precision_db": plan.search_precision_db, "next_power_dbm": candidate})
+                                    "precision_db": plan.search_precision_db, "next_power_dbm": candidate,
+                                    "boundary_recheck": recheck, "unstable_powers_dbm": unstable})
             stop.check()
             power = candidate
         passes = [power for power, verdict in completed.items() if verdict == "PASS"]
