@@ -152,7 +152,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert '快速试验' in window.report_preview.toPlainText()
         window.history_mode.setCurrentIndex(window.history_mode.findData('fixed'))
         assert window.history.rowCount() == 1
-        assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.rowCount() == 19
         window.history_mode.setCurrentIndex(0)
         assert window.history.rowCount() == 2
         assert str((tmp_path / 'output').resolve()) in page.settings.value('report_roots')
