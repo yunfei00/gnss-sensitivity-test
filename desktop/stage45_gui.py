@@ -21,7 +21,7 @@ from .gss_remote import STATES, run_operation
 from .mock import WorkflowMock
 from .phone import PhoneSession
 from .presentation import quantity, reason_text, state_text
-from .stage4_fixed import TaskStop, TestPlan, run_task
+from .stage4_fixed import TaskStop, TestPlan, run_task, quick_step_value, quick_count_value
 from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description, check_display
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
@@ -70,7 +70,7 @@ def migrate_observation_setting(settings):
 
 
 def build_plan(mode, v, mock=False):
-    quick_sweep = mode == "quick" and bool(v.get("quick_sweep"))
+    quick_sweep = mode == "quick" and bool(v.get("quick_sweep")) and not v.get("quick_single", False)
     # Real quick search uses the verified calibration envelope, not a manual floor.
     quick_floor, quick_ceiling = -140.0, -110.0
     if quick_sweep:
@@ -88,12 +88,12 @@ def build_plan(mode, v, mock=False):
                     minimum_dbm=formal_floor,
                     maximum_dbm=formal_ceiling,
                     search_precision_db=float(v.get("search_precision", "0.5")) if mode == "search" else 0.5,
-                    maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
+                    maximum_levels=int(v["levels"]) if mode == "search" else (200 if quick_sweep else 1),
                     quick_sweep=quick_sweep,
-                    quick_step_db=float(v.get("step", 1)),
+                    quick_step_db=quick_step_value(v.get("step", 1)) if quick_sweep else 1.0,
                     quick_minimum_dbm=quick_floor,
                     quick_maximum_dbm=quick_ceiling,
-                    quick_count=int(v["count"]), observation_s=float(v["observation"]),
+                    quick_count=quick_count_value(v["count"]) if mode == "quick" else 1, observation_s=float(v["observation"]),
                     settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
                     consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
 
@@ -406,11 +406,18 @@ class Stage45Page(QWidget):
         q = QVBoxLayout(quick)
         q.setContentsMargins(0, 0, 0, 0)
         q.setSpacing(3)
-        self.step = self.combo("step", ["5", "2", "1", "0.5"])
-        self.count = self.combo("count", ["1", "3", "5"])
+        self.step = self.combo("step", ["5", "2", "1", "0.5"], editable=True)
+        self.count = self.combo("count", ["1", "3", "5"], editable=True)
+        self.step.setToolTip("可直接输入或下拉选择初始步长，单位 dB")
+        self.count.setToolTip("可直接输入或下拉选择每档测量次数（1～1000）")
         self.quick_sweep = QCheckBox("自动搜索 0.5 dB")
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
+        self.quick_single = QCheckBox("单次测量")
+        self.quick_single.setToolTip("仅测量当前指定功率，执行次数栏设置的次数后停止，不搜索其他档位")
+        self.quick_single.setChecked(not self.quick_sweep.isChecked())
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
+        self.quick_sweep.toggled.connect(lambda checked: self.quick_single.setChecked(not checked))
+        self.quick_single.toggled.connect(lambda checked: self.quick_sweep.setChecked(not checked))
         fields_row = QHBoxLayout()
         fields_row.setSpacing(12)
         self.inline_fields(fields_row, QUICK, ("起始功率 (dBm)",))
@@ -418,6 +425,7 @@ class Stage45Page(QWidget):
         self.field_group(fields_row, "步长", self.step)
         self.field_group(fields_row, "次数", self.count)
         fields_row.addWidget(self.quick_sweep)
+        fields_row.addWidget(self.quick_single)
         fields_row.addStretch(1)
         q.addLayout(fields_row)
         buttons = QHBoxLayout()
@@ -674,8 +682,13 @@ class Stage45Page(QWidget):
         return (first is not None and second is not None
                 and (first.serial, first.transport_id) == (second.serial, second.transport_id))
 
-    def combo(self, key, options):
+    def combo(self, key, options, *, editable=False):
         widget = QComboBox()
+        widget.setEditable(editable)
+        if editable:
+            widget.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            widget.setMinimumWidth(64)
+            widget.setMaximumWidth(90)
         widget.addItems(options)
         widget.setCurrentText(str(self.settings.value(key, options[0])))
         widget.currentTextChanged.connect(lambda value: self.settings.setValue(key, value))
@@ -854,7 +867,7 @@ class Stage45Page(QWidget):
                  last="" if self.current_power is None else str(self.current_power),
                  connection_check=self.gss_snapshot, phone_check=self.phone_snapshot,
                  auto_time_sync=self.auto_time_sync.isChecked(), quick_sweep=self.quick_sweep.isChecked(),
-                 step=self.step.currentText())
+                 quick_single=self.quick_single.isChecked(), step=self.step.currentText())
         mock, plan, usb = w.mock_mode, None, None
         try:
             if not mock:
@@ -963,7 +976,12 @@ class Stage45Page(QWidget):
         if self.current_power is None:
             self.set_action_status("请先设置功率或读取支持的仪表功率")
             return
-        self.fields["target"].setText(f"{self.current_power + step * float(self.step.currentText()):g}")
+        try:
+            delta = quick_step_value(self.step.currentText())
+        except ValueError as exc:
+            self.reject_start(str(exc))
+            return
+        self.fields["target"].setText(f"{self.current_power + step * delta:g}")
         self.begin("set")
 
     def transfer(self):
@@ -1296,7 +1314,7 @@ class Stage45Page(QWidget):
                 self.invalidate()
             if self.phone_snapshot is None and not self.phone_check_error:
                 self.show_usb_pending()
-        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.confirmed,
+        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.quick_single, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_refresh,
                        self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal,
                        self.environment_toggle, self.advanced_toggle, self.test_tabs, *self.quick_actions):

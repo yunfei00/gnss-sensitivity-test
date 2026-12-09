@@ -94,11 +94,13 @@ def test_invalid_not_counted_towards_two_failures(tmp_path):
     assert level["skipped_valid"] == 17
 
 
-@pytest.mark.parametrize("count", [1, 3, 5])
+@pytest.mark.parametrize("count", [1, 3, 5, 7, 10])
 def test_quick_has_its_own_attempt_count(tmp_path, count):
     phone = Phone()
     result = run_task(plan(mode="quick", quick_count=count, power_dbm=-128.5), Gss(), phone, tmp_path)
     assert result["mode"] == "quick" and "verdict" not in result
+    assert len(result["levels"]) == 1
+    assert result["levels"][0]["power_dbm"] == -128.5
     assert len(result["levels"][0]["attempts"]) == count == phone.calls
     assert result["levels"][0]["attempts"][0]["visible_satellites"] == 8
 
@@ -313,3 +315,15 @@ def test_power_failure_also_records_screenshot(tmp_path):
     assert result["status"] == "PAUSED" and row["status"] == "INVALID"
     assert row["failure_screenshot"]["status"] == "SAVED"
     assert (tmp_path / row["failure_screenshot"]["path"]).read_bytes() == b"fixture"
+
+
+def test_quick_custom_initial_step_and_count_preserves_search(tmp_path):
+    gss = Gss()
+    result = run_task(plan(mode="quick", power_dbm=-147, quick_sweep=True, quick_count=2,
+                           quick_step_db=1.5, quick_minimum_dbm=-180, quick_maximum_dbm=-100,
+                           maximum_levels=200), gss, Phone(gss=gss, passing_through=-149), tmp_path)
+    levels = result["levels"]
+    assert [level["power_dbm"] for level in levels[:3]] == [-147, -148.5, -150]
+    assert all(level["valid"] == 2 for level in levels)
+    assert result["quick_boundary_found"] is True
+    assert result["quick_candidate_dbm"] == -149

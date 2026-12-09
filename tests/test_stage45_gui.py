@@ -83,11 +83,20 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.quick_status.isVisible()
         assert any(level == "ERROR" for level, _ in page.logs)
         page.fields["target"].setText("-121")
-        page.quick_sweep.setChecked(False)
+        assert page.step.isEditable() and page.count.isEditable()
+        page.quick_sweep.setChecked(True)
+        assert not page.quick_single.isChecked()
+        page.quick_single.setChecked(True)
+        assert not page.quick_sweep.isChecked()
+        page.quick_single.setChecked(False)
+        assert page.quick_sweep.isChecked()
+        page.quick_single.setChecked(True)
+        page.step.setEditText("1.5")
+        assert page.step.currentText() == "1.5"
         assert page.quick_stop.text() == "停止快速测试"
         assert not page.quick_stop.isEnabled()
         assert {page.step.itemText(i) for i in range(page.step.count())} == {"5", "2", "1", "0.5"}
-        page.count.setCurrentText("3")
+        page.count.setEditText("3")
         quick_button.click()
         assert page.worker is not None
         assert "已启动" in page.quick_status.text()
@@ -493,3 +502,28 @@ def test_observation_default_and_legacy_migration(tmp_path):
         settings.setValue("observation", "180")
         migrate_observation_setting(settings)
         assert str(settings.value("observation")) == "180"
+
+
+def test_quick_single_overrides_search_and_accepts_custom_count_step():
+    from desktop.stage45_gui import build_plan
+    import pytest
+    values = {"target": "-147", "start": "-120", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test", "quick_sweep": True,
+              "quick_single": True, "low": "-180", "high": "-100", "step": "1.5", "count": "7",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8", "levels": "25"}
+    single = build_plan("quick", values)
+    assert not single.quick_sweep and single.maximum_levels == 1
+    assert single.power_dbm == -147 and single.quick_count == 7
+    values["quick_single"] = False
+    sweep = build_plan("quick", values)
+    assert sweep.quick_sweep and sweep.quick_step_db == 1.5
+    assert sweep.quick_count == 7 and sweep.maximum_levels == 200
+    for invalid in ("0", "-1", "1.5", "abc", "1001"):
+        with pytest.raises(ValueError):
+            build_plan("quick", dict(values, count=invalid))
+    for invalid in ("0", "-1", "nan", "inf", "abc", "0.00001"):
+        with pytest.raises(ValueError):
+            build_plan("quick", dict(values, step=invalid))
+    # Unused quick inputs cannot prevent a formal test.
+    assert build_plan("fixed", dict(values, count="bad", step="bad")).mode == "fixed"

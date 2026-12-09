@@ -14,6 +14,29 @@ from .stage5_sweep import next_power, next_quick_power, quick_bracket, FORMAL_PR
 from .failure_screenshot import record_failure_screenshot
 
 
+MAX_QUICK_COUNT = 1000
+
+
+def quick_step_value(value):
+    try:
+        step = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("快速测试步长须为正数") from exc
+    if not math.isfinite(step) or step < 0.0001 or round(step, 4) != step:
+        raise ValueError("快速测试步长须为正数，最小0.0001 dB，最多四位小数")
+    return step
+
+
+def quick_count_value(value):
+    try:
+        count = int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("快速测试次数须为正整数") from exc
+    if not 1 <= count <= MAX_QUICK_COUNT:
+        raise ValueError(f"快速测试次数须在1到{MAX_QUICK_COUNT}之间")
+    return count
+
+
 @dataclass(frozen=True)
 class TestPlan:
     __test__ = False
@@ -43,10 +66,13 @@ class TestPlan:
         numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
         if not all(math.isfinite(value) for value in numbers):
             raise ValueError("功率和时间必须为有限值")
-        if self.mode not in {"quick", "fixed", "search"} or self.quick_count not in (1, 3, 5):
-            raise ValueError("测试模式或快速测试次数无效")
+        if self.mode not in {"quick", "fixed", "search"}:
+            raise ValueError("测试模式无效")
+        if type(self.quick_count) is not int or not 1 <= self.quick_count <= MAX_QUICK_COUNT:
+            raise ValueError(f"快速测试次数须为1到{MAX_QUICK_COUNT}之间的整数")
         if self.quick_sweep:
-            if (self.mode != "quick" or self.quick_step_db not in (5, 2, 1, 0.5)
+            quick_step_value(self.quick_step_db)
+            if (self.mode != "quick"
                     or not math.isfinite(self.quick_minimum_dbm)
                     or not math.isfinite(self.quick_maximum_dbm)
                     or not self.quick_minimum_dbm <= self.power_dbm <= self.quick_maximum_dbm
