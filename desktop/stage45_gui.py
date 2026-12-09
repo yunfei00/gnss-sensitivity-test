@@ -412,7 +412,7 @@ class Stage45Page(QWidget):
         self.count.setToolTip("可直接输入或下拉选择每档测量次数（1～1000）")
         self.quick_sweep = QCheckBox("自动搜索 0.5 dB")
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
-        self.quick_single = QCheckBox("单次测量")
+        self.quick_single = QCheckBox("仅测试当前功率")
         self.quick_single.setToolTip("仅测量当前指定功率，执行次数栏设置的次数后停止，不搜索其他档位")
         self.quick_single.setChecked(not self.quick_sweep.isChecked())
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
