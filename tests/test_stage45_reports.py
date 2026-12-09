@@ -78,3 +78,24 @@ def test_compact_report_satellites_span_table_and_beijing_time(tmp_path):
     assert "G01" in record["cn0_satellites_detail"]
     assert "无卫星回调" in satellite_inline({})
     assert satellite_inline({"cn0_satellites": []}) == "无信号"
+
+
+def test_report_links_failure_screenshot_and_csv_path(tmp_path):
+    from desktop.stage45_reports import render_stage45_html
+    result = run_task(plan(mode="quick"), Gss(), Phone(["FAIL"]), tmp_path)
+    row = result["levels"][0]["attempts"][0]
+    path = "screenshots/20261209_123000_000001_B001_T001_-120dBm_FAIL.png"
+    row["failure_screenshot"] = {"status": "SAVED", "path": path,
+                                 "capture_utc": "2026-12-09T04:30:00+00:00"}
+    (tmp_path / "task.json").write_text(json.dumps(result), encoding="utf8")
+    html, csv_file = export_stage45(tmp_path)
+    report = html.read_text(encoding="utf8")
+    assert f'href="{path}"' in report and "查看手机截图" in report
+    assert "2026-12-09 12:30:00" in report
+    with csv_file.open(encoding="utf-8-sig") as fd:
+        record = next(csv.DictReader(fd))
+    assert record["failure_screenshot_path"] == path
+    assert record["failure_screenshot_status"] == "SAVED"
+    assert record["failure_screenshot_beijing_time"] == "2026-12-09 12:30:00"
+    row["failure_screenshot"]["path"] = "../private.png"
+    assert "href=\"../private.png\"" not in render_stage45_html(result, preview=True)

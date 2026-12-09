@@ -177,3 +177,24 @@ def test_history_cn0_tab_uses_selected_record(console, tmp_path):
     window.history_cn0.clear()
     assert window.history_cn0.path is None
     assert not window.history_cn0.plot.keys
+
+
+def test_report_only_opens_referenced_local_failure_screenshots(console, tmp_path, monkeypatch):
+    from PySide6.QtCore import QUrl
+    window, _ = console
+    folder = tmp_path / "task"
+    shots = folder / "screenshots"
+    shots.mkdir(parents=True)
+    target = shots / "20261209_123000_B001_T001_-120dBm_FAIL.png"
+    unrelated = shots / "unrelated.png"
+    target.write_bytes(b"fixture")
+    unrelated.write_bytes(b"fixture")
+    task = {"levels": [{"attempts": [{"failure_screenshot": {"status": "SAVED",
+             "path": "screenshots/" + target.name}}]}]}
+    monkeypatch.setattr(window, "selected", lambda: (folder, task))
+    opened = []
+    monkeypatch.setattr(window, "open_path", opened.append)
+    window.open_report_attachment(QUrl("screenshots/" + target.name))
+    window.open_report_attachment(QUrl.fromLocalFile(str(unrelated)))
+    window.open_report_attachment(QUrl("https://example.com/image.png"))
+    assert opened == [target.resolve()]

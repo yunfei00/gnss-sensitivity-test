@@ -258,3 +258,58 @@ def test_workflow_passes_observation_window_without_changing_ttff_threshold(tmp_
     assert all(row["status"] == "FAIL" and row["ttff_s"] == 25
                for row in level["attempts"])
     assert result["plan"]["observation_s"] == window
+
+
+def test_failed_and_invalid_screenshots_before_next_attempt_and_independent_of_verdict(tmp_path):
+    import base64
+    import json
+    from desktop.failure_screenshot import screenshot_path
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=")
+    class ScreenshotPhone(Phone):
+        def __init__(self):
+            super().__init__(["PASS", "FAIL", "INVALID", "FAIL"])
+            self.captures = []
+        def capture_failure_screenshot(self):
+            self.captures.append(self.calls)
+            assert self.prepared == self.calls
+            persisted = json.loads((tmp_path / "task.json").read_text(encoding="utf8"))
+            assert len(persisted["levels"][0]["attempts"]) == self.calls
+            if self.calls == 3:
+                raise LinkError("截图失败")
+            return png
+    phone = ScreenshotPhone()
+    result = run_task(plan(), Gss(), phone, tmp_path)
+    level, = result["levels"]
+    assert result["status"] == "FINISHED" and result["verdict"] == "FAIL"
+    assert phone.captures == [2, 3, 4]
+    assert (level["passed"], level["failed"], level["invalid"]) == (1, 2, 1)
+    first, fail, invalid, last = level["attempts"]
+    assert "failure_screenshot" not in first
+    assert invalid["failure_screenshot"]["status"] == "ERROR"
+    assert invalid["failure_screenshot"]["reason"] == "截图失败"
+    for row in (fail, last):
+        relative = screenshot_path(row)
+        assert relative and f"_B001_T{row['number']:03d}_" in relative
+        assert (tmp_path / relative).read_bytes() == png
+        assert row["failure_screenshot"]["capture_utc"]
+    assert len(list((tmp_path / "screenshots").iterdir())) == 2
+
+
+def test_screenshot_skip_does_not_create_fake_images(tmp_path):
+    result = run_task(plan(mode="quick"), Gss(), Phone(["FAIL"]), tmp_path)
+    assert result["levels"][0]["attempts"][0]["failure_screenshot"]["status"] == "SKIPPED"
+    assert not (tmp_path / "screenshots").exists()
+
+
+def test_power_failure_also_records_screenshot(tmp_path):
+    class BrokenGss(Gss):
+        def set_power_dbm(self, _):
+            raise DeviceError("no response")
+    class ScreenshotPhone(Phone):
+        def capture_failure_screenshot(self):
+            return b"fixture"
+    result = run_task(plan(), BrokenGss(), ScreenshotPhone(), tmp_path)
+    row = result["levels"][0]["attempts"][0]
+    assert result["status"] == "PAUSED" and row["status"] == "INVALID"
+    assert row["failure_screenshot"]["status"] == "SAVED"
+    assert (tmp_path / row["failure_screenshot"]["path"]).read_bytes() == b"fixture"

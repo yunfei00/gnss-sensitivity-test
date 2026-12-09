@@ -145,3 +145,38 @@ def test_cli_fallback_windows_single_usb(monkeypatch):
     monkeypatch.setattr(adb, "run_adb", command)
     snapshot = adb.scan_cli("adb")
     assert [d.serial for d in snapshot.selectable] == ["ABC"]
+
+
+def test_screenshot_uses_binary_pinned_transport(monkeypatch):
+    import base64
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=")
+    usb = UsbRun(AdbDevice("serial", 42))
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["timeout"] == 5
+        assert not kwargs.get("text")
+        return subprocess.CompletedProcess(command, 0, stdout=png)
+    monkeypatch.setattr(adb.subprocess, "run", run)
+    assert adb.capture_screenshot("adb", usb) == png
+    assert calls == [["adb", "-H", "127.0.0.1", "-P", "5037", "-t", "42", "exec-out", "screencap", "-p"]]
+    usb.lost.set()
+    with pytest.raises(LinkError):
+        adb.capture_screenshot("adb", usb)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "invalid", "disconnect"])
+def test_screenshot_errors_are_bounded_and_detected(monkeypatch, outcome):
+    import base64
+    usb = UsbRun(AdbDevice("serial", 42))
+    def run(command, **kwargs):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if outcome == "disconnect":
+            usb.lost.set()
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=")
+        return subprocess.CompletedProcess(command, 0, stdout=b"not png" if outcome == "invalid" else png)
+    monkeypatch.setattr(adb.subprocess, "run", run)
+    with pytest.raises(LinkError):
+        adb.capture_screenshot("adb", usb)
