@@ -250,7 +250,7 @@ def test_workflow_passes_observation_window_without_changing_ttff_threshold(tmp_
             raw["satellite_elapsed_ns"] = 25_000_000_001
             return raw
 
-    assert plan().observation_s == 60
+    assert plan().observation_s == 30
     result = run_task(plan(mode=mode, observation_s=window, maximum_levels=1),
                       Gss(), LatePhone(), tmp_path)
     level = result["levels"][0]

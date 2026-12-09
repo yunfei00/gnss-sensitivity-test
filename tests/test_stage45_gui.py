@@ -465,9 +465,11 @@ def test_formal_plan_uses_calibration_not_legacy_search_limits():
 
 def test_observation_default_and_legacy_migration(tmp_path):
     from desktop.stage45_gui import ADV, migrate_observation_setting
-    from desktop.stage4_fixed import DEFAULT_WORKFLOW_OBSERVATION_S
-    assert ADV["observation"][1] == "60"
-    assert DEFAULT_WORKFLOW_OBSERVATION_S == 60
+    assert ADV["observation"][1] == "30"
+    fresh = QSettings(str(tmp_path / "fresh.ini"), QSettings.Format.IniFormat)
+    migrate_observation_setting(fresh)
+    assert not fresh.contains("observation")
+    assert fresh.value("observation", ADV["observation"][1]) == "30"
     for value in ("180", "180.0", "30", "90", "60"):
         settings = QSettings(str(tmp_path / (value + ".ini")), QSettings.Format.IniFormat)
         settings.setValue("observation", value)
