@@ -265,9 +265,9 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
                        "phone_ready": True, "ephemeris_ready": False, "ephemeris_readable": True})
         assert page.established
         assert "有警告" in page.environment_status.text()
-        assert "2/3" in page.environment_status.text()
+        assert "2项通过" in page.environment_status.text()
         assert "星历" in page.environment_summary.text()
-        assert "仪表：通过 / 手机：通过 / 星历：警告" in page.ephemeris_summary_label.text()
+        assert "仪表：通过　手机：通过　星历：警告" in page.ephemeris_summary_label.text()
         assert not page.confirmed.isChecked()
         page.phone_snapshot = {"ready": True, "cellular_default_network": False, "wifi_connected": True}
         page.complete({"status": "CHECKED", "ready": False, "gss_ready": True,
@@ -275,6 +275,8 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
         assert not page.established
         assert "手机" in page.environment_summary.text()
         assert "手机：未通过" in page.ephemeris_summary_label.text()
+        assert "/" not in page.ephemeris_summary_label.text()
+        assert "/" not in page.environment_status.text()
         assert "蜂窝网络不是默认网络" in page.environment_check_detail.text()
         assert "Wi-Fi 已连接" in page.status.text()
         page.invalidate()

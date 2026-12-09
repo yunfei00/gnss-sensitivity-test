@@ -347,7 +347,7 @@ class Stage45Page(QWidget):
         self.ephemeris_status.hide()
         self.ephemeris_data = None
         self.ephemeris_summary()
-        self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
+        self.environment_status = label("环境检查：待检查（仪表、手机、星历）", "heading", True)
         self.environment_status.setParent(panel)
         self.environment_status.hide()
         self.confirmed = QCheckBox("现场条件已确认")
@@ -776,7 +776,7 @@ class Stage45Page(QWidget):
             self.environment_summary.setText("环境：" + summary + (" · 已确认" if self.confirmed.isChecked() else ""))
             self.environment_summary.setToolTip(detail)
             if checks:
-                compact = " / ".join(f"{name}：{state}" for name, state, _ in checks)
+                compact = "　".join(f"{name}：{state}" for name, state, _ in checks)
                 failures = "；".join(f"{name}：{reason}" for name, state, reason in checks if state != "通过")
                 self.ephemeris_summary_label.setText(compact + (" · " + failures if failures else " · " + self.ephemeris_status.text()))
                 full = "\n".join(f"{name}：{state} — {reason}" for name, state, reason in checks)
@@ -810,7 +810,7 @@ class Stage45Page(QWidget):
         self.check_time.setText("连接检查时间 —")
         self.time_status.setText("场景时间：待对齐（STTIME 起始时间回读）")
         self.environment_checks = None
-        self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
+        self.environment_status.setText("环境检查：待检查（仪表、手机、星历）")
         self.update_environment_header()
 
     def show_usb_pending(self):
@@ -1161,10 +1161,10 @@ class Stage45Page(QWidget):
             count = sum(status == "通过" for _, status, _ in checks)
             state_text_value = "正常" if result["ready"] else "有警告" if self.established else "未通过"
             failed = "、".join(name for name, status, _ in checks if status != "通过")
-            summary = f"环境检查 {state_text_value}（{count}/3）"
+            summary = f"环境检查 {state_text_value}（{count}项通过）"
             if failed:
                 summary += f"：{failed}"
-            details = " / ".join(f"{name}：{status}（{reason}）" for name, status, reason in checks)
+            details = "；".join(f"{name}：{status}（{reason}）" for name, status, reason in checks)
             self.environment_status.setText(summary + " · " + details)
             self.set_action_status(summary + (" · " + "；".join(reason for _, status, reason in checks if status != "通过") if failed else "")
                                    + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
