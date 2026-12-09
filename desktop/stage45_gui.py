@@ -874,7 +874,9 @@ class Stage45Page(QWidget):
                     raise ValueError("请先连接检查读取当前仪表场景；紧急情况在仪表本地停止 RF")
                 if action not in ("check", "rf_stop"):
                     if not self.established or not v["scenario"]:
-                        raise DeviceError("请点击主界面「环境检查」，核对仪表、手机和星历")
+                        failures = "；".join(f"{name}：{reason}" for name, status, reason in (self.environment_checks or [])
+                                             if status != "通过")
+                        raise DeviceError("请点击主界面「环境检查」" + (" · " + failures if failures else "，核对仪表、手机和星历"))
                     if not self.same_usb(self.checked_device, device):
                         raise DeviceError("USB 设备已变化，请重新环境检查")
                     if not self.confirmed.isChecked():

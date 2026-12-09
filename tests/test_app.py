@@ -198,3 +198,33 @@ def test_report_only_opens_referenced_local_failure_screenshots(console, tmp_pat
     window.open_report_attachment(QUrl.fromLocalFile(str(unrelated)))
     window.open_report_attachment(QUrl("https://example.com/image.png"))
     assert opened == [target.resolve()]
+
+
+def test_attempt_table_screenshot_click_resolves_exact_task_and_missing_file(app, tmp_path):
+    from desktop.widgets import table, screenshot_cell, bind_screenshot_column
+    widget = table(("判定", "手机截图"))
+    widget.setRowCount(4)
+    relative = "screenshots/20261209_B001_T001_-160dBm_FAIL.png"
+    for name in ("a", "b"):
+        (tmp_path / name / "screenshots").mkdir(parents=True)
+        (tmp_path / name / relative).write_bytes(name.encode())
+    selected = [tmp_path / "a"]
+    opened, errors = [], []
+    bind_screenshot_column(widget, 1, lambda: selected[0], opened.append, errors.append)
+    widget.setItem(0, 1, screenshot_cell({"failure_screenshot": {"status": "SAVED", "path": relative}}))
+    widget.setItem(1, 1, screenshot_cell({"status": "PASS"}))
+    widget.setItem(2, 1, screenshot_cell({"failure_screenshot": {"status": "ERROR", "reason": "ADB 超时"}}))
+    widget.setItem(3, 1, screenshot_cell({"failure_screenshot": {"status": "SAVED", "path": "../private.png"}}))
+    assert widget.item(0, 1).text() == "查看截图"
+    assert widget.item(2, 1).text() == "截图失败"
+    assert widget.item(2, 1).toolTip() == "ADB 超时"
+    widget.cellClicked.emit(0, 1)
+    selected[0] = tmp_path / "b"
+    widget.cellClicked.emit(0, 1)
+    for i in (1, 2, 3):
+        widget.cellClicked.emit(i, 1)
+    assert opened == [(tmp_path / "a" / relative).resolve(), (tmp_path / "b" / relative).resolve()]
+    (tmp_path / "b" / relative).unlink()
+    widget.cellClicked.emit(0, 1)
+    assert len(opened) == 2 and "不存在" in errors[0]
+    widget.close()
