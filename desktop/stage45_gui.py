@@ -21,7 +21,7 @@ from .gss_remote import STATES, run_operation
 from .mock import WorkflowMock
 from .phone import PhoneSession
 from .presentation import quantity, reason_text, state_text
-from .stage4_fixed import TaskStop, TestPlan, run_task
+from .stage4_fixed import DEFAULT_WORKFLOW_OBSERVATION_S, TaskStop, TestPlan, run_task
 from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
@@ -47,11 +47,26 @@ ADV = {
     "calibration": ("校准证据", ""), "plane": ("功率参考平面", ""),
     "query": ("经验证的标量 dB 查询（V10 可选）", ""),
     "tolerance": ("功率核验容差 (dB)", "0.1"), "settle": ("功率稳定等待 (s)", "2"),
-    "observation": ("定位观察窗口 (s)", "30"), "off": ("定位关闭等待 (s)", "2"),
+    "observation": ("定位观察窗口 (s)", str(DEFAULT_WORKFLOW_OBSERVATION_S)), "off": ("定位关闭等待 (s)", "2"),
     "assist": ("辅助数据等待 (s)", "30"),
     "consecutive": ("连续 INVALID 上限", "3"), "invalid": ("单档 INVALID 上限", "8"),
     "timeout": ("任务超时 (s)", "7200"), "folder": ("结果目录", "results/v0.2"),
 }
+
+
+def migrate_observation_setting(settings):
+    """Reduce the legacy 180-second saved window once; retain other settings."""
+    marker = "observation_60s_migrated"
+    if str(settings.value(marker, "false")).lower() == "true":
+        return
+    try:
+        old = float(settings.value("observation", DEFAULT_WORKFLOW_OBSERVATION_S))
+    except (TypeError, ValueError):
+        old = None
+    if old == 180:
+        settings.setValue("observation", str(DEFAULT_WORKFLOW_OBSERVATION_S))
+    settings.setValue(marker, "true")
+    settings.sync()
 
 
 def build_plan(mode, v, mock=False):
@@ -290,6 +305,7 @@ class Stage45Page(QWidget):
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                                   "GNSS-Sensitivity", "Workflow-v0.2")
         self.settings.remove("cold")
+        migrate_observation_setting(self.settings)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 3, 0, 0)
         root.setSpacing(4)

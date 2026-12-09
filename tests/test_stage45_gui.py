@@ -461,3 +461,19 @@ def test_formal_plan_uses_calibration_not_legacy_search_limits():
     values["start"] = "-181"
     with pytest.raises(ValueError):
         build_plan("search", values)
+
+
+def test_observation_default_and_legacy_migration(tmp_path):
+    from desktop.stage45_gui import ADV, migrate_observation_setting
+    from desktop.stage4_fixed import DEFAULT_WORKFLOW_OBSERVATION_S
+    assert ADV["observation"][1] == "60"
+    assert DEFAULT_WORKFLOW_OBSERVATION_S == 60
+    for value in ("180", "180.0", "30", "90", "60"):
+        settings = QSettings(str(tmp_path / (value + ".ini")), QSettings.Format.IniFormat)
+        settings.setValue("observation", value)
+        migrate_observation_setting(settings)
+        assert str(settings.value("observation")) == ("60" if float(value) == 180 else value)
+        # The operator can deliberately choose a longer observation afterward.
+        settings.setValue("observation", "180")
+        migrate_observation_setting(settings)
+        assert str(settings.value("observation")) == "180"

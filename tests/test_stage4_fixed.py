@@ -237,3 +237,24 @@ def test_quick_all_pass_respects_actual_calibration_limit(tmp_path):
     assert result["quick_boundary_found"] is False
     assert result["quick_candidate_dbm"] == -162.5
     assert result["confirmed_threshold_dbm"] is None
+
+
+@pytest.mark.parametrize("mode", ["quick", "fixed", "search"])
+@pytest.mark.parametrize("window", [60, 30])
+def test_workflow_passes_observation_window_without_changing_ttff_threshold(tmp_path, mode, window):
+    class LatePhone(Phone):
+        def attempt(self, reference, observation_s):
+            assert observation_s == window
+            raw = super().attempt(reference, observation_s)
+            raw["first_fix_elapsed_realtime_ns"] = 25_000_000_001
+            raw["satellite_elapsed_ns"] = 25_000_000_001
+            return raw
+
+    assert plan().observation_s == 60
+    result = run_task(plan(mode=mode, observation_s=window, maximum_levels=1),
+                      Gss(), LatePhone(), tmp_path)
+    level = result["levels"][0]
+    assert level["failed"] == (1 if mode == "quick" else 2)
+    assert all(row["status"] == "FAIL" and row["ttff_s"] == 25
+               for row in level["attempts"])
+    assert result["plan"]["observation_s"] == window

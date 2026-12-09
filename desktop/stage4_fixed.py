@@ -13,6 +13,9 @@ from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserSt
 from .stage5_sweep import next_power, next_quick_power, quick_bracket, FORMAL_PRECISION_DB
 
 
+DEFAULT_WORKFLOW_OBSERVATION_S = 60
+
+
 @dataclass(frozen=True)
 class TestPlan:
     __test__ = False
@@ -26,7 +29,7 @@ class TestPlan:
     maximum_dbm: float = -110
     maximum_levels: int = 25
     quick_count: int = 1
-    observation_s: float = 30
+    observation_s: float = DEFAULT_WORKFLOW_OBSERVATION_S
     settle_s: float = 2
     consecutive_invalid: int = 3
     maximum_invalid: int = 8
