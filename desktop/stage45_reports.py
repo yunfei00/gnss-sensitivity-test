@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .presentation import reason_text
+from .failure_screenshot import screenshot_path
 from .satellite_cn0 import cn0_display, ranked_satellites, CONSTELLATIONS
 
 MODES = {"quick": "快速试验", "fixed": "固定功率", "search": "临界点搜索"}
@@ -46,10 +47,15 @@ def export_stage45(directory):
     csv_path = directory / "report.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow((*COLUMNS, *SCREEN_COLUMNS, "cn0_db_hz_desc", "cn0_satellites_detail", "beijing_time"))
+        writer.writerow((*COLUMNS, *SCREEN_COLUMNS, "cn0_db_hz_desc", "cn0_satellites_detail", "beijing_time",
+                         "failure_screenshot_path", "failure_screenshot_status", "failure_screenshot_reason",
+                         "failure_screenshot_beijing_time"))
         for row in rows:
+            shot = row.get("failure_screenshot") or {}
             values = (*(row.get(key) for key in COLUMNS), *screen_columns(row),
-                      cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True), beijing_time(row.get("utc")))
+                      cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True), beijing_time(row.get("utc")),
+                      screenshot_path(row), shot.get("status"), shot.get("reason"),
+                      beijing_time(shot.get("capture_utc")) if shot.get("capture_utc") else None)
             writer.writerow([("'" + value if isinstance(value, str) and value.lstrip().startswith(
                 ("=", "+", "-", "@")) else value) for value in values])
     html_path = write_stage45_html(directory, task)
@@ -128,10 +134,19 @@ def render_stage45_html(task, *, preview=False):
         screen = {"ON": "亮屏", "OFF": "灭屏", "MIXED": "混合", "AMBIENT": "息屏显示", "UNKNOWN": "未知"}.get(display, display)
         status = escape(f"屏幕 {screen} · WakeLock {boolean(lock)} · 电量 {shown(battery)}% · 充电 {boolean(charging)}")
         reason = escape(reason_text(row.get("reason")))
+        shot = row.get("failure_screenshot") or {}
+        shot_path = screenshot_path(row)
+        if shot_path:
+            shot_note = (f'<br><b>失败现场：</b><a href="{escape(shot_path, quote=True)}">查看手机截图</a>'
+                         f' · {escape(beijing_time(shot.get("capture_utc")))}（北京时间）')
+        elif shot:
+            shot_note = f'<br><b>失败现场截图：</b>{escape(str(shot.get("reason") or "不可用"))}'
+        else:
+            shot_note = ""
         return (f'<tr class="trial">{columns}</tr>'
                 f'<tr class="trial-detail"><td colspan="8" style="background-color:#f4f7fb; padding:4px 8px;">'
                 f'<b>原因：</b>{reason}<br><b>卫星明细：</b>{satellite_inline(row.get("raw"))}'
-                f'<br><span style="color:#607185">{status}</span></td></tr>')
+                f'<br><span style="color:#607185">{status}</span>{shot_note}</td></tr>')
 
     attempt_rows = "".join(attempt_row(row) for row in rows)
     audit = ('<p>完整版本、环境、统计与审计请查看 <a href="task.json">任务 JSON</a>。</p>' if preview

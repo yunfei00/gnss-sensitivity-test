@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 from datetime import datetime, timezone
-from .adb import run_adb
+from .adb import capture_screenshot, run_adb
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -410,6 +410,9 @@ class UsbGnssAdapter:
                 return payload
             sleep(0.2)
         raise LinkError("未收到本轮 GNSS ATTEMPT_RESULT")
+
+    def capture_failure_screenshot(self):
+        return capture_screenshot(self.adb, self.usb)
 
     def stop_run(self):
         ok = True

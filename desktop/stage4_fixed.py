@@ -11,6 +11,7 @@ import math
 from . import __version__
 from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserStop, evaluate
 from .stage5_sweep import next_power, next_quick_power, quick_bracket, FORMAL_PRECISION_DB
+from .failure_screenshot import record_failure_screenshot
 
 
 @dataclass(frozen=True)
@@ -221,6 +222,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 level["attempts"].append(item)
                 level["invalid"] += 1
                 _persist(path, record)
+                record_failure_screenshot(directory, len(record["levels"]), item, phone, stop)
+                _persist(path, record)
                 notify("ATTEMPT", item)
                 raise
             consecutive = 0
@@ -250,6 +253,9 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                     level["failed"] += int(verdict["status"] == "FAIL")
                 _statistics(level)
                 _persist(path, record)
+                if item["status"] in ("FAIL", "INVALID"):
+                    record_failure_screenshot(directory, len(record["levels"]), item, phone, stop)
+                    _persist(path, record)
                 notify("ATTEMPT", item)
                 if fault is not None:
                     raise fault

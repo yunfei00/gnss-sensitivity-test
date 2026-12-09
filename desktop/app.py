@@ -21,6 +21,7 @@ from .adb import AdbSnapshot, UsbRun, monitor_devices
 from .presentation import quantity, reason_text, state_text
 from .stage45_reports import beijing_time, MODES, render_stage45_html, write_stage45_html
 from .satellite_cn0 import cn0_display
+from .failure_screenshot import screenshot_path
 from .cn0_history_gui import Cn0HistoryPanel
 from .widgets import STYLE, card, label, table
 
@@ -382,13 +383,22 @@ class MainWindow(QMainWindow):
         selection = self.selected()
         if selection is None:
             return
-        # Only the two known local attachments of the selected report are opened.
+        # Allow only known local report attachments, including archived screenshots.
+        directory, task = selection
+        root = directory.resolve()
         if url.isRelative():
-            url = QUrl.fromLocalFile(str(selection[0] / url.toString()))
+            url = QUrl.fromLocalFile(str(root / url.toString()))
         if url.isLocalFile():
             path = Path(url.toLocalFile()).resolve()
-            if path.parent == selection[0] and path.name in {"report.csv", "task.json"} and path.is_file():
+            if not path.is_file():
+                return
+            if path.parent == root and path.name in {"report.csv", "task.json"}:
                 self.open_path(path)
+            elif path.parent == root / "screenshots" and path.suffix == ".png":
+                references = {screenshot_path(row) for level in task["levels"]
+                              for row in level.get("attempts", [])}
+                if path.relative_to(root).as_posix() in references:
+                    self.open_path(path)
 
     def show_history_cn0(self, *_):
         if self.report_tabs.currentWidget() is not self.history_cn0:

@@ -36,6 +36,34 @@ def run_adb(adb, *args, serial=None):
         raise LinkError(f"ADB {args[0]} 执行失败：{detail}") from exc
 
 
+
+def capture_screenshot(adb, usb, timeout=5):
+    """Read PNG bytes from the pinned ADB transport without waking the screen."""
+    usb.check()
+    host, port = ADB_SERVER
+    # A transport ID, unlike a serial, cannot select a reconnected device in this run.
+    command = [adb, "-H", host, "-P", str(port), "-t", str(usb.device.transport_id),
+               "exec-out", "screencap", "-p"]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise LinkError(f"ADB 截图超时（{timeout} 秒）") from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "replace")
+        raise LinkError("ADB 截图失败：" + detail.strip()) from exc
+    usb.check()
+    png = result.stdout
+    if (not isinstance(png, bytes) or len(png) < 45
+            or not png.startswith(b"\x89PNG\r\n\x1a\n")
+            or png[12:16] != b"IHDR"
+            or not png.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")):
+        raise LinkError("ADB 未返回完整 PNG 截图")
+    return png
+
+
 @dataclass(frozen=True)
 class AdbDevice:
     serial: str
