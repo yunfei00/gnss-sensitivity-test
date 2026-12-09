@@ -149,6 +149,9 @@ def render_stage45_html(task, *, preview=False):
     if task["mode"] == "search" and "search_precision_db" in task.get("plan", {}):
         passed, failed, width = (task.get(key) for key in ("search_pass_dbm", "search_fail_dbm", "search_bracket_width_db"))
         sample_info += f"；搜索精度 {task['plan']['search_precision_db']:g} dB"
+        if task.get("reason") == "POWER_BOUND_REACHED":
+            threshold_text += (f"；已到允许功率边界（{shown(task['plan'].get('minimum_dbm'))}"
+                               f"～{shown(task['plan'].get('maximum_dbm'))} dBm）")
         threshold_text += f"；已测通过档 {shown(passed)} dBm，失败档 {shown(failed)} dBm，区间 {shown(width)} dB"
     qualification = ("<p>底层 GNSS HAL 冷启动清理效果及实际辅助数据注入尚未实机核验；"
                      "以下 PASS/FAIL 仅为测量指标判定，不代表正式冷启动条件已验收。</p>"

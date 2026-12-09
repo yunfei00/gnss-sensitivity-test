@@ -76,3 +76,32 @@ def test_formal_no_pass_never_confirms(tmp_path):
     result = run_task(plan(mode="search"), gss, Phone(gss=gss, passing_through=-100), tmp_path)
     assert result["reason"] == "POWER_BOUND_REACHED"
     assert result["confirmed_threshold_dbm"] is None
+
+
+@pytest.mark.parametrize("start,threshold,old_floor,old_ceiling", [
+    (-158, -162.3, -160, -140),
+    (-142, -136.3, -160, -140),
+])
+def test_formal_search_crosses_legacy_manual_boundaries(tmp_path, start, threshold, old_floor, old_ceiling):
+    gss = Gss()
+    phone = Phone(gss=gss, passing_through=threshold)
+    result = run_task(plan(mode="search", power_dbm=start, minimum_dbm=-180, maximum_dbm=-100),
+                      gss, phone, tmp_path)
+    powers = [level["power_dbm"] for level in result["levels"]]
+    assert min(powers) < old_floor or max(powers) > old_ceiling
+    assert all(-180 <= power <= -100 for power in powers)
+    assert result["reason"] == "ADJACENT_BOUNDARY"
+    assert result["search_fail_dbm"] < threshold <= result["confirmed_threshold_dbm"]
+    assert 0 < result["search_bracket_width_db"] <= .5
+    assert all(level["valid"] == (19 if level["verdict"] == "PASS" else 2)
+               for level in result["levels"])
+
+
+def test_formal_all_pass_stops_at_calibration_floor_without_threshold(tmp_path):
+    gss = Gss()
+    result = run_task(plan(mode="search", power_dbm=-158, minimum_dbm=-163, maximum_dbm=-100),
+                      gss, Phone(gss=gss, passing_through=-190), tmp_path)
+    assert [level["power_dbm"] for level in result["levels"]] == [-158, -160, -163]
+    assert result["reason"] == "POWER_BOUND_REACHED"
+    assert result["weakest_tested_pass_dbm"] == -163
+    assert result["confirmed_threshold_dbm"] is None

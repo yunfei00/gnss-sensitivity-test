@@ -40,8 +40,7 @@ ENV = {**CONNECTION, "ephemeris_path": ("星历文件（固定路径）", ""), *
        "port": ("TCP 端口", "15650")}
 QUICK = {"target": ("起始/目标功率 (dBm)", "-120")}
 START = {"start": ("起始功率 (dBm)", "-120")}
-SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
-          "levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
+SEARCH = {"levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
 ADV = {
     "measured": ("参考实测功率 (dBm)", ""), "reference": ("对应参考值 (dB)", ""),
     "low": ("校准下限 (dBm)", ""), "high": ("校准上限 (dBm)", ""),
@@ -62,12 +61,17 @@ def build_plan(mode, v, mock=False):
     if quick_sweep:
         quick_floor = -200.0 if mock else float(v["low"])
         quick_ceiling = max(-110.0, float(v["target"])) if mock else float(v["high"])
+    # Formal search also uses calibrated bounds, ignoring legacy manual limits.
+    formal_floor, formal_ceiling = -140.0, -110.0
+    if mode == "search":
+        formal_floor = -200.0 if mock else float(v["low"])
+        formal_ceiling = max(-110.0, float(v["start"])) if mock else float(v["high"])
     return TestPlan(float(v["target" if mode == "quick" else "start"]),
                     float(v["lat"] or ("0" if mock else "")), float(v["lon"] or ("0" if mock else "")),
                     v["scenario"] or ("Mock static" if mock else ""),
                     v["calibration"] or ("Mock calibration" if mock else ""), mode=mode, mock=mock,
-                    minimum_dbm=float(v["min"]) if mode == "search" else -140,
-                    maximum_dbm=float(v["max"]) if mode == "search" else -110,
+                    minimum_dbm=formal_floor,
+                    maximum_dbm=formal_ceiling,
                     search_precision_db=float(v.get("search_precision", "0.5")) if mode == "search" else 0.5,
                     maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
                     quick_sweep=quick_sweep,
@@ -444,7 +448,9 @@ class Stage45Page(QWidget):
         search = QHBoxLayout(self.search_settings)
         search.setContentsMargins(0, 0, 0, 0)
         search.setSpacing(10)
-        self.inline_fields(search, SEARCH, ("下限 (dBm)", "上限 (dBm)", "最大档数", "精度 (dB)"))
+        self.inline_fields(search, SEARCH, ("最大档数", "精度 (dB)"))
+        search.addWidget(label("自动使用已校准功率范围", "muted"))
+        self.fields["start"].setToolTip("正式搜索从起始功率独立判定，自动沿用高级参数的已校准功率范围。")
         self.fields["search_precision"].setToolTip("正式搜索最终通过/失败区间的最大宽度；先扩展边界，再按精度二分，不是固定步长")
         search.addStretch(1)
         f.addWidget(self.search_settings)
@@ -849,9 +855,6 @@ class Stage45Page(QWidget):
                                                      v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
                         if action != "read":
                             calibration.to_reference_db(float(v["start" if action in ("fixed", "search") else "target"]))
-                        if action == "search":
-                            calibration.to_reference_db(float(v["min"]))
-                            calibration.to_reference_db(float(v["max"]))
                     except (ValueError, DeviceError) as exc:
                         raise DeviceError("高级参数：功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
@@ -859,6 +862,9 @@ class Stage45Page(QWidget):
                 if plan.quick_sweep and not mock:
                     calibration.to_reference_db(plan.quick_minimum_dbm)
                     calibration.to_reference_db(plan.quick_maximum_dbm)
+                if plan.mode == "search" and not mock:
+                    calibration.to_reference_db(plan.minimum_dbm)
+                    calibration.to_reference_db(plan.maximum_dbm)
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
@@ -1150,6 +1156,11 @@ class Stage45Page(QWidget):
                     outcome = " · PASS" if self.total["PASS"] == self.worker.plan.quick_count else " · FAIL" if self.total["FAIL"] else " · INVALID"
                 elif state == "PAUSED":
                     outcome = " · 快速测试已中止"
+            if (self.worker.plan and self.worker.plan.mode == "search"
+                    and result.get("reason") == "POWER_BOUND_REACHED"):
+                bounds = self.worker.plan
+                boundary += (f" · 允许范围 {bounds.minimum_dbm:g}～{bounds.maximum_dbm:g} dBm"
+                             " · 临界点未确认")
             self.set_action_status(f"{state_text(state)}{verdict}{outcome} · {reason_text(result.get('reason'))}{boundary}{cleanup}{qualification}")
             self.add_log("ERROR" if state == "PAUSED" else "INFO", self.status.text())
             if result.get("shutdown_issues"):

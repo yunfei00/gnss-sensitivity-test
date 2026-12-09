@@ -58,6 +58,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         page.test_tabs.setCurrentIndex(1)
         page.mode.setCurrentIndex(1)
         assert page.search_settings.isVisible()
+        assert "min" not in page.fields and "max" not in page.fields
         assert page.fields["search_precision"].text() == "0.5"
         page.fields["search_precision"].setText("0.25")
         page.fields["search_precision"].editingFinished.emit()
@@ -114,11 +115,11 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.current_power == -121
         page.start_formal()
         wait_for_worker()
-        assert page.attempts.rowCount() == 20 and page.progress.value() == 20
+        assert page.attempts.rowCount() == 19 and page.progress.value() == 19
         assert page.attempts.item(0, 3).text() == "9.00"
         assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
         assert float(page.attempts.item(0, 10).text()) >= 0
-        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(19, 10).text()} s（已结束）"
+        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(18, 10).text()} s（已结束）"
         assert page.elapsed.text().startswith("总用时 ")
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
         assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
@@ -137,7 +138,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert window.history.rowCount() == 2
         assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
-        assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.rowCount() == 19
         assert window.history_attempts.item(0, 8).text() == page.attempts.item(0, 10).text()
         assert window.history_attempts.item(0, 9).text() == page.attempts.item(0, 8).text()
         assert "卫星明细" in window.report_preview.toPlainText()
@@ -440,3 +441,23 @@ def test_quick_plan_uses_calibration_not_legacy_manual_floor():
     import pytest
     with pytest.raises(ValueError):
         build_plan("quick", values)
+
+
+def test_formal_plan_uses_calibration_not_legacy_search_limits():
+    from desktop.stage45_gui import build_plan
+    import pytest
+    values = {"target": "-145", "start": "-162", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test",
+              "low": "-180", "high": "-100", "step": "5", "count": "1",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8", "levels": "25",
+              "search_precision": "0.5", "min": "-160", "max": "-140"}
+    result = build_plan("search", values)
+    assert result.power_dbm == -162
+    assert (result.minimum_dbm, result.maximum_dbm) == (-180, -100)
+    assert result.maximum_levels == 25 and result.search_precision_db == 0.5
+    mock = build_plan("search", values, mock=True)
+    assert (mock.minimum_dbm, mock.maximum_dbm) == (-200, -110)
+    values["start"] = "-181"
+    with pytest.raises(ValueError):
+        build_plan("search", values)
