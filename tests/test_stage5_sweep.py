@@ -15,7 +15,8 @@ def test_search_two_directions(tmp_path, start, expected):
     assert result["search_bracket_width_db"] == 0.5
     assert result["search_fail_dbm"] == -121.5
     assert [item["power_dbm"] for item in result["levels"]] == expected
-    assert all(item["valid"] == 20 for item in result["levels"])
+    assert all(item["valid"] == (19 if item["verdict"] == "PASS" else 2)
+               for item in result["levels"])
 
 
 @pytest.mark.parametrize("bounds, reason", [({"minimum_dbm":-121}, "POWER_BOUND_REACHED"),
@@ -56,8 +57,9 @@ def test_formal_bisection_fractional_powers(tmp_path, precision, start):
     powers = [level["power_dbm"] for level in result["levels"]]
     assert len(powers) <= 12 and len(powers) == len(set(powers))
     assert all(-140 <= value <= -110 for value in powers)
-    assert all(level["valid"] == 20 for level in result["levels"])
-    assert phone.calls == 20 * len(powers)
+    assert all(level["valid"] == (19 if level["verdict"] == "PASS" else 2)
+               for level in result["levels"])
+    assert phone.calls == sum(level["valid"] for level in result["levels"])
 
 
 def test_formal_search_off_grid_bounds_and_invalid_precision():

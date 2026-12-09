@@ -59,17 +59,39 @@ def plan(**changes):
     return replace(TestPlan(-120, 0, 0, "scene", "cal", settle_s=0), **changes)
 
 
-@pytest.mark.parametrize("failed,conclusion", [(0,"PASS"), (1,"PASS"), (2,"FAIL"), (20,"FAIL")])
-def test_all_twenty_valid_recorded(tmp_path, failed, conclusion):
-    phone = Phone(["FAIL"] * failed)
+@pytest.mark.parametrize("sequence,conclusion,valid,passed,failed", [
+    (["PASS"] * 20, "PASS", 19, 19, 0),
+    (["FAIL"] + ["PASS"] * 19, "PASS", 20, 19, 1),
+    (["FAIL"] * 20, "FAIL", 2, 0, 2),
+    (["PASS"] * 8 + ["FAIL"] + ["PASS"] * 5 + ["FAIL"], "FAIL", 15, 13, 2),
+    (["PASS"] * 18 + ["FAIL", "FAIL"], "FAIL", 20, 18, 2),
+])
+def test_formal_stops_when_result_is_irrevocable(tmp_path, sequence, conclusion, valid, passed, failed):
+    phone = Phone(sequence)
     gss = Gss()
-    result = run_task(plan(), gss, phone, tmp_path)
+    events = []
+    result = run_task(plan(), gss, phone, tmp_path, notify=lambda kind, data: events.append((kind, data)))
     assert result["status"] == "FINISHED" and result["verdict"] == conclusion
     level, = result["levels"]
-    assert level["valid"] == phone.calls == 20
-    assert level["passed"] == 20 - failed
-    assert level["failed"] == failed
+    assert level["valid"] == phone.calls == len(level["attempts"]) == valid
+    assert level["passed"] == passed and level["failed"] == failed
+    assert level["skipped_valid"] == 20 - valid
+    assert level["success_rate"] == passed / valid
+    assert level["completion_reason"] == ("PASS_TARGET_REACHED" if conclusion == "PASS" else "FAIL_LIMIT_REACHED")
+    assert result["formal_sample_policy"] == {"maximum_valid": 20, "required_pass": 19,
+                                             "failure_limit": 2, "early_decision": True}
+    finished, = [data for kind, data in events if kind == "FORMAL_LEVEL"]
+    assert finished["valid"] == valid and finished["verdict"] == conclusion
     assert phone.stopped and gss.stopped
+
+
+def test_invalid_not_counted_towards_two_failures(tmp_path):
+    phone = Phone(["FAIL", "INVALID", "PASS", "FAIL", "PASS"])
+    result = run_task(plan(), Gss(), phone, tmp_path)
+    level, = result["levels"]
+    assert result["verdict"] == "FAIL"
+    assert (level["valid"], level["failed"], level["invalid"], phone.calls) == (3, 2, 1, 4)
+    assert level["skipped_valid"] == 17
 
 
 @pytest.mark.parametrize("count", [1, 3, 5])

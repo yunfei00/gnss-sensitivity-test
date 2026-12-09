@@ -88,10 +88,20 @@ def render_stage45_html(task, *, preview=False):
     rows = [item for level in task["levels"] for item in level.get("attempts", [])]
     def cells(values, kind="td"):
         return "<tr>" + "".join(f"<{kind}>{escape(str('—' if value is None else value))}</{kind}>" for value in values) + "</tr>"
-    powers = ("档位 (dBm)", "PASS", "FAIL", "INVALID", "成功率", "档位结论")
-    power_rows = "".join(cells((level["power_dbm"], level["passed"], level["failed"], level["invalid"],
-                                 f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
-                                 level.get("verdict"))) for level in task["levels"])
+    early = task.get("formal_sample_policy", {}).get("early_decision") is True
+    powers = ("档位 (dBm)", "PASS", "FAIL", "INVALID", "实测成功率", "档位结论")
+    if early:
+        powers += ("有效次数", "免测次数", "结束原因")
+    def power_values(level):
+        values = (level["power_dbm"], level["passed"], level["failed"], level["invalid"],
+                  f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
+                  level.get("verdict"))
+        if early:
+            reason = {"PASS_TARGET_REACHED": "达到19次PASS", "FAIL_LIMIT_REACHED": "累计2次FAIL"}.get(
+                level.get("completion_reason"), "未完成")
+            values += (level.get("valid"), level.get("skipped_valid"), reason)
+        return values
+    power_rows = "".join(cells(power_values(level)) for level in task["levels"])
     details = {**task, "levels": [{k: v for k, v in level.items() if k != "attempts"} for level in task["levels"]]}
     command_only = any((level.get("power_evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK"
                        for level in task["levels"])
@@ -127,6 +137,8 @@ def render_stage45_html(task, *, preview=False):
     threshold = task.get("confirmed_threshold_dbm")
     threshold_text = "未确认" if threshold is None else f"{threshold:g} dBm"
     sample_info = "快速试验独立记录" if task["mode"] == "quick" else "每档 20 个有效样本，至少 19 PASS"
+    if early and task["mode"] != "quick":
+        sample_info = "每档最多20个有效样本；19次PASS或累计2次FAIL即完成判定。成功率仅按实测样本计算，免测不计入"
     if task.get("plan", {}).get("quick_sweep"):
         sample_info = "快速粗细搜索（每档有效样本全部通过才判定该档PASS，非正式验收）"
         candidate = task.get("quick_candidate_dbm")

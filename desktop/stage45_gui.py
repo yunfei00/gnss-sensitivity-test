@@ -425,7 +425,7 @@ class Stage45Page(QWidget):
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
         formal_row.addWidget(self.mode)
         self.inline_fields(formal_row, START, ("起始功率 (dBm)",))
-        formal_row.addWidget(label(f"{SAMPLES} 次 / 至少 {PASS_COUNT} PASS"))
+        formal_row.addWidget(label(f"最多 {SAMPLES} 次 / {PASS_COUNT} PASS 或 {SAMPLES - PASS_COUNT + 1} FAIL 即结束"))
         formal_row.addStretch(1)
         self.formal = self.button("开始正式测试", self.start_formal)
         self.formal.setProperty("role", "primary")
@@ -945,6 +945,7 @@ class Stage45Page(QWidget):
 
     def reset_counts(self):
         self.total = {"PASS": 0, "FAIL": 0, "INVALID": 0}
+        self.progress.setFormat("%v/%m")
         self.paint_counts()
 
     def paint_counts(self):
@@ -1032,6 +1033,13 @@ class Stage45Page(QWidget):
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
             self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
+        elif kind == "FORMAL_LEVEL":
+            text = (f"本档 {data['power_dbm']:g} dBm · {data['verdict']} · "
+                    f"实际有效 {data['valid']}/{SAMPLES} · PASS {data['passed']} · FAIL {data['failed']}"
+                    + (f" · 提前结束，免测 {data['skipped_valid']} 次" if data["skipped_valid"] else " · 判定完成"))
+            self.progress.setFormat(f"{data['verdict']} · 实测 {data['valid']}/{SAMPLES}")
+            self.set_action_status(text)
+            self.add_log("INFO", text)
         elif kind == "SEARCH_LEVEL":
             text = (f"正式搜索 · 通过档 {quantity(data['pass_dbm'], 'dBm')} · "
                     f"失败档 {quantity(data['fail_dbm'], 'dBm')}")

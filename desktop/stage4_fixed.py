@@ -142,6 +142,15 @@ def _statistics(level):
     level["success_rate"] = level["passed"] / level["valid"] if level["valid"] else None
 
 
+def formal_decision(level):
+    """A fixed 19-of-20 outcome is irrevocable after 19 PASS or 2 FAIL."""
+    if level["passed"] >= PASS_COUNT:
+        return "PASS"
+    if level["failed"] > SAMPLES - PASS_COUNT:
+        return "FAIL"
+    return None
+
+
 def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None):
     """Each trial is journaled before progressing, including interrupted attempts."""
     stop = stop if isinstance(stop, TaskStop) else TaskStop(stop or Event(), plan.task_timeout_s)
@@ -154,6 +163,10 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
     record = {"run_id": str(uuid4()), "started_utc": _now(), "software_version": __version__,
               "mode": plan.mode, "mock": plan.mock, "status": "RUNNING", "plan": asdict(plan),
               "environment": evidence or {}, "levels": [], "confirmed_threshold_dbm": None}
+    if plan.mode != "quick":
+        record["formal_sample_policy"] = {"maximum_valid": SAMPLES, "required_pass": PASS_COUNT,
+                                          "failure_limit": SAMPLES - PASS_COUNT + 1,
+                                          "early_decision": True}
     config = plan.evaluation_config()
     _persist(path, record)
     gss_touched = phone_touched = False
@@ -205,7 +218,7 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 raise
             consecutive = 0
             while ((level["valid"] if plan.quick_sweep else len(level["attempts"])) < plan.quick_count
-                   if plan.mode == "quick" else level["valid"] < SAMPLES):
+                   if plan.mode == "quick" else formal_decision(level) is None and level["valid"] < SAMPLES):
                 stop.check()
                 started = monotonic()
                 number = len(level["attempts"]) + 1
@@ -257,9 +270,16 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 power, quick_step = candidate, next_step
                 continue
             if plan.mode != "quick":
-                level["verdict"] = "PASS" if level["passed"] >= PASS_COUNT else "FAIL"
+                level["verdict"] = formal_decision(level)
+                level["completion_reason"] = ("PASS_TARGET_REACHED" if level["verdict"] == "PASS"
+                                              else "FAIL_LIMIT_REACHED")
+                level["skipped_valid"] = SAMPLES - level["valid"]
                 completed[power] = level["verdict"]
             _persist(path, record)
+            if plan.mode != "quick":
+                notify("FORMAL_LEVEL", {key: level[key] for key in
+                       ("power_dbm", "verdict", "valid", "passed", "failed", "invalid",
+                        "completion_reason", "skipped_valid")})
             if plan.mode != "search":
                 record["reason"] = "QUICK_COMPLETE" if plan.mode == "quick" else "FIXED_COMPLETE"
                 break

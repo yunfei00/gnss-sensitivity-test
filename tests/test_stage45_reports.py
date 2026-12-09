@@ -19,7 +19,10 @@ def test_report_keeps_raw_results_and_separates_quick_runs(tmp_path):
         assert archived["levels"][0]["attempts"][0]["raw"]["source"] == "GPS_PROVIDER"
         with csv_file.open(encoding="utf-8-sig") as fd:
             rows = list(csv.DictReader(fd))
-        assert len(rows) == (1 if mode == "quick" else 20)
+        assert len(rows) == (1 if mode == "quick" else 19)
+        if mode == "fixed":
+            assert "最多20个有效样本" in report
+            assert "免测次数" in report and "达到19次PASS" in report
 
 
 def test_report_labels_command_only_power_as_nominal(tmp_path):
