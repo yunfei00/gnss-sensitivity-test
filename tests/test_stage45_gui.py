@@ -352,10 +352,12 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         page.quick_sweep.setChecked(True)
         quick = next(b for b in page.quick_actions if b.text() == "开始快速测试")
         assert page.confirmed.isVisible()
-        assert page.fields["target"].parentWidget() is not page.fields["quick_min"].parentWidget()
+        assert "quick_min" not in page.fields
         quick.click()
         wait_for(app, lambda: page.attempts.rowCount() == 1)
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        assert page.worker.plan.quick_minimum_dbm == -140
+        assert page.worker.plan.quick_maximum_dbm == -110
         release.set()
         wait_for(app, lambda: page.worker is None)
         assert quick.isEnabled() and not page.quick_stop.isEnabled()
@@ -417,3 +419,24 @@ def test_trial_timer_resets_and_freezes(tmp_path, monkeypatch, app):
     finally:
         window.close()
         wait_for(app, lambda: not window.adb_monitor.isRunning())
+
+
+def test_quick_plan_uses_calibration_not_legacy_manual_floor():
+    from desktop.stage45_gui import build_plan
+    values = {"target": "-145", "start": "-120", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test", "quick_sweep": True,
+              "low": "-180", "high": "-100", "step": "5", "count": "1",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8",
+              "quick_min": "-160", "quick_floor": "-160", "quick_ceiling": "-110"}
+    result = build_plan("quick", values)
+    assert result.power_dbm == -145
+    assert result.quick_minimum_dbm == -180
+    assert result.quick_maximum_dbm == -100
+    mock = build_plan("quick", values, mock=True)
+    assert mock.quick_minimum_dbm == -200
+    assert mock.quick_maximum_dbm == -110
+    values["target"] = "-181"
+    import pytest
+    with pytest.raises(ValueError):
+        build_plan("quick", values)

@@ -206,3 +206,34 @@ def test_quick_sweep_stop_prevents_next_level(tmp_path):
     assert len(result["levels"]) == phone.calls == 1
     assert result["quick_candidate_dbm"] == -120
     assert gss.stopped and phone.stopped
+
+
+def test_quick_search_continues_beyond_old_manual_floor(tmp_path):
+    gss = Gss()
+    phone = Phone(gss=gss, passing_through=-162.3)
+    result = run_task(plan(mode="quick", power_dbm=-145, quick_sweep=True,
+                           quick_step_db=5, quick_minimum_dbm=-180,
+                           quick_maximum_dbm=-100, maximum_levels=200),
+                      gss, phone, tmp_path)
+    powers = [level["power_dbm"] for level in result["levels"]]
+    assert -160 in powers and -165 in powers
+    assert result["quick_boundary_found"] is True
+    assert result["quick_candidate_dbm"] == -162
+    assert result["quick_failed_dbm"] == -162.5
+    assert all(-180 <= power <= -100 for power in powers)
+    assert result["confirmed_threshold_dbm"] is None
+
+
+def test_quick_all_pass_respects_actual_calibration_limit(tmp_path):
+    gss = Gss()
+    phone = Phone(gss=gss, passing_through=-190)
+    result = run_task(plan(mode="quick", power_dbm=-145, quick_sweep=True,
+                           quick_step_db=5, quick_minimum_dbm=-162.5,
+                           quick_maximum_dbm=-100, maximum_levels=200),
+                      gss, phone, tmp_path)
+    powers = [level["power_dbm"] for level in result["levels"]]
+    assert powers == [-145, -150, -155, -160, -162.5]
+    assert result["reason"] == "MIN_POWER_REACHED"
+    assert result["quick_boundary_found"] is False
+    assert result["quick_candidate_dbm"] == -162.5
+    assert result["confirmed_threshold_dbm"] is None

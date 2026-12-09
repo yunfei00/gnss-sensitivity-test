@@ -38,8 +38,7 @@ MANUAL_ENV = {
 }
 ENV = {**CONNECTION, "ephemeris_path": ("星历文件（固定路径）", ""), **MANUAL_ENV,
        "port": ("TCP 端口", "15650")}
-QUICK = {"target": ("起始/目标功率 (dBm)", "-120"),
-         "quick_min": ("下探下限 (dBm，留空自动)", "")}
+QUICK = {"target": ("起始/目标功率 (dBm)", "-120")}
 START = {"start": ("起始功率 (dBm)", "-120")}
 SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
           "levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
@@ -57,6 +56,12 @@ ADV = {
 
 
 def build_plan(mode, v, mock=False):
+    quick_sweep = mode == "quick" and bool(v.get("quick_sweep"))
+    # Real quick search uses the verified calibration envelope, not a manual floor.
+    quick_floor, quick_ceiling = -140.0, -110.0
+    if quick_sweep:
+        quick_floor = -200.0 if mock else float(v["low"])
+        quick_ceiling = max(-110.0, float(v["target"])) if mock else float(v["high"])
     return TestPlan(float(v["target" if mode == "quick" else "start"]),
                     float(v["lat"] or ("0" if mock else "")), float(v["lon"] or ("0" if mock else "")),
                     v["scenario"] or ("Mock static" if mock else ""),
@@ -65,10 +70,10 @@ def build_plan(mode, v, mock=False):
                     maximum_dbm=float(v["max"]) if mode == "search" else -110,
                     search_precision_db=float(v.get("search_precision", "0.5")) if mode == "search" else 0.5,
                     maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
-                    quick_sweep=bool(mode == "quick" and v.get("quick_sweep")),
+                    quick_sweep=quick_sweep,
                     quick_step_db=float(v.get("step", 1)),
-                    quick_minimum_dbm=float(v.get("quick_floor", -140)),
-                    quick_maximum_dbm=float(v.get("quick_ceiling", -110)),
+                    quick_minimum_dbm=quick_floor,
+                    quick_maximum_dbm=quick_ceiling,
                     quick_count=int(v["count"]), observation_s=float(v["observation"]),
                     settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
                     consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
@@ -385,7 +390,8 @@ class Stage45Page(QWidget):
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
         fields_row = QHBoxLayout()
         fields_row.setSpacing(12)
-        self.inline_fields(fields_row, QUICK, ("功率 (dBm)", "下限 (dBm)"))
+        self.inline_fields(fields_row, QUICK, ("起始功率 (dBm)",))
+        self.fields["target"].setToolTip("自动搜索不另设上下限，使用高级参数中的已校准功率范围。")
         self.field_group(fields_row, "步长", self.step)
         self.field_group(fields_row, "次数", self.count)
         fields_row.addWidget(self.quick_sweep)
@@ -849,13 +855,10 @@ class Stage45Page(QWidget):
                     except (ValueError, DeviceError) as exc:
                         raise DeviceError("高级参数：功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
-                if action == "quick" and v["quick_sweep"]:
-                    v["quick_floor"] = float(v["quick_min"]) if v["quick_min"] else (-140.0 if mock else float(v["low"]))
-                    v["quick_ceiling"] = max(-110.0, float(v["target"])) if mock else float(v["high"])
-                    if not mock:
-                        calibration.to_reference_db(v["quick_floor"])
-                        calibration.to_reference_db(v["quick_ceiling"])
                 plan = build_plan(action, v, mock)
+                if plan.quick_sweep and not mock:
+                    calibration.to_reference_db(plan.quick_minimum_dbm)
+                    calibration.to_reference_db(plan.quick_maximum_dbm)
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
@@ -1166,6 +1169,13 @@ class Stage45Page(QWidget):
                     ("快速临界区间已找到" if found else "快速临界区间未确认")
                     + f" · 通过档 {quantity(self.quick_candidate, 'dBm')} · 失败档 {quantity(failed, 'dBm')}"
                     + (f" · 区间 {width:g} dB" if width is not None else "") + "（非正式验收）")
+                if not found and result.get("reason") in ("MIN_POWER_REACHED", "QUICK_NO_PASS"):
+                    bounds = self.worker.plan
+                    text = (f"已到达{'下限' if result['reason'] == 'MIN_POWER_REACHED' else '上限'}"
+                            f"（允许范围 {bounds.quick_minimum_dbm:g}～{bounds.quick_maximum_dbm:g} dBm），"
+                            "未形成通过/失败两侧边界；未确认灵敏度临界点。")
+                    self.quick_candidate_label.setText(self.quick_candidate_label.text() + " · " + text)
+                    self.add_log("INFO", text)
                 if found and self.quick_candidate is not None:
                     self.transfer()
             elif (self.worker.action == "quick" and state == "FINISHED" and self.worker.plan
