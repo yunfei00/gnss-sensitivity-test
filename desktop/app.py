@@ -399,11 +399,7 @@ class MainWindow(QMainWindow):
         else:
             path = selection[0] / "task.json"
             if self.history_cn0.path != path:
-                mode = self.history_mode.currentData()
-                paths = [directory / "task.json" for directory, task in self.history_tasks
-                         if mode is None or task.get("mode") == mode]
-                day = self.history_date.currentData() or beijing_time(selection[1].get("started_utc"))[:10]
-                self.history_cn0.load(path, paths=paths, preferred_day=day)
+                self.history_cn0.load(path)
 
     def select_history(self, *_):
         selection = self.selected()

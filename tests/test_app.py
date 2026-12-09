@@ -160,15 +160,20 @@ def test_history_cn0_tab_uses_selected_record(console, tmp_path):
     window.report_tabs.setCurrentWidget(window.history_cn0)
     assert window.report_tabs.tabText(2) == "C/N₀ 趋势"
     assert len(window.entries) == 2
-    assert window.history_cn0.scope.currentData() == "day"
-    assert window.history_cn0.window[1] - window.history_cn0.window[0] == 86400
-    assert window.history_cn0.power.count() == 2
     for index in range(2):
         window.history.selectRow(index)
         directory, task = window.selected()
         assert window.history_cn0.path == directory / "task.json"
         assert window.history_cn0.power.currentData() == task["levels"][0]["power_dbm"]
-        assert window.history_cn0.data[0][0][0][1] == {(1, 3): 19}
+        assert len(window.history_cn0.data[0]) == 1
+        assert window.history_cn0.data[0][0]["values"] == {(1, 3): 19}
+        assert window.history_cn0.satellite.currentText() == "G03"
+        assert not hasattr(window.history_cn0, "scope")
+        assert not hasattr(window.history_cn0, "mode")
+        # Exercise Qt painting, including the real time-axis labels.
+        window.history_cn0.plot.resize(640, 350)
+        window.history_cn0.plot.grab()
+        assert len(window.history_cn0.plot.columns) == 1
     window.history_cn0.clear()
     assert window.history_cn0.path is None
     assert not window.history_cn0.plot.keys
