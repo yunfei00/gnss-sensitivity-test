@@ -117,7 +117,7 @@ class MainActivity : Activity() {
             addView(pages)
         }
         content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        monitorControls = buildControls()
+        monitorControls = buildControls().apply { tag = "monitor_controls" }
         content.addView(monitorControls)
         setContentView(content)
         openPage(savedInstanceState?.getBoolean("diagnostics") ?: false)
