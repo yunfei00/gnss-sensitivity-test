@@ -88,6 +88,8 @@ def load_history(path):
             snapshot = frame_values(raw.get("cn0_satellites"))
             has_snapshot = isinstance(raw.get("cn0_satellites"), list)
             events = []
+            sample_time = end
+            sample_time_source = "attempt_end"
             if len(candidates) == 1:
                 key = next(iter(candidates))
                 available = sorted(frames.get(key, ()), key=lambda f: f[0])
@@ -95,36 +97,105 @@ def load_history(path):
                 # If a saved snapshot has an anchor, require the same archived frame.
                 if anchor is None or any(m == anchor and v == snapshot for m, _, v in available):
                     events = [(t, v) for m, t, v in available if m >= t0]
+                    matched = [(t, v) for m, t, v in available
+                               if m >= t0 and m == anchor and v == snapshot]
+                    if len(matched) == 1:
+                        sample_time = matched[0][0]
+                        sample_time_source = "satellite_event"
             trials.append({"number": row.get("number"), "end": end,
+                           "sample_time": sample_time, "sample_time_source": sample_time_source,
                            "status": str(row.get("status", "UNKNOWN")),
                            "reason": str(row.get("reason", "")),
                            "snapshot": snapshot, "has_snapshot": has_snapshot,
                            "events": events})
     for trials in levels.values():
-        trials.sort(key=lambda x: (x["end"] is None, x["end"] or 0))
+        trials.sort(key=lambda x: (x["sample_time"] is None, x["sample_time"] or 0))
     return {"levels": levels, "mock": task.get("mock") is True,
+            "run_id": task.get("run_id"),
             "version": str(task.get("software_version", "未知")), "note": note}
 
 
-def plot_data(trials, full=False):
-    """Each segment is one run of observations; absent satellites are gaps."""
-    segments = []
-    markers = []
-    if not full:
-        segments.append([])
+def beijing_day(t):
+    return datetime.fromtimestamp(t, BEIJING).date().isoformat() if t is not None else None
+
+
+def day_window(day):
+    start = datetime.fromisoformat(day).replace(tzinfo=BEIJING)
+    return start.timestamp(), (start + timedelta(days=1)).timestamp()
+
+
+def in_window(t, window):
+    return t is not None and (window is None or window[0] <= t < window[1])
+
+
+def history_days(history):
+    return sorted({beijing_day(t) for trials in history["levels"].values() for trial in trials
+                   for t in (trial["end"], trial["sample_time"], *(x[0] for x in trial["events"]))
+                   if t is not None}, reverse=True)
+
+
+def load_history_group(paths, *, mock):
+    """Merge saved tasks by exact nominal power, not by trial number or C/N0 rank."""
+    levels = defaultdict(list)
+    notes, versions, seen_paths, seen_runs = [], set(), set(), set()
+    count = 0
+    for path in paths:
+        path = Path(path).resolve()
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        try:
+            item = load_history(path)
+        except (ValueError, OSError, TypeError, OverflowError) as exc:
+            notes.append(f"{path.name}: {exc}")
+            continue
+        if item["mock"] != mock:
+            continue
+        run = item.get("run_id")
+        if isinstance(run, str) and run:
+            if run in seen_runs:
+                continue
+            seen_runs.add(run)
+        count += 1
+        versions.add(item["version"])
+        if item["note"]:
+            notes.append(item["note"])
+        for power, trials in item["levels"].items():
+            levels[power].extend(trials)
+    for trials in levels.values():
+        trials.sort(key=lambda t: (t["sample_time"] is None, t["sample_time"] or 0))
+    return {"levels": dict(levels), "mock": mock, "version": " / ".join(sorted(versions)),
+            "count": count, "note": f"{len(notes)} 份记录缺少原始事件或读取异常" if notes else ""}
+
+
+def trials_in_window(trials, window):
+    if window is None:
+        return trials
+    return [t for t in trials if in_window(t["end"], window)
+            or in_window(t["sample_time"], window)
+            or any(in_window(ts, window) for ts, _ in t["events"])]
+
+
+def plot_data(trials, full=False, window=None):
+    """Absolute Beijing-time axis; a snapshot has one actual value per satellite per attempt."""
+    segments, markers = [], []
+    snapshots = []
     for trial in trials:
         end = trial["end"]
-        if end is not None:
+        sample = trial.get("sample_time", end)
+        if in_window(end, window):
             markers.append((end, trial["status"], trial["reason"], trial["number"]))
         if full and trial["events"]:
-            segments.append(sorted(trial["events"], key=lambda f: f[0]))
+            part = sorted((t, v) for t, v in trial["events"] if in_window(t, window))
+            if part:
+                segments.append(part)
         elif full:
-            if end is not None and trial["has_snapshot"]:
-                segments.append([(end, trial["snapshot"])])
-        elif end is not None:
-            segments[0].append((end, trial["snapshot"]))
-        else:
-            # Unknown timestamp must not connect two measured observations.
-            segments.append([])
+            if in_window(sample, window) and trial["has_snapshot"]:
+                segments.append([(sample, trial["snapshot"])])
+        elif in_window(sample, window):
+            snapshots.append((sample, trial["snapshot"]))
+    if not full:
+        segments = [sorted(snapshots, key=lambda f: f[0])]
+    markers.sort(key=lambda m: m[0])
     satellites = sorted({key for segment in segments for _, values in segment for key in values})
     return segments, markers, satellites

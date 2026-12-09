@@ -160,6 +160,9 @@ def test_history_cn0_tab_uses_selected_record(console, tmp_path):
     window.report_tabs.setCurrentWidget(window.history_cn0)
     assert window.report_tabs.tabText(2) == "C/N₀ 趋势"
     assert len(window.entries) == 2
+    assert window.history_cn0.scope.currentData() == "day"
+    assert window.history_cn0.window[1] - window.history_cn0.window[0] == 86400
+    assert window.history_cn0.power.count() == 2
     for index in range(2):
         window.history.selectRow(index)
         directory, task = window.selected()
