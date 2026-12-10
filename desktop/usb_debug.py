@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QP
 
 from .adb import run_adb
 from .core import LinkError
-from .protocol import envelope, validate
+from .protocol import EVENTS, envelope, validate
 from .transports import AdbTransport
 
 
@@ -25,6 +25,23 @@ def exchange(transport, run, kind, seq, attempt=None, payload=None):
     if response["type"] != "DEVICE_STATUS":
         raise LinkError(str(data.get("reason", "响应类型错误")))
     return data
+
+
+def validate_debug_events(events, run, attempt, cursor):
+    """Allow run-level power/status events, but never foreign trial telemetry."""
+    if not isinstance(events, list):
+        raise LinkError("事件列表无效")
+    previous = cursor
+    for event in events:
+        validate(event)
+        kind, event_attempt, seq = event["type"], event["attempt_id"], event["seq"]
+        run_scope = event_attempt is None and kind in {"DEVICE_STATUS", "HEARTBEAT", "ERROR"}
+        if (event["run_id"] != run or kind not in EVENTS
+                or not (event_attempt == attempt or run_scope) or seq <= previous):
+            raise LinkError(f"事件身份或序列错误：type={kind}, seq={seq}, "
+                            f"cursor={previous}, run_id={event['run_id']}, attempt_id={event_attempt}")
+        previous = seq
+    return previous
 
 
 def probe_root(adb, serial):
@@ -56,6 +73,10 @@ class DebugWorker(QThread):
         run, attempt = str(uuid4()), str(uuid4())
         seq = 0
         owned = False
+        cleanup_needed = False
+        outcome = None
+        instance = None
+        cursor = 0
 
         def command(kind, attempt=None, payload=None):
             nonlocal seq
@@ -63,37 +84,82 @@ class DebugWorker(QThread):
             self.usb.check()
             return exchange(transport, run, kind, seq, attempt, payload)
 
+        def fetch(out, *, limit=30):
+            nonlocal cursor
+            finished = None
+            for _ in range(limit):
+                events = command("FETCH_EVENTS", payload={"last_ack_seq": cursor}).get("events")
+                next_cursor = validate_debug_events(events, run, attempt, cursor)
+                if not events:
+                    return finished
+                for event in events:
+                    # Persist original event unchanged, including run-level power evidence.
+                    line = json.dumps(event, ensure_ascii=False)
+                    out.write(line + "\n")
+                    self.log.emit(line)
+                    if event["attempt_id"] == attempt:
+                        display = {**event, "payload": event["payload"].copy()}
+                        if self.reference is None:
+                            display["payload"].pop("horizontal_error_m", None)
+                        self.telemetry.emit(display)
+                        if event["type"] == "ATTEMPT_RESULT":
+                            if finished is not None:
+                                raise LinkError("收到重复最终结果")
+                            finished = event["payload"]
+                out.flush()
+                command("ACK", payload={"seq": next_cursor})
+                cursor = next_cursor
+                if finished is not None or self.stop.is_set():
+                    return finished
+            raise LinkError("事件补传批次超限")
+
         try:
             self.usb.check()
             if self.action == "launch":
                 self.log.emit(run_adb(self.adb, "shell", "am", "start", "-n",
                     "org.gnss.sensitivity/.MainActivity", serial=self.usb.device.serial))
+                self.phase.emit("已发送打开 APP 请求")
                 return
             if self.action == "root":
                 result, evidence = probe_root(self.adb, self.usb.device.serial)
                 self.status.emit({"shell_root": result})
                 self.log.emit(evidence)
+                self.phase.emit("ADB Root 检查结束")
                 return
             self.phase.emit("正在连接采集服务")
             transport.connect()
             status = command("HELLO")
             self.status.emit(status)
+            instance = status.get("instance_id")
             self.phase.emit("通信正常")
             self.log.emit("HELLO: " + json.dumps(status, ensure_ascii=False))
             if self.action == "status":
                 ping = command("PING")
                 self.status.emit(ping)
                 self.log.emit("PING: " + json.dumps(ping, ensure_ascii=False))
+                if not instance or ping.get("instance_id") != instance:
+                    raise LinkError("HELLO/PING 服务实例不一致")
+                self.phase.emit("通信检查通过 · 定位" + ("就绪" if ping.get("ready") is True else "未就绪"))
+                self.log.emit("HELLO/PING 已验证，连接状态为本次检查快照；检查结束后释放临时连接。")
                 return
-            if status.get("ready") is not True or status.get("active_attempt") is not None:
-                raise LinkError("手机定位未就绪或已有试验")
+            if (not instance or status.get("ready") is not True or status.get("active_attempt") is not None
+                    or status.get("active_run") is not None or status.get("prepared_attempt") is not None
+                    or status.get("manual_active") is True):
+                raise LinkError("手机未就绪或已有任务：" + json.dumps({
+                    key: status.get(key) for key in ("ready", "location_fault", "active_run",
+                        "active_attempt", "prepared_attempt", "manual_active", "last_error", "instance_id")
+                }, ensure_ascii=False))
             if self.stop.is_set():
                 return
             self.root.mkdir(parents=True, exist_ok=True)
             path = self.root / ("usb-debug-" + run + ".jsonl")
             with path.open("x", encoding="utf-8") as out:
-                command("CONFIGURE_RUN")
+                cleanup_needed = True
+                config = command("CONFIGURE_RUN", payload={"screen_off_monitor": True} if status.get("screen_off_monitor") is True else {})
                 owned = True
+                if config.get("instance_id") != instance or config.get("active_run") != run:
+                    raise LinkError("调试任务配置后会话不一致")
+                self.status.emit(config)
                 command("PREPARE_ATTEMPT", attempt, {"startup_mode": "HOT",
                     "preparation_evidence": "USB diagnostic only; startup state not verified"})
                 if self.stop.is_set():
@@ -101,51 +167,49 @@ class DebugWorker(QThread):
                 command("START_ATTEMPT", attempt, {"reference": self.reference,
                     "observation_s": 60, "satellite_tolerance_ms": 1500})
                 self.phase.emit("正在定位采集")
-                cursor = 0
                 deadline = monotonic() + 70
                 while not self.stop.is_set() and monotonic() < deadline:
-                    events = command("FETCH_EVENTS", payload={"last_ack_seq": cursor}).get("events")
-                    if not isinstance(events, list):
-                        raise LinkError("事件列表无效")
-                    finished = False
-                    for event in events:
-                        validate(event)
-                        if event["run_id"] != run or event["attempt_id"] != attempt or event["seq"] <= cursor:
-                            raise LinkError("事件身份或序列错误")
-                        cursor = event["seq"]
-                        if self.reference is None:
-                            event["payload"].pop("horizontal_error_m", None)
-                        line = json.dumps(event, ensure_ascii=False)
-                        out.write(line + "\n")
-                        self.telemetry.emit(event)
-                        self.log.emit(line)
-                        finished |= event["type"] == "ATTEMPT_RESULT"
-                    if events:
-                        out.flush()
-                        command("ACK", payload={"seq": cursor})
-                    if finished:
-                        self.phase.emit("本轮采集结束，正在清理")
-                        self.log.emit("采集结束（仅通信诊断，不判定灵敏度）")
+                    finished = fetch(out)
+                    if finished is not None:
+                        state = finished.get("status")
+                        outcome = {"OBSERVED": "定位成功", "FAIL": "定位失败",
+                                   "INVALID": "采集无效"}.get(state, "未知结果")
+                        self.phase.emit(outcome + " · 正在清理")
+                        self.log.emit("采集结束：" + outcome + " · " + str(finished.get("reason") or "无原因"))
                         break
                     self.stop.wait(0.25)
                 else:
-                    self.phase.emit("用户停止或诊断超时")
-                    self.log.emit("用户停止或诊断超时")
+                    outcome = "用户停止" if self.stop.is_set() else "诊断超时（未收到最终结果）"
+                    self.phase.emit(outcome)
+                    self.log.emit(outcome)
             self.log.emit("本地日志: " + str(path))
         except Exception as exc:
-            self.phase.emit("操作失败")
+            outcome = "操作失败"
+            self.phase.emit(outcome)
             self.log.emit("错误: " + str(exc))
         finally:
-            if owned:
+            if cleanup_needed:
                 try:
                     command("STOP_RUN")
-                    if command("GET_STATUS").get("active_attempt") is not None:
-                        raise LinkError("采集仍活动")
-                    self.log.emit("已确认采集停止，手机服务保留")
+                    final = command("GET_STATUS")
+                    if (final.get("instance_id") != instance or final.get("active_attempt") is not None
+                            or final.get("active_run") is not None or final.get("prepared_attempt") is not None
+                            or final.get("wake_lock_held") is True):
+                        raise LinkError("任务或采集仍活动，或服务实例变化")
+                    self.status.emit(final)
+                    # Include STOP_RUN audit and any cancelled attempt result after the original file closes.
+                    if owned:
+                        with path.open("a", encoding="utf-8") as out:
+                            fetch(out)
+                    self.phase.emit((outcome or "用户停止") + " · 已确认停止")
+                    self.log.emit("已确认本轮任务和采集停止，手机 USB 服务保留")
                 except Exception as exc:
-                    self.phase.emit("停止未确认，请检查手机")
-                    self.log.emit("停止未确认，请检查手机: " + str(exc))
-            transport.disconnect()
+                    self.phase.emit((outcome or "操作结束") + " · 停止/归档未确认")
+                    self.log.emit("停止/归档未确认，请检查手机: " + str(exc))
+            try:
+                transport.disconnect()
+            except Exception as exc:
+                self.log.emit("临时连接释放异常: " + str(exc))
 
 
 class UsbDebugPage(QWidget):
@@ -168,7 +232,7 @@ class UsbDebugPage(QWidget):
         row = QHBoxLayout()
         self.actions = []
         for title, action in (("打开 APP", "launch"), ("Root 检测", "root"),
-                              ("连接 / 状态", "status"), ("启动定位采集", "collect")):
+                              ("检查连接状态", "status"), ("启动定位采集", "collect")):
             button = QPushButton(title)
             button.clicked.connect(lambda checked=False, a=action: self.begin(a))
             row.addWidget(button)
@@ -221,7 +285,7 @@ class UsbDebugPage(QWidget):
     def show_event(self, event):
         data = event["payload"]
         kind = event["type"]
-        if kind == "LOCATION_UPDATE" and data.get("mock_location"):
+        if kind == "LOCATION_UPDATE" and (data.get("mock_location") or data.get("fresh") is False):
             return
         for key in ("latitude", "longitude", "ttff_s", "used_in_fix", "horizontal_error_m"):
             if key in data:
@@ -256,7 +320,7 @@ class UsbDebugPage(QWidget):
             self.satellites.setRowCount(0)
         for button in self.actions:
             button.setEnabled(not busy and self.worker is None and self.window.serial.currentData() is not None)
-        self.stop_button.setEnabled(self.worker is not None)
+        self.stop_button.setEnabled(self.worker is not None and getattr(self.worker, "action", None) == "collect")
 
     def begin(self, action):
         if self.worker is not None or self.window.worker is not None:
@@ -284,6 +348,8 @@ class UsbDebugPage(QWidget):
         except LinkError as exc:
             self.output.appendPlainText(str(exc))
             return
+        self.set_value("phase", {"status": "正在检查连接", "collect": "正在启动定位采集",
+                                 "root": "正在检查 ADB Root", "launch": "正在打开 APP"}[action])
         if action == "collect":
             for field in ("ttff_s", "used_in_fix", "latitude", "longitude", "satellite_count", "horizontal_error_m", "result"):
                 self.set_value(field, None)
@@ -308,7 +374,5 @@ class UsbDebugPage(QWidget):
         self.window.update_usb(snapshot)
         self.window.set_busy(self.window.worker is not None)
         self.refresh(self.window.worker is not None)
-        if self.window.serial.currentData() is not None:
-            self.output.appendPlainText("本轮操作已释放，可再次点击启动定位采集（无需重启手机服务）")
         if self.window.closing:
             self.window.close()

@@ -64,3 +64,69 @@ def test_debug_page_releases_and_reenables_actions(tmp_path):
         assert page.worker is None
         assert page.actions[-1].isEnabled()
         assert not page.stop_button.isEnabled()
+
+
+def test_run_scope_events_allowed_and_foreign_events_rejected():
+    from desktop.usb_debug import validate_debug_events
+    events = [
+        envelope("DEVICE_STATUS", "run", payload={"power_event": "RUN_START"}, seq=21),
+        envelope("DEVICE_STATUS", "run", "trial", {"power_event": "ATTEMPT_START"}, seq=23),
+        envelope("SATELLITE_STATUS", "run", "trial", {"satellites": []}, seq=24),
+        envelope("ATTEMPT_RESULT", "run", "trial", {"status": "OBSERVED"}, seq=28),
+        envelope("DEVICE_STATUS", "run", payload={"power_event": "RUN_END"}, seq=31),
+    ]
+    assert validate_debug_events(events, "run", "trial", 20) == 31
+    for event in [envelope("SATELLITE_STATUS", "run", "other", seq=32),
+                  envelope("DEVICE_STATUS", "other", seq=32),
+                  envelope("DEVICE_STATUS", "run", seq=31),
+                  envelope("PING", "run", seq=32)]:
+        with pytest.raises(LinkError, match="身份或序列"):
+            validate_debug_events([event], "run", "trial", 31)
+
+
+def test_worker_full_debug_collect_with_real_run_level_events(tmp_path, monkeypatch):
+    from desktop.usb_debug import DebugWorker
+    from types import SimpleNamespace
+    import json
+    calls = []
+    class Wire:
+        def __init__(self, *args):
+            self.run = self.attempt = None
+            self.events = []
+            self.active = None
+        def connect(self): pass
+        def disconnect(self): calls.append("disconnect")
+        def send_command(self, request): self.request = request
+        def receive_event(self):
+            q = self.request
+            kind, run, attempt = q["type"], q["run_id"], q["attempt_id"]
+            calls.append(kind)
+            if kind == "CONFIGURE_RUN":
+                self.run = run
+                self.events.append(envelope("DEVICE_STATUS", run, payload={"power_event": "RUN_START"}, seq=11))
+            if kind == "START_ATTEMPT":
+                self.attempt = attempt
+                self.events.extend([
+                    envelope("SATELLITE_STATUS", run, attempt, {"satellites": [{"cn0_db_hz": 22}]}, seq=12),
+                    envelope("ATTEMPT_RESULT", run, attempt, {"status": "OBSERVED", "ttff_s": 2.5}, seq=13)])
+            if kind == "STOP_RUN":
+                self.run = None
+                self.events.append(envelope("DEVICE_STATUS", run, payload={"power_event": "RUN_END"}, seq=14))
+            data = {"response_to": q["message_id"], "ready": True, "instance_id": "phone",
+                    "active_run": self.run, "active_attempt": None, "wake_lock_held": self.run is not None}
+            if kind == "FETCH_EVENTS":
+                data["events"] = [e for e in self.events if e["seq"] > q["payload"]["last_ack_seq"]]
+            return envelope("DEVICE_STATUS", run, attempt, data)
+    monkeypatch.setattr("desktop.usb_debug.AdbTransport", Wire)
+    worker = DebugWorker(SimpleNamespace(check=lambda: None), "adb", "collect", tmp_path)
+    phases, logs, telemetry = [], [], []
+    worker.phase.connect(phases.append)
+    worker.log.connect(logs.append)
+    worker.telemetry.connect(telemetry.append)
+    worker.run()
+    assert phases[-1] == "定位成功 · 已确认停止"
+    assert [e["type"] for e in telemetry] == ["SATELLITE_STATUS", "ATTEMPT_RESULT"]
+    events = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()]
+    assert [e["seq"] for e in events] == [11, 12, 13, 14]
+    assert calls.count("ACK") == 2 and calls[-1] == "disconnect"
+    assert not any("错误:" in line for line in logs)
