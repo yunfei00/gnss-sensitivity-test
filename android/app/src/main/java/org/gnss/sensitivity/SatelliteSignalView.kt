@@ -3,6 +3,9 @@ package org.gnss.sensitivity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RectF
+import android.os.SystemClock
+import android.os.PowerManager
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -19,7 +22,24 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     // Keep constellation names readable; reserve enough room for GLONASS + SVID.
     private val satelliteColumnWidth = 92
     private val summary = cell(12, muted)
-    private val empty = cell(13, muted)
+    private val emptyTitle = cell(16, ink).apply {
+        gravity = Gravity.CENTER
+        setTypeface(typeface, Typeface.BOLD)
+        tag = "satellite_empty_title"
+    }
+    private val emptySubtitle = cell(12, muted).apply { gravity = Gravity.CENTER }
+    private val readiness = cell(12, good).apply { gravity = Gravity.CENTER }
+    private val illustration = GnssIdleIllustration(context)
+    private val empty = LinearLayout(context).apply {
+        tag = "satellite_empty"
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(dp(8), dp(4), dp(8), dp(8))
+        addView(illustration, LayoutParams(-1, 0, 1f))
+        addView(emptyTitle, LayoutParams(-1, -2))
+        addView(emptySubtitle, LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        addView(readiness, LayoutParams(-1, -2).apply { topMargin = dp(7) })
+    }
     private val table = LinearLayout(context).apply { orientation = VERTICAL; tag = "satellite_rows" }
     private val tableScroll = ScrollView(context).apply {
         tag = "satellite_scroll"
@@ -34,14 +54,15 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     }
     private val rows = mutableListOf<SignalRow>()
     private var previous: List<DisplaySatellite>? = null
+    private var previousFrozen = false
+    private var stage = MonitorStage.IDLE
+    private var animationAllowed = false
 
     init {
         orientation = VERTICAL
         addView(summary, LayoutParams(-1, -2))
         addView(headings, LayoutParams(-1, -2))
-        empty.text = "等待卫星遥测"
-        empty.setPadding(0, dp(6), 0, dp(6))
-        addView(empty, LayoutParams(-1, -2))
+        addView(empty, LayoutParams(-1, 0, 1f))
         addView(tableScroll, LayoutParams(-1, 0, 1f))
         render(emptyList())
     }
@@ -67,20 +88,42 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         minimumHeight = dp(23)
     }
 
-    fun render(satellites: List<DisplaySatellite>) {
-        if (previous == satellites) return
-        previous = satellites.toList()
+    fun setAnimationAllowed(allowed: Boolean) {
+        animationAllowed = allowed
+        illustration.setScanning(allowed && stage == MonitorStage.SEARCHING && empty.visibility == View.VISIBLE)
+    }
+
+    fun render(
+        satellites: List<DisplaySatellite>,
+        state: MonitorStage = if (satellites.isEmpty()) MonitorStage.IDLE else MonitorStage.LIVE,
+        title: String = if (satellites.isEmpty()) "等待卫星遥测" else "等待有效卫星信号",
+        subtitle: String = "",
+        readyText: String = "",
+        frozen: Boolean = false
+    ) {
+        stage = state
         // Filter presentation only; keep the original receiver frames and used-in-fix evidence intact.
         val signals = satellites.filter { it.cn0.isFinite() && it.cn0 > 0.0 }.sortedByDescending { it.cn0 }
+        val showRows = signals.isNotEmpty()
+        summary.visibility = if (showRows || frozen || state == MonitorStage.SEARCHING) View.VISIBLE else View.GONE
+        headings.visibility = if (showRows) View.VISIBLE else View.GONE
+        emptyTitle.text = title
+        emptySubtitle.text = subtitle
+        emptySubtitle.visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE
+        readiness.text = readyText
+        readiness.visibility = if (readyText.isEmpty()) View.GONE else View.VISIBLE
+        empty.visibility = if (showRows) View.GONE else View.VISIBLE
+        tableScroll.visibility = if (showRows) View.VISIBLE else View.GONE
+        table.visibility = tableScroll.visibility
+        illustration.setStage(state)
+        setAnimationAllowed(animationAllowed)
+        if (previous == satellites && previousFrozen == frozen) return
+        previous = satellites.toList()
+        previousFrozen = frozen
         val unique = signals.groupBy { it.constellation to it.svid }.values
         val usedCount = satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size
         summary.text = "有信号 ${unique.size} 颗  ·  解算 ${usedCount} 颗" +
             "\n星历 ${unique.count { group -> group.any { it.ephemeris == true } }} 颗  ·  历书 ${unique.count { group -> group.any { it.almanac == true } }} 颗"
-        headings.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
-        empty.text = if (satellites.isEmpty()) "等待卫星遥测" else "等待有效卫星信号"
-        empty.visibility = if (signals.isEmpty()) View.VISIBLE else View.GONE
-        tableScroll.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
-        table.visibility = tableScroll.visibility
         // Reuse rows across 500 ms refreshes; no scroll jumps or rebuilding unchanged frames.
         while (rows.size < signals.size) {
             val row = SignalRow()
@@ -90,7 +133,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         while (rows.size > signals.size) {
             table.removeView(rows.removeAt(rows.lastIndex).view)
         }
-        signals.forEachIndexed { index, satellite -> rows[index].bind(satellite, index) }
+        signals.forEachIndexed { index, satellite -> rows[index].bind(satellite, index, frozen) }
     }
 
     private inner class SignalRow {
@@ -123,17 +166,23 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             view.addView(used)
         }
 
-        fun bind(s: DisplaySatellite, index: Int) {
+        fun bind(s: DisplaySatellite, index: Int, frozen: Boolean) {
             val id = satelliteId(s.constellation, s.svid)
             prn.text = id
             value.text = if (s.cn0.isFinite()) String.format(Locale.ROOT, "%.1f", s.cn0) else "—"
             bar.level = if (s.cn0.isFinite()) s.cn0.coerceIn(0.0, 50.0) else 0.0
-            bar.tint = if (s.used) good else 0xff397cb7.toInt()
+            prn.setTextColor(if (frozen) muted else ink)
+            value.setTextColor(if (frozen) muted else ink)
+            bar.tint = if (frozen) 0xff9aaabc.toInt() else if (s.used) good else 0xff397cb7.toInt()
             bar.invalidate()
             flag(ephemeris, s.ephemeris)
             flag(almanac, s.almanac)
             used.text = if (s.used) "是" else "否"
-            used.setTextColor(if (s.used) good else muted)
+            used.setTextColor(if (s.used && !frozen) good else muted)
+            if (frozen) {
+                ephemeris.setTextColor(muted)
+                almanac.setTextColor(muted)
+            }
             view.setBackgroundColor(if (index % 2 == 0) 0xfff2f6fb.toInt() else 0xffffffff.toInt())
             view.contentDescription = "$id，C/N₀ ${value.text} dB-Hz，星历 ${ephemeris.text}，历书 ${almanac.text}，参与解算 ${used.text}"
         }

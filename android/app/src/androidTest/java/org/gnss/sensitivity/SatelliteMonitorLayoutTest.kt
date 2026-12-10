@@ -75,6 +75,34 @@ class SatelliteMonitorLayoutTest {
         }
     }
 
+    @Test fun illustrationChangesWithStateAndNeverCreatesFakeRows() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val view = SatelliteSignalView(instrumentation.targetContext)
+            val empty = view.findViewWithTag<View>("satellite_empty")
+            val title = view.findViewWithTag<TextView>("satellite_empty_title")
+            val table = view.findViewWithTag<LinearLayout>("satellite_rows")
+            view.render(emptyList(), MonitorStage.IDLE, "等待开始采集", "GNSS 采集尚未启动")
+            assertEquals(View.VISIBLE, empty.visibility)
+            assertEquals("等待开始采集", title.text.toString())
+            assertEquals(0, table.childCount)
+            view.render(emptyList(), MonitorStage.SEARCHING, "正在搜索卫星信号", "尚未收到有效卫星信号")
+            assertEquals("正在搜索卫星信号", title.text.toString())
+            assertEquals(0, table.childCount)
+            val frame = listOf(DisplaySatellite(1, 7, 21.0, true, true, false))
+            view.render(frame, MonitorStage.LIVE)
+            assertEquals(View.GONE, empty.visibility)
+            assertEquals(1, table.childCount)
+            view.render(frame, MonitorStage.STOPPED, frozen = true)
+            assertEquals(1, table.childCount)
+            assertTrue(table.getChildAt(0).contentDescription.contains("21.0 dB-Hz"))
+            view.render(emptyList(), MonitorStage.SEARCHING, "正在搜索卫星信号")
+            assertEquals(0, table.childCount)
+            assertEquals(View.VISIBLE, empty.visibility)
+            view.setAnimationAllowed(false)
+        }
+    }
+
     @Test fun constellationNamesAreReadableAndKeepOriginalSvid() {
         assertEquals("GPS 3", satelliteId(1, 3))
         assertEquals("SBAS 120", satelliteId(2, 120))
@@ -102,7 +130,8 @@ class SatelliteMonitorLayoutTest {
             view.render(original)
             val table = view.findViewWithTag<LinearLayout>("satellite_rows")
             val summary = view.getChildAt(0) as TextView
-            val empty = view.getChildAt(2) as TextView
+            val empty = view.findViewWithTag<View>("satellite_empty")
+            val emptyTitle = view.findViewWithTag<TextView>("satellite_empty_title")
             assertEquals(2, table.childCount)
             assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 7，"))
             assertTrue(table.getChildAt(1).contentDescription.startsWith("GPS 3，"))
@@ -115,14 +144,14 @@ class SatelliteMonitorLayoutTest {
             assertEquals(0, table.childCount)
             assertEquals(View.GONE, table.visibility)
             assertEquals(View.VISIBLE, empty.visibility)
-            assertEquals("等待有效卫星信号", empty.text.toString())
+            assertEquals("等待有效卫星信号", emptyTitle.text.toString())
             assertTrue(summary.text.contains("有信号 0 颗"))
             assertTrue(summary.text.contains("解算 1 颗"))
             view.render(listOf(zero.copy(cn0 = 0.2)))
             assertEquals(1, table.childCount)
             assertEquals(View.VISIBLE, table.visibility)
             view.render(emptyList())
-            assertEquals("等待卫星遥测", empty.text.toString())
+            assertEquals("等待卫星遥测", emptyTitle.text.toString())
         }
     }
 

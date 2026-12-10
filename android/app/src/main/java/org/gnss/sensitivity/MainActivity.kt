@@ -76,6 +76,8 @@ class MainActivity : Activity() {
     private var manualMode = true
     private var requestingService = false
     private var showDiagnostics = false
+    private var monitorVisible = false
+    private var presentation: MonitorPresentation? = null
 
     private val update = object : Runnable {
         override fun run() {
@@ -338,7 +340,12 @@ class MainActivity : Activity() {
             styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
         }
         if (diagnostics) diagnosticsScroll.scrollTo(0, 0)
-        if (diagnostics) { offlineStatsLoaded = false; offlineRetryAt = 0L; render() }
+        if (diagnostics) {
+            satellites.setAnimationAllowed(false)
+            offlineStatsLoaded = false
+            offlineRetryAt = 0L
+        }
+        render()
     }
 
     private fun render() {
@@ -356,33 +363,38 @@ class MainActivity : Activity() {
         if (snapshot.manualActive || snapshot.activeRun != null || (!manualMode && snapshot.listening)) requestingService = false
         if (snapshot.manualActive) manualMode = true
         if (snapshot.activeRun != null) manualMode = false
-        val display = if (manualMode && !snapshot.manualActive) CollectorDisplay(lastError = snapshot.lastError) else snapshot
-        val locked = display.manualActive || display.activeRun != null || requestingService
+        val locked = snapshot.manualActive || snapshot.activeRun != null || requestingService
         manualModeButton.isEnabled = !locked
         autoModeButton.isEnabled = !locked
         styleButton(manualModeButton, if (manualMode) accent else 0xffe3ebf5.toInt(), if (manualMode) Color.WHITE else ink)
         styleButton(autoModeButton, if (!manualMode) accent else 0xffe3ebf5.toInt(), if (!manualMode) Color.WHITE else ink)
         val fine = hasFineLocation()
         val gps = getSystemService(LocationManager::class.java)?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        val viewState = monitorPresentation(snapshot, manualMode, requestingService, fine, gps,
+            CollectorService.lastManualMonitor, CollectorService.lastAutomaticMonitor)
+        presentation = viewState
+        val display = viewState.display
         phase.show(when {
-            requestingService -> "正在启动采集服务"
-            manualMode -> if (display.manualActive) "独立采集中" else "独立采集未启动"
-            !display.listening -> if (snapshot.lastError?.startsWith("TCP:") == true) "USB 通信启动失败，可重试" else "USB 通信未启动"
-            else -> display.phase()
+            viewState.frozen -> viewState.title
+            snapshot.manualActive -> "独立采集中"
+            snapshot.activeAttempt != null -> "正在采集"
+            else -> viewState.title
         })
+        phase.setTextColor(if (viewState.stage == MonitorStage.ERROR) danger
+            else if (viewState.stage == MonitorStage.LIVE) 0xff12634c.toInt() else accent)
         val connectionText = when {
             !fine -> "请授予精确定位权限"
             !gps -> "请打开系统定位"
             manualMode -> ""
-            display.connected -> "USB ADB 已连接 · TCP 18765"
-            display.listening -> "等待 Windows 上位机连接 · TCP 18765"
-            else -> "打开系统定位后启动 USB 采集"
+            snapshot.connected -> "USB ADB 已连接 · TCP 18765"
+            snapshot.listening -> "USB 通信已启动 · TCP 18765"
+            else -> ""
         }
         connection.show(connectionText)
         connection.visibility = if (connectionText.isEmpty()) View.GONE else View.VISIBLE
         start.show(when {
             manualMode -> "开始采集"
-            display.listening -> "USB 通信已启动"
+            snapshot.listening -> "USB 通信已启动"
             requestingService -> "正在启动 USB"
             else -> "启动 USB 通信"
         })
@@ -393,7 +405,7 @@ class MainActivity : Activity() {
             else -> "停止 USB 通信"
         })
         start.isEnabled = !requestingService && !logOperation && !logAccess.isMaintaining() &&
-            (if (manualMode) !display.manualActive && display.activeRun == null else !display.listening)
+            (if (manualMode) !snapshot.manualActive && snapshot.activeRun == null else !snapshot.listening)
         stop.isEnabled = running && !requestingService &&
             (if (manualMode) snapshot.manualActive else taskActive || snapshot.listening)
         ttff.show(format(display.ttff, 3, " s"))
@@ -402,18 +414,27 @@ class MainActivity : Activity() {
         used.show(display.usedInFix?.toString() ?: "—")
         coordinates.visibility = if (manualMode) View.GONE else View.VISIBLE
         coordinates.show("首次  纬 ${format(display.latitude, 6, "°")}  经 ${format(display.longitude, 6, "°")}")
-        livePosition.show(if (manualMode && !display.manualActive) "等待开始独立采集" else if (display.liveLatitude == null || display.liveLongitude == null)
+        livePosition.show(if (manualMode && !snapshot.manualActive && !viewState.frozen) "等待开始独立采集" else if (display.liveLatitude == null || display.liveLongitude == null)
             "本轮尚无新定位" else
             "最新  纬 ${format(display.liveLatitude, 6, "°")}  经 ${format(display.liveLongitude, 6, "°")}")
         result.show(when {
-            manualMode -> if (display.manualActive) "持续采集 · TTFF 仅供调试参考" else "等待独立采集"
-            display.activeAttempt != null -> "正在等待本轮结果"
+            manualMode && viewState.frozen -> "最后一次独立采集 · 数据已停止更新"
+            manualMode -> if (snapshot.manualActive) "持续采集 · TTFF 仅供调试参考" else "等待独立采集"
+            snapshot.activeAttempt != null -> "正在等待本轮结果"
             display.result == "OBSERVED" -> "首次定位已采集 · 待上位机判定"
             display.reason == "TIMEOUT" -> "观察窗口内未定位"
             display.result == "INVALID" -> "本轮无效 · ${readableReason(display.reason)}"
             else -> "等待试验"
         })
-        satellites.render(display.satellites)
+        val readyText = if (fine && gps) "定位已开启 · 权限就绪" else ""
+        satellites.render(display.satellites, viewState.stage, viewState.title, viewState.subtitle,
+            if (viewState.stage == MonitorStage.IDLE) readyText else "", viewState.frozen)
+        satellites.setAnimationAllowed(monitorVisible && !showDiagnostics && isResumedForMonitor() &&
+            getSystemService(PowerManager::class.java)?.isInteractive == true)
+        val valueColor = if (viewState.frozen) muted else ink
+        ttff.setTextColor(valueColor)
+        error.setTextColor(valueColor)
+        used.setTextColor(valueColor)
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}")
         diagnosticPermission.show("精确定位  ${if (fine) "已授权" else "未授权"}")
         diagnosticPermission.setTextColor(if (fine) 0xff12634c.toInt() else danger)
@@ -453,10 +474,10 @@ class MainActivity : Activity() {
     }
 
     private fun showPositionDetails() {
-        val snapshot = CollectorService.uiSnapshot
-        val display = if (manualMode && !snapshot.manualActive) CollectorDisplay(lastError = snapshot.lastError) else snapshot
+        val display = presentation?.display ?: CollectorDisplay()
         val trial = display.activeAttempt ?: display.preparedAttempt ?: display.latestAttempt
         val body = buildString {
+            if (presentation?.frozen == true) append("历史快照 · 数据已停止更新\n\n")
             if (!manualMode) append("首次纬度：${format(display.latitude, 6, "°")}\n首次经度：${format(display.longitude, 6, "°")}\n")
             append("最新纬度：${format(display.liveLatitude, 6, "°")}\n最新经度：${format(display.liveLongitude, 6, "°")}\n")
             append("TTFF：${format(display.ttff, 3, " s")}\n")
@@ -476,8 +497,17 @@ class MainActivity : Activity() {
             .setPositiveButton("关闭", null).show()
     }
 
-    override fun onStart() { super.onStart(); ui.post(update) }
-    override fun onStop() { ui.removeCallbacks(update); super.onStop() }
+    private var monitorResumed = false
+    private fun isResumedForMonitor() = monitorResumed
+    override fun onStart() { super.onStart(); monitorVisible = true; ui.post(update) }
+    override fun onResume() { super.onResume(); monitorResumed = true; render() }
+    override fun onPause() { monitorResumed = false; satellites.setAnimationAllowed(false); super.onPause() }
+    override fun onStop() {
+        monitorVisible = false
+        satellites.setAnimationAllowed(false)
+        ui.removeCallbacks(update)
+        super.onStop()
+    }
 
     private fun hasFineLocation() =
         checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED

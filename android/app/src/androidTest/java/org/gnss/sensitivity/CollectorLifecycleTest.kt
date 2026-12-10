@@ -53,6 +53,9 @@ class CollectorLifecycleTest {
                 !CollectorService.uiSnapshot.manualActive && !CollectorService.uiSnapshot.wakeLockHeld
             }
             assertFalse(CollectorService.uiSnapshot.listening)
+            assertNotNull("Manual stop retains a presentation snapshot", CollectorService.lastManualMonitor)
+            assertFalse(checkNotNull(CollectorService.lastManualMonitor).manualActive)
+            assertEquals("USER_STOP", CollectorService.lastManualMonitor?.reason)
             if (Build.VERSION.SDK_INT >= 33) {
                 instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
             }

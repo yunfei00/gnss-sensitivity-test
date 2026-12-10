@@ -41,6 +41,10 @@ class CollectorService : Service() {
             private set
         @Volatile var logStatistics: LogStatistics? = null
             private set
+        @Volatile internal var lastManualMonitor: CollectorDisplay? = null
+            private set
+        @Volatile internal var lastAutomaticMonitor: CollectorDisplay? = null
+            private set
     }
 
     private var logServiceLease = false
@@ -276,6 +280,7 @@ class CollectorService : Service() {
             refresh()
             return
         }
+        lastManualMonitor = null
         lastError = null
         val id = UUID.randomUUID().toString()
         val session = ManualSession(location, handler, { refresh() }, { reason ->
@@ -301,6 +306,9 @@ class CollectorService : Service() {
 
     private fun stopManual(reason: String = "USER_STOP") {
         val session = manual ?: return
+        // Preserve the final real frame for presentation, independently of transport state.
+        lastManualMonitor = manualDisplay(session).copy(manualActive = false, wakeLockHeld = false,
+            reason = reason)
         auditPower("MANUAL_END", reason = reason)
         manual = null
         val id = manualId
@@ -381,6 +389,20 @@ class CollectorService : Service() {
             state.keys().forEach { result.put(it, state.get(it)) }
         }
 
+    private fun manualDisplay(session: ManualSession): CollectorDisplay {
+        val fix = session.fix
+        return CollectorDisplay(
+            listening = server?.isClosed == false && !closed,
+            connected = client?.isClosed == false && !closed,
+            manualActive = true, manualAccuracyM = fix?.takeIf { it.hasAccuracy() }?.accuracy?.toDouble(),
+            latitude = fix?.latitude, longitude = fix?.longitude, ttff = session.ttff,
+            usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
+            satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
+            liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
+            wakeLockHeld = lease.held
+        )
+    }
+
     private fun refresh() {
         if (closed) return
         // Counts are cached by the journal; sample filesystem size at most once every two seconds.
@@ -391,17 +413,7 @@ class CollectorService : Service() {
         }
         logStatistics = journal.statistics().copy(bytes = sampledLogBytes)
         manual?.let { session ->
-            val fix = session.fix
-            uiSnapshot = CollectorDisplay(
-                listening = server?.isClosed == false && !closed,
-                connected = client?.isClosed == false && !closed,
-                manualActive = true, manualAccuracyM = fix?.takeIf { it.hasAccuracy() }?.accuracy?.toDouble(),
-                latitude = fix?.latitude, longitude = fix?.longitude, ttff = session.ttff,
-                usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
-                satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
-                liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
-                wakeLockHeld = lease.held
-            )
+            uiSnapshot = manualDisplay(session)
             return
         }
         fun number(key: String) = latest.optDouble(key).takeIf { it.isFinite() }
@@ -426,6 +438,9 @@ class CollectorService : Service() {
             liveFixCount = live.optLong("fix_count", 0), result = text("status"), reason = text("reason"),
             lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held
         )
+        if (active == null && prepared == null && uiSnapshot.latestAttempt != null && uiSnapshot.result != null) {
+            lastAutomaticMonitor = uiSnapshot
+        }
     }
 
     private fun control(command: JSONObject): JSONObject {
@@ -443,6 +458,7 @@ class CollectorService : Service() {
                     lease.start(duration)
                     scheduleSupervision()
                     started.clear()
+                    lastAutomaticMonitor = null
                     latest = JSONObject()
                     live = JSONObject()
                 }
@@ -468,6 +484,7 @@ class CollectorService : Service() {
                             "No verified preparation for $mode"
                         }
                         prepared = id
+                        lastAutomaticMonitor = null
                         latest = JSONObject()
                         live = JSONObject()
                     }
