@@ -160,7 +160,11 @@ class MainActivity : Activity() {
                 addView(title, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(phase, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(4) })
             })
-            connection = text("", 12, muted)
+            connection = text("", 12, muted).apply {
+                tag = "test_progress_summary"
+                setOnClickListener { showTestProgress() }
+                isFocusable = true
+            }
             addView(connection)
             satellites = SatelliteSignalView(this@MainActivity).apply { tag = "satellite_signals" }
             addView(satellites, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -381,11 +385,22 @@ class MainActivity : Activity() {
         styleButton(autoModeButton, if (!manualMode) accent else 0xffe3ebf5.toInt(), if (!manualMode) Color.WHITE else ink)
         val fine = hasFineLocation()
         val gps = getSystemService(LocationManager::class.java)?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
-        val viewState = monitorPresentation(snapshot, manualMode, requestingService, fine, gps,
+        val progress = CollectorService.testProgress.takeUnless { manualMode }
+        val progressFresh = progress != null && snapshot.connected &&
+            snapshot.activeRun == progress.run &&
+            android.os.SystemClock.elapsedRealtime() - CollectorService.progressContactMs <= 15_000
+        val preparing = progressFresh && progress?.stage in preparationStages && snapshot.activeAttempt == null
+        val baseState = monitorPresentation(snapshot, manualMode, requestingService, fine, gps,
             CollectorService.lastManualMonitor, CollectorService.lastAutomaticMonitor)
+        val viewState = if (preparing && progress != null) MonitorPresentation(
+            CollectorDisplay(), MonitorStage.WAITING_TRIAL, progress.label,
+            progress.detail + (progress.remaining(android.os.SystemClock.elapsedRealtime())?.let {
+                if (it > 0) " · 预计剩余 ${it}s" else " · 等待上位机确认"
+            } ?: "")) else baseState
         presentation = viewState
         val display = viewState.display
         phase.show(when {
+            preparing -> "自动化准备中"
             viewState.frozen -> if (viewState.stage == MonitorStage.ERROR) "采集异常 · 历史快照" else "采集已停止 · 历史快照"
             snapshot.manualActive -> "独立采集中"
             snapshot.activeAttempt != null -> "正在采集"
@@ -398,6 +413,7 @@ class MainActivity : Activity() {
         phase.setTextColor(if (viewState.stage == MonitorStage.ERROR) danger
             else if (viewState.stage == MonitorStage.LIVE) 0xff12634c.toInt() else accent)
         val connectionText = when {
+            progress != null -> progressSummary(progress, progressFresh, snapshot.activeAttempt != null)
             !fine -> "请授予精确定位权限"
             !gps -> "请打开系统定位"
             manualMode -> ""
@@ -406,6 +422,13 @@ class MainActivity : Activity() {
             else -> ""
         }
         connection.show(connectionText)
+        connection.setSingleLine(progress != null)
+        connection.ellipsize = if (progress != null) TextUtils.TruncateAt.END else null
+        connection.isClickable = progress != null
+        connection.isFocusable = progress != null
+        connection.setTextColor(if (progress?.stage == "ERROR" || progress != null && !progressFresh &&
+            progress.stage !in terminalStages) danger else muted)
+        connection.contentDescription = if (progress != null) "$connectionText，点击查看详细测试流程" else connectionText
         connection.visibility = if (connectionText.isEmpty()) View.GONE else View.VISIBLE
         start.show(when {
             manualMode -> "开始采集"
@@ -489,6 +512,48 @@ class MainActivity : Activity() {
 
     private fun sendStop(command: String) {
         if (CollectorService.running) startService(Intent(this, CollectorService::class.java).setAction(command))
+    }
+
+    private fun progressSummary(progress: TestProgress, fresh: Boolean, collecting: Boolean): String {
+        val prefix = listOfNotNull(progress.power?.let { String.format(Locale.ROOT, "%g dBm", it) },
+            progress.number?.let { "第${it}次" }).joinToString(" · ")
+        val stage = when {
+            progress.stage in terminalStages -> progress.label
+            !fresh -> "状态未更新"
+            collecting -> "正式采集"
+            else -> progress.label
+        }
+        val wait = if (fresh && !collecting) progress.remaining(android.os.SystemClock.elapsedRealtime())?.let {
+            if (it > 0) " · 约${it}s" else " · 等待确认"
+        } ?: "" else ""
+        return listOf(prefix, stage).filter { it.isNotEmpty() }.joinToString(" · ") + wait + "  ›"
+    }
+
+    private fun showTestProgress() {
+        if (manualMode) return
+        val progress = CollectorService.testProgress ?: return
+        val snapshot = CollectorService.uiSnapshot
+        val now = android.os.SystemClock.elapsedRealtime()
+        val fresh = snapshot.connected && snapshot.activeRun == progress.run &&
+            now - CollectorService.progressContactMs <= 15_000
+        val body = buildString {
+            append(progressSummary(progress, fresh, snapshot.activeAttempt != null).removeSuffix("  ›"))
+            append("\n功率批次：${progress.batch ?: "—"}")
+            append("\n实际试验次数：${progress.number ?: "—"}")
+            append("\n有效样本：${progress.valid ?: "—"} / ${progress.total ?: "—"}")
+            append("\n当前阶段：${progress.label}")
+            if (progress.stage !in terminalStages && !fresh) append("（上位机状态未更新）")
+            if (progress.failedStage != null) append("\n异常阶段：${progressLabels[progress.failedStage]}")
+            if (progress.verdict != null) append("\n上位机结果：${progress.verdict}")
+            append("\n${progress.detail}\n\n本轮已收到的阶段（按实际顺序）\n")
+            progress.entries.forEachIndexed { i, entry ->
+                val next = progress.entries.getOrNull(i + 1)
+                val elapsed = next?.let { String.format(Locale.ROOT, " 约%.1fs", (it.receivedMs - entry.receivedMs) / 1000.0) } ?: ""
+                append("${i + 1}. ${progressLabels[entry.stage] ?: entry.stage}$elapsed\n   ${entry.detail}\n")
+            }
+            append("\n阶段耗时为手机收到状态之间的近似时间；辅助等待不计入TTFF，不代表下载完成。")
+        }
+        showDiagnosticText("自动化测试流程", body)
     }
 
     private fun showPositionDetails() {

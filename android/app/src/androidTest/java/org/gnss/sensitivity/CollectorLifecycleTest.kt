@@ -154,8 +154,17 @@ class CollectorLifecycleTest {
                 val idle = command("HELLO")
                 assertEquals(BuildConfig.VERSION_NAME, idle.getString("app_version"))
                 assertFalse(idle.getBoolean("wake_lock_held"))
+                assertTrue(idle.getBoolean("test_progress_v1"))
                 val config = JSONObject().put("screen_off_monitor", true)
                 assertTrue(command("CONFIGURE_RUN", config).getBoolean("wake_lock_held"))
+                val stage = JSONObject().put("sequence", 1).put("stage", "ASSISTANCE")
+                    .put("detail", "等待辅助数据").put("wait_s", 30).put("power_dbm", -145)
+                    .put("number", 3).put("total", 20).put("batch", 1)
+                assertTrue(command("PING", JSONObject().put("test_progress", stage)).getBoolean("ready"))
+                awaitState("Displaying real host phase") { CollectorService.testProgress?.stage == "ASSISTANCE" }
+                assertEquals(3, CollectorService.testProgress?.number)
+                command("PING", JSONObject().put("test_progress", JSONObject(stage.toString()).put("stage", "POWER")))
+                assertEquals("ASSISTANCE", CollectorService.testProgress?.stage)
                 instrumentation.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
                 location(false)
                 awaitState("Reporting master location disabled") { !command("PING").getBoolean("ready") }

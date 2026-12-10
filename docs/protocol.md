@@ -33,3 +33,6 @@ ATTEMPT_RESULT 的 `integrity` 为 `COMPLETE` 或 `INVALID`。获得首次定位
 
 ## 时钟
 手机内部用单调时钟计算 TTFF；上位机与手机 UTC 仅用于事件排序审计；需要同步时记录 RTT 和偏差估计，不能直接跨设备时间相减测 TTFF。
+
+## 自动化阶段显示扩展（v0.3.0）
+HELLO/状态响应可声明 test_progress_v1=true。支持方才由 Windows 通过既有 PING.payload.test_progress 对象发送本轮展示状态（sequence、stage、detail、power_dbm、number、total、valid、batch、wait_s、verdict、failed_stage）。状态只对当前 run_id 生效，拒绝旧序号及其他任务，不改变控制命令、GNSS 请求或正式判定，不写手机采集事件；Windows 仍按原设备命令审计记录。倒计时从手机接收真实阶段开始，为估算，不自动推进阶段。上位机断开或任务心跳超过15秒提示状态未更新。旧版没有能力字段时不发送扩展。

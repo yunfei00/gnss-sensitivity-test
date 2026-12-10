@@ -45,6 +45,10 @@ class CollectorService : Service() {
             private set
         @Volatile internal var lastAutomaticMonitor: CollectorDisplay? = null
             private set
+        @Volatile internal var testProgress: TestProgress? = null
+            private set
+        @Volatile internal var progressContactMs: Long = 0L
+            private set
     }
 
     private var logServiceLease = false
@@ -146,6 +150,8 @@ class CollectorService : Service() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(powerReceiver, filter, null, handler)
         logStatistics = null
+        testProgress = null
+        progressContactMs = 0L
         running = true
         handler.post { refresh() }
     }
@@ -343,6 +349,7 @@ class CollectorService : Service() {
         if (command.getString("run_id") == run) {
             lease.contact()
             lastRunContact = SystemClock.elapsedRealtimeNanos()
+            progressContactMs = SystemClock.elapsedRealtime()
         }
     }
 
@@ -365,19 +372,31 @@ class CollectorService : Service() {
         val stopping = active
         lease.stop()
         if (!closed) uiSnapshot = uiSnapshot.copy(wakeLockHeld = false)
-        if (reason != "RUN_STOPPED") lastError = reason
+        if (reason != "RUN_STOPPED") {
+            lastError = reason
+            testProgress?.takeIf { it.run == run && it.stage !in terminalStages }?.let {
+                val now = SystemClock.elapsedRealtime()
+                testProgress = it.copy(stage = if (reason == "USER_STOP") "STOPPED" else "ERROR",
+                    detail = reason, failedStage = it.stage, waitS = null, receivedMs = now,
+                    entries = (it.entries + ProgressEntry(if (reason == "USER_STOP") "STOPPED" else "ERROR",
+                        reason, now)).takeLast(32))
+            }
+        }
         auditPower("RUN_END", reason = reason)
         stopping?.complete("INVALID", reason)
         run = null
         prepared = null
     }
 
-    private fun status() = JSONObject()
-        .put("ready", ready() && manual == null).put("active_run", run ?: JSONObject.NULL)
+    private fun status(): JSONObject {
+        val fault = locationFault()
+        return JSONObject()
+        .put("ready", fault == null && manual == null).put("active_run", run ?: JSONObject.NULL)
         .put("active_attempt", active?.id ?: JSONObject.NULL).put("local_stop", localStop)
         .put("prepared_attempt", prepared ?: JSONObject.NULL)
         .put("manual_active", manual != null)
-        .put("location_fault", locationFault() ?: JSONObject.NULL)
+        .put("location_fault", fault ?: JSONObject.NULL)
+        .put("test_progress_v1", true)
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android_api", Build.VERSION.SDK_INT)
         .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", "不检查（基础采集无需 Root）")
         .put("device_id", deviceId).put("instance_id", instanceId)
@@ -392,6 +411,7 @@ class CollectorService : Service() {
             val state = auditPower("STATE_CHANGED").json()
             state.keys().forEach { result.put(it, state.get(it)) }
         }
+    }
 
     private fun manualDisplay(session: ManualSession): CollectorDisplay {
         val fix = session.fix
@@ -456,7 +476,18 @@ class CollectorService : Service() {
         val id = command.takeUnless { it.isNull("attempt_id") }?.getString("attempt_id")
         val args = command.getJSONObject("payload")
         when (kind) {
-            "HELLO", "GET_STATUS", "PING" -> return status()
+            "HELLO", "GET_STATUS" -> return status()
+            "PING" -> {
+                // Optional UI-only extension. Reject stale/foreign progress without mutating collection.
+                if (run == target && manual == null && !localStop) {
+                    args.optJSONObject("test_progress")?.let { body ->
+                        parseTestProgress(target, body, SystemClock.elapsedRealtime(), testProgress)?.let {
+                            testProgress = it
+                        }
+                    }
+                }
+                return status()
+            }
             "CONFIGURE_RUN" -> {
                 check(ready() && active == null && manual == null) { "GPS disabled, precise location denied, or attempt active" }
                 if (run != target) {
@@ -465,6 +496,8 @@ class CollectorService : Service() {
                     lease.start(duration)
                     scheduleSupervision()
                     started.clear()
+                    testProgress = null
+                    progressContactMs = SystemClock.elapsedRealtime()
                     lastAutomaticMonitor = null
                     latest = JSONObject()
                     live = JSONObject()

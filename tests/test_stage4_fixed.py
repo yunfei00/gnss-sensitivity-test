@@ -327,3 +327,16 @@ def test_quick_custom_initial_step_and_count_preserves_search(tmp_path):
     assert all(level["valid"] == 2 for level in levels)
     assert result["quick_boundary_found"] is True
     assert result["quick_candidate_dbm"] == -149
+
+
+def test_real_task_progress_hooks_preserve_verdict_and_actual_number(tmp_path):
+    phone = Phone()
+    events = []
+    phone.progress = lambda stage, **kwargs: events.append((stage, kwargs))
+    phone.progress_context_for = lambda *args: events.append(("context", args))
+    result = run_task(plan(mode="quick", quick_count=1), Gss(), phone, tmp_path)
+    assert result["status"] == "FINISHED"
+    assert result["levels"][0]["attempts"][0]["status"] == "PASS"
+    stages = [stage for stage, _ in events]
+    assert stages.index("POWER") < stages.index("RESULT") < stages.index("SAVE") < stages.index("ROUND_DONE") < stages.index("FINISHED")
+    assert any(stage == "context" and args[1] == 1 for stage, args in events)

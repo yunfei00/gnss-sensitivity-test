@@ -225,3 +225,24 @@ def test_location_restore_timeout_remains_invalid(tmp_path, monkeypatch):
     with pytest.raises(DeviceError, match="恢复等待已达 5 秒"):
         adapter._idle_status("COLD", stage="恢复定位后", ready_wait_s=5)
     assert clock[0] == 5
+
+
+def test_progress_negotiated_ping_is_display_only(tmp_path):
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    sent = []
+    class Phone:
+        def command(self, kind, **kwargs):
+            sent.append((kind, kwargs))
+            return {}
+    adapter.phone = Phone()
+    adapter.configured = True
+    adapter.progress_context_for(-145.5, 3, 20, 2, 1)
+    adapter.progress("CHECK")
+    assert sent == []
+    adapter.progress_supported = True
+    adapter.progress("ASSISTANCE", detail="等待辅助数据", wait_s=30)
+    adapter.progress("ERROR", detail="test failure", terminal=True)
+    assert [kind for kind, _ in sent] == ["PING", "PING"]
+    first, second = [kwargs["payload"]["test_progress"] for _, kwargs in sent]
+    assert first["wait_s"] == 30 and first["number"] == 3 and first["power_dbm"] == -145.5
+    assert second["failed_stage"] == "ASSISTANCE" and second["sequence"] == 2

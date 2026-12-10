@@ -147,7 +147,7 @@ def test_failed_network_after_preparation_is_audited(tmp_path, monkeypatch):
     clock = [0.0]
     statuses = iter([good, bad])
     monkeypatch.setattr(stage45_phone, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses, bad))
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode, **kwargs: next(statuses, bad))
     monkeypatch.setattr(adapter, "_location", lambda mode, cleanup=False: str(mode))
     monkeypatch.setattr(adapter, "_shell", lambda *args: "")
     monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))

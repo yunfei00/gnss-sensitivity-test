@@ -56,6 +56,37 @@ class UsbGnssAdapter:
         self.power_anchor = None
         self.sample_attempt = None
         self.sample_complete = False
+        self.progress_supported = False
+        self.progress_context = {}
+        self.progress_stage = None
+        self.progress_sequence = 0
+
+    def progress_context_for(self, power, number=None, total=None, valid=0, batch=None):
+        self.progress_context = {"power_dbm": power, "number": number, "total": total,
+                                 "valid": valid, "batch": batch}
+
+    def progress(self, stage, *, detail="", wait_s=None, verdict=None, terminal=False):
+        """Negotiated display-only PING payload; no extra socket or GNSS request."""
+        if not self.progress_supported or not self.configured or self.phone is None:
+            return
+        self.progress_sequence += 1
+        if stage in ("ERROR", "STOPPED"):
+            failed_stage = self.progress_stage
+        else:
+            failed_stage = None
+            self.progress_stage = stage
+        data = {**self.progress_context, "sequence": self.progress_sequence, "stage": stage,
+                "detail": str(detail)[:500], "wait_s": wait_s, "verdict": verdict,
+                "failed_stage": failed_stage}
+        try:
+            status = self.phone.command("PING", payload={"test_progress": data})
+            self._record_status(status)
+            if self.monitor_power:
+                self._check_status(status)
+        except (DeviceError, OSError) as exc:
+            self.log("手机进度同步失败: " + str(exc))
+            if not terminal:
+                raise
 
     def preflight(self):
         self.usb.check()
@@ -79,6 +110,10 @@ class UsbGnssAdapter:
                 raise DeviceError("手机已有其他活动试验")
             self.instance_id = hello["instance_id"]
             self.monitor_power = hello.get("screen_off_monitor") is True
+            self.progress_supported = hello.get("test_progress_v1") is True
+            self.progress_sequence = 0
+            self.progress_context = {}
+            self.progress_stage = None
             if self.require_screen_off and not self.monitor_power:
                 raise DeviceError("手机 APP 不支持灭屏运行保障，请升级至 Android APP v0.2.0")
             arguments = {"startup_mode": self.startup_mode}
@@ -310,6 +345,8 @@ class UsbGnssAdapter:
                     if remaining <= 0:
                         self.notify("CELLULAR_TIMEOUT", {"stage": stage, "elapsed_s": round(monotonic() - started, 1)})
                         raise DeviceError(f"{exc}；网络恢复等待已达 {CELLULAR_RECOVERY_TIMEOUT_S:g} 秒") from exc
+                    if len(attempts) == 1:
+                        self.progress("NETWORK", detail=stage + "：等待 LTE 恢复", wait_s=CELLULAR_RECOVERY_TIMEOUT_S)
                     self.notify("CELLULAR_WAIT", {"stage": stage, "elapsed_s": round(elapsed, 1),
                                                  "timeout_s": CELLULAR_RECOVERY_TIMEOUT_S})
                     self._wait_preparation(min(CELLULAR_RETRY_INTERVAL_S, remaining))
@@ -337,25 +374,33 @@ class UsbGnssAdapter:
                     "aid_deletion": "NOT_REQUESTED", "aid_download": "NOT_VERIFIED"}
         outcome = "ERROR"
         try:
+            self.progress("NETWORK", detail="检查 LTE 默认网络")
             before, _ = self._wait_cellular(before, "辅助准备前", mode, evidence["network_recovery"])
             evidence["cellular_before"] = True
             evidence["network_before"] = self._network_evidence(before)
+            self.progress("LOCATION_OFF", detail="正在关闭系统定位")
             self.restore_location = True
             evidence["location_off_readback"] = self._location(0)
+            self.progress("LOCATION_OFF", detail="定位已关闭，等待引擎停止", wait_s=self.location_off_s)
             self._wait_preparation(self.location_off_s)
+            self.progress("LOCATION_ON", detail="重新开启系统定位")
             evidence["location_on_readback"] = self._location(3)
             self.restore_location = False
             # Android may clean up the HAL when location is off. Send the deletion
             # request after enabling it, before the assistance waiting window.
+            self.progress("LOCATION_ON", detail="检查定位服务恢复状态")
             ready_started = monotonic()
             restored = self._idle_status(mode, stage="恢复定位后", ready_wait_s=LOCATION_READY_TIMEOUT_S)
             evidence["location_ready_wait_s"] = round(monotonic() - ready_started, 3)
             evidence["network_after_location_on"] = self._network_evidence(restored)
             self.log("恢复定位后网络状态: " + json.dumps(evidence["network_after_location_on"], ensure_ascii=False))
+            self.progress("DELETE_AID", detail="发送辅助数据清除请求")
             self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
             evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
             self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
+            self.progress("ASSISTANCE", detail="等待网络辅助数据（下载未验证）", wait_s=self.assistance_wait_s)
             self._wait_preparation(self.assistance_wait_s)
+            self.progress("NETWORK", detail="辅助等待结束，复核 LTE 网络")
             after = self._idle_status(mode, stage="辅助数据等待结束后")
             evidence["network_after"] = self._network_evidence(after)
             try:
@@ -368,7 +413,9 @@ class UsbGnssAdapter:
                 # A late recovery must not silently shorten the assistance preparation window.
                 self.notify("CELLULAR_ASSISTANCE_WAIT", {"seconds": self.assistance_wait_s})
                 self.log(f"蜂窝网络恢复后重新等待辅助数据 {self.assistance_wait_s:g} 秒")
+                self.progress("ASSISTANCE", detail="LTE 已恢复，重新等待辅助数据", wait_s=self.assistance_wait_s)
                 self._wait_preparation(self.assistance_wait_s)
+                self.progress("NETWORK", detail="重新检查 LTE 网络")
                 after = self._idle_status(mode, stage="蜂窝网络恢复并等待辅助数据后")
             evidence["network_after"] = self._network_evidence(after)
             self._require_cellular(after, "辅助准备后")
@@ -399,6 +446,7 @@ class UsbGnssAdapter:
             raise DeviceError("本轮启动模式与运行配置不一致")
         self.prepared = None
         self._check_stop()
+        self.progress("CHECK", detail="检查手机就绪、会话与上一轮状态")
         status = self._idle_status(mode, stage="本轮开始前")
         attempt_id = str(uuid4())
         self.sample_attempt = attempt_id
@@ -428,6 +476,7 @@ class UsbGnssAdapter:
         attempt_id, evidence = self.prepared
         self.prepared = None
         self._check_stop()
+        self.progress("ACQUIRE", detail="准备启动正式 GNSS 采集")
         self.phone.command("PREPARE_ATTEMPT", attempt_id, {
             "startup_mode": self.startup_mode, "preparation_evidence": evidence})
         self._check_stop()
@@ -459,6 +508,7 @@ class UsbGnssAdapter:
                 status = self._idle_status(self.startup_mode, stage="收到本轮最终结果后")
                 if self.startup_mode in ("COLD", "AGPS"):
                     self._require_cellular(status, "定位后")
+                self.progress("RESULT", detail="已收到手机结果，等待上位机判定")
                 attach_satellite_frame(payload, satellite_frames)
                 self.sample_complete = True
                 return payload
@@ -509,4 +559,5 @@ class UsbGnssAdapter:
             self.phone = None
             self.transport = None
             self.configured = False
+            self.progress_supported = False
         return ok

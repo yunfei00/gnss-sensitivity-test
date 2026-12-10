@@ -128,12 +128,25 @@ def _persist(path, record):
     temporary.replace(path)
 
 
+def _progress(phone, stage, **kwargs):
+    callback = getattr(phone, "progress", None)
+    if callback is not None:
+        callback(stage, **kwargs)
+
+
+def _progress_context(phone, power, number, total, valid, batch):
+    callback = getattr(phone, "progress_context_for", None)
+    if callback is not None:
+        callback(power, number, total, valid, batch)
+
+
 def _attempt(config, power, gss, phone, stop):
     """Return the verdict, raw telemetry and any fault requiring immediate stop."""
     raw = None
     gss_operation = True
     try:
         stop.check()
+        _progress(phone, "POWER", detail="核验本轮仪表功率")
         if not gss.verify_power_dbm(power):
             raise DeviceError("本轮采集前功率未核验")
         gss_operation = False
@@ -142,6 +155,7 @@ def _attempt(config, power, gss, phone, stop):
         raw = phone.attempt(config.reference, config.observation_s)
         stop.check()
         gss_operation = True
+        _progress(phone, "RESULT", detail="核验功率与定位结果")
         if not gss.verify_power_dbm(power):
             raise DeviceError("本轮采集后场景或功率异常")
         gss_operation = False
@@ -207,6 +221,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         _persist(path, record)
         stop.check()
         gss_touched = True
+        _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES, 0, 1)
+        _progress(phone, "POWER", detail="准备仪表场景与时间对齐")
         gss.start_scenario(plan.scenario_id)
         alignment = getattr(gss, "time_evidence", None)
         if alignment:
@@ -234,7 +250,11 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             _persist(path, record)
             notify("LEVEL", level.copy())
             try:
+                _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                  0, len(record["levels"]))
+                _progress(phone, "POWER", detail="设置仪表功率")
                 gss.set_power_dbm(power)
+                _progress(phone, "POWER", detail="等待功率稳定", wait_s=plan.settle_s)
                 getattr(phone, "wait_with_heartbeat", stop.wait)(plan.settle_s)
                 stop.check()
                 verified = gss.verify_power_dbm(power)
@@ -261,6 +281,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 begin_sample = getattr(phone, "begin_sample", None)
                 if begin_sample is not None:
                     begin_sample()
+                _progress_context(phone, power, number, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                  level["valid"], len(record["levels"]))
                 notify("TRIAL", {"power_dbm": power, "number": number, "started_monotonic": started})
                 verdict, raw, fault = _attempt(config, power, gss, phone, stop)
                 item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
@@ -278,11 +300,19 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                     level["passed"] += int(verdict["status"] == "PASS")
                     level["failed"] += int(verdict["status"] == "FAIL")
                 _statistics(level)
+                if verdict["status"] == "INVALID":
+                    _progress(phone, "ERROR", detail=verdict.get("reason", "本轮无效"), verdict="INVALID", terminal=True)
+                else:
+                    _progress(phone, "SAVE", detail="保存本轮结果与必要截图", verdict=verdict["status"], terminal=True)
                 _persist(path, record)
                 if item["status"] in ("FAIL", "INVALID"):
                     record_failure_screenshot(directory, len(record["levels"]), item, phone, stop)
                     _persist(path, record)
                 notify("ATTEMPT", item)
+                if verdict["status"] != "INVALID":
+                    _progress_context(phone, power, number, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                      level["valid"], len(record["levels"]))
+                    _progress(phone, "ROUND_DONE", detail="本轮已保存", verdict=verdict["status"], terminal=True)
                 if fault is not None:
                     raise fault
                 if consecutive >= plan.consecutive_invalid or level["invalid"] >= plan.maximum_invalid:
@@ -358,10 +388,13 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         if plan.mode == "fixed":
             record["verdict"] = record["levels"][0]["verdict"]
         record["status"] = "FINISHED"
+        _progress(phone, "FINISHED", detail="测试任务结束，正在安全停止", terminal=True)
     except Exception as exc:
         reason = "TASK_TIMEOUT" if isinstance(exc, UserStop) and not stop.event.is_set() and stop.is_set() else str(exc)
         record["status"] = "STOPPED" if isinstance(exc, UserStop) and reason == "USER_STOP" else "PAUSED"
         record["reason"] = reason
+        _progress(phone, "STOPPED" if record["status"] == "STOPPED" else "ERROR",
+                  detail=reason, terminal=True)
         if plan.quick_sweep:
             record["quick_boundary_found"] = False
         if record["levels"] and record["levels"][-1]["status"] == "RUNNING":
