@@ -452,8 +452,9 @@ class MainActivity : Activity() {
             .setView(choices)
             .setNegativeButton("取消", null)
             .setPositiveButton("确认清理") { _, _ ->
+                val removeManual = clearManual.isChecked
                 maintainLogs("正在清理日志…") { _, journal ->
-                    val result = journal.clearHistory(clearManual.isChecked)
+                    val result = journal.clearHistory(removeManual)
                     "已删除自动化 ${result.automatic} 条、独立采集 ${result.manual} 条。" +
                         (result.compactWarning?.let { "数据已删除，但空间整理失败：$it" } ?: "已整理数据库空间。")
                 }
@@ -475,8 +476,12 @@ class MainActivity : Activity() {
                 runCatching {
                     SQLiteJournal(context).use { journal ->
                         val info = operation(context, journal)
-                        info to journal.statistics()
-                    }.let { (info, stats) -> info to stats.copy(bytes = logFileBytes(context)) }
+                        val stats = runCatching { journal.statistics() }
+                        info to stats
+                    }.let { (info, stats) ->
+                        val refreshed = stats.getOrNull()?.copy(bytes = logFileBytes(context))
+                        (info + (stats.exceptionOrNull()?.let { "\n统计刷新失败：${it.message}" } ?: "")) to refreshed
+                    }
                 }
             } finally {
                 logAccess.endMaintenance()
