@@ -25,7 +25,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         tag = "satellite_scroll"
         isFillViewport = false
         isVerticalScrollBarEnabled = true
-        addView(table, ScrollView.LayoutParams(-1, -2))
+        addView(table, android.widget.FrameLayout.LayoutParams(-1, -2))
     }
     private val headings = line().apply {
         addView(fixedCell("卫星", satelliteColumnWidth, muted))
