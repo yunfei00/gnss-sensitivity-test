@@ -20,7 +20,6 @@ import android.view.View
 import android.text.TextUtils
 import android.view.WindowInsets
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -56,9 +55,10 @@ class MainActivity : Activity() {
     private lateinit var diagnosticGps: TextView
     private lateinit var exportLogsButton: Button
     private lateinit var clearLogsButton: Button
-    private lateinit var stopIdleButton: Button
-    private lateinit var refreshLogsButton: Button
     private var logOperation = false
+    private var offlineStatsLoading = false
+    private var offlineStatsLoaded = false
+    private var offlineRetryAt = 0L
     private var logStats: LogStatistics? = null
     private var logMessage = ""
     private lateinit var coordinates: TextView
@@ -262,12 +262,12 @@ class MainActivity : Activity() {
         })
         addView(card("本地日志管理", compact = true).apply {
             val first = LinearLayout(this@MainActivity)
-            autoLogCount = diagnosticMetric(first, "自动化事件")
-            manualLogCount = diagnosticMetric(first, "独立采集事件")
+            autoLogCount = diagnosticMetric(first, "自动化日志")
+            manualLogCount = diagnosticMetric(first, "独立采集日志")
             addView(first)
             val second = LinearLayout(this@MainActivity)
-            pendingLogCount = diagnosticMetric(second, "尚未确认传输")
-            logBytes = diagnosticMetric(second, "存储空间")
+            pendingLogCount = diagnosticMetric(second, "待传输确认")
+            logBytes = diagnosticMetric(second, "存储占用")
             addView(second)
             logStatus = text("", 12, muted)
             addView(logStatus)
@@ -277,14 +277,8 @@ class MainActivity : Activity() {
                 setOnClickListener { showLogDetails() }
             }
             addView(logError)
-            refreshLogsButton = diagnosticAction("刷新统计", "diag_refresh") { refreshLogStats() }
-            stopIdleButton = diagnosticAction("停止空闲服务", "diag_stop_idle") {
-                if (CollectorService.running) startService(Intent(this@MainActivity, CollectorService::class.java)
-                    .setAction("STOP_IDLE_FOR_LOGS"))
-            }
-            addView(diagnosticRow(refreshLogsButton, stopIdleButton))
             exportLogsButton = diagnosticAction("导出日志", "diag_export") { chooseLogDestination() }
-            clearLogsButton = diagnosticAction("清理历史日志", "diag_clear") { confirmClearLogs() }
+            clearLogsButton = diagnosticAction("清理日志", "diag_clear") { confirmClearLogs() }
             styleButton(clearLogsButton, 0xfffbeeea.toInt(), danger)
             addView(diagnosticRow(exportLogsButton, clearLogsButton))
             logError.contentDescription = "最近异常与日志说明，点击查看完整信息"
@@ -328,8 +322,9 @@ class MainActivity : Activity() {
         showDiagnosticText("日志说明与最近异常",
             "最近异常：$reason\n" +
                 (if (logMessage.isEmpty()) "" else "操作结果：$logMessage\n") +
-                "\n刷新、导出与清理前请结束任务、断开上位机并停止空闲服务。" +
-                "\n未全部 ACK 的自动化任务完整保留。独立采集历史默认保留，清理时可选删除。" +
+                "\n统计自动更新，无需停止采集。" +
+                "\n导出或清理前请结束任务、断开上位机，空闲服务由 APP 自动关闭。" +
+                "\n清理将删除全部手机本地日志，包括未确认传输的事件及通信审计，不可恢复；请先导出并开启新的测试任务。" +
                 "\n导出日志包含真实坐标和通信审计，请妥善保管。")
     }
 
@@ -343,7 +338,7 @@ class MainActivity : Activity() {
             styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
         }
         if (diagnostics) diagnosticsScroll.scrollTo(0, 0)
-        if (diagnostics) refreshLogStats()
+        if (diagnostics) { offlineStatsLoaded = false; offlineRetryAt = 0L; render() }
     }
 
     private fun render() {
@@ -397,7 +392,7 @@ class MainActivity : Activity() {
             taskActive -> "结束自动化测试"
             else -> "停止 USB 通信"
         })
-        start.isEnabled = !requestingService && !logAccess.isMaintaining() &&
+        start.isEnabled = !requestingService && !logOperation && !logAccess.isMaintaining() &&
             (if (manualMode) !display.manualActive && display.activeRun == null else !display.listening)
         stop.isEnabled = running && !requestingService &&
             (if (manualMode) snapshot.manualActive else taskActive || snapshot.listening)
@@ -424,25 +419,32 @@ class MainActivity : Activity() {
         diagnosticPermission.setTextColor(if (fine) 0xff12634c.toInt() else danger)
         diagnosticGps.show("系统定位  ${if (gps) "已开启" else "已关闭"}")
         diagnosticGps.setTextColor(if (gps) 0xff12634c.toInt() else danger)
+        if (running) {
+            offlineStatsLoaded = false
+            CollectorService.logStatistics?.let { logStats = it }
+        } else if (showDiagnostics && !offlineStatsLoaded && !logOperation) {
+            refreshLogStats()
+        }
         val stats = logStats
         autoLogCount.show(stats?.let { "${it.automatic} 条" } ?: "—")
         manualLogCount.show(stats?.let { "${it.manual} 条" } ?: "—")
         pendingLogCount.show(stats?.let { "${it.unacknowledged} 条" } ?: "—")
         logBytes.show(stats?.let { format(it.bytes / 1048576.0, 2, " MB") } ?: "—")
+        val idle = snapshot.activeRun == null && snapshot.activeAttempt == null && snapshot.preparedAttempt == null && !snapshot.manualActive
         logStatus.show(when {
             logOperation -> "日志操作中"
-            running -> "停止空闲服务后可维护日志"
-            stats != null -> "最近一次刷新"
-            else -> "点击刷新统计"
+            !idle -> "自动更新 · 停止任务后可导出或清理"
+            snapshot.connected -> "自动更新 · 断开上位机后可维护"
+            offlineStatsLoading -> "正在读取日志统计"
+            stats != null -> "统计自动更新"
+            else -> "等待日志统计"
         })
         logError.show("最近异常：${readableReason(snapshot.lastError)}" +
             if (logMessage.isEmpty()) "" else " · $logMessage")
-        val idle = snapshot.activeRun == null && snapshot.activeAttempt == null && snapshot.preparedAttempt == null && !snapshot.manualActive
-        val available = !logOperation && !requestingService && logAccess.canMaintain()
+        val available = !logOperation && !offlineStatsLoading && !requestingService &&
+            idle && !snapshot.connected && !logAccess.isMaintaining()
         exportLogsButton.isEnabled = available
         clearLogsButton.isEnabled = available
-        refreshLogsButton.isEnabled = available
-        stopIdleButton.isEnabled = !logOperation && running && idle && !snapshot.connected
 
     }
 
@@ -498,7 +500,7 @@ class MainActivity : Activity() {
     }
 
     private fun startCollector() {
-        if (logAccess.isMaintaining()) {
+        if (logOperation || logAccess.isMaintaining()) {
             Toast.makeText(this, "日志维护中，请完成后再开始采集", Toast.LENGTH_LONG).show()
             return
         }
@@ -521,8 +523,9 @@ class MainActivity : Activity() {
     }
 
     private fun refreshLogStats() {
-        if (logOperation || requestingService || !logAccess.beginMaintenance()) return
-        logOperation = true
+        if (offlineStatsLoading || logOperation || requestingService || CollectorService.running ||
+            android.os.SystemClock.elapsedRealtime() < offlineRetryAt || !logAccess.beginMaintenance()) return
+        offlineStatsLoading = true
         val context = applicationContext
         Thread({
             val result = try {
@@ -534,17 +537,27 @@ class MainActivity : Activity() {
                 logAccess.endMaintenance()
             }
             ui.post {
-                logOperation = false
+                offlineStatsLoading = false
                 if (!isFinishing && !isDestroyed) {
-                    result.onSuccess { logStats = it }.onFailure { logMessage = "统计失败：${it.message}" }
+                    result.onSuccess { logStats = it; offlineStatsLoaded = true }.onFailure {
+                        logMessage = "统计失败：${it.message}"
+                        offlineRetryAt = android.os.SystemClock.elapsedRealtime() + 5000
+                    }
                     render()
                 }
             }
         }, "gnss-log-stats").start()
     }
 
+    private fun canRequestLogMaintenance(): Boolean {
+        val snapshot = CollectorService.uiSnapshot
+        return !requestingService && !logOperation && !offlineStatsLoading && !logAccess.isMaintaining() &&
+            !snapshot.manualActive && snapshot.activeRun == null && snapshot.activeAttempt == null &&
+            snapshot.preparedAttempt == null && !snapshot.connected
+    }
+
     private fun chooseLogDestination() {
-        if (!logAccess.canMaintain() || logOperation || requestingService) return
+        if (!canRequestLogMaintenance()) return
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(java.util.Date())
         runCatching {
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -569,25 +582,15 @@ class MainActivity : Activity() {
     }
 
     private fun confirmClearLogs() {
-        if (!logAccess.canMaintain() || logOperation || requestingService) return
-        val clearManual = CheckBox(this).apply {
-            text = "同时删除所有独立采集历史日志（请先导出）"
-            isChecked = false
-        }
-        val choices = column().apply {
-            setPadding(dp(20), dp(6), dp(20), dp(6))
-            addView(clearManual)
-        }
+        if (!canRequestLogMaintenance()) return
         AlertDialog.Builder(this)
-            .setTitle("清理历史日志")
-            .setMessage("仅删除全部事件已被上位机确认的自动化任务。未确认的任务完整保留；建议先导出。操作不可撤销。")
-            .setView(choices)
+            .setTitle("清理全部日志")
+            .setMessage("将永久删除手机上的全部自动化和独立采集日志，包括尚未确认传输的数据及通信审计。建议先导出。电脑已保存的报告不受影响；清理后请使用新的测试任务。此操作不可撤销。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("确认清理") { _, _ ->
-                val removeManual = clearManual.isChecked
+            .setPositiveButton("全部清理") { _, _ ->
                 maintainLogs("正在清理日志…") { _, journal ->
-                    val result = journal.clearHistory(removeManual)
-                    "已删除自动化 ${result.automatic} 条、独立采集 ${result.manual} 条。" +
+                    val result = journal.clearHistory()
+                    "已清理全部日志，共 ${result.automatic.toLong() + result.manual} 条事件。" +
                         (result.compactWarning?.let { "数据已删除，但空间整理失败：$it" } ?: "已整理数据库空间。")
                 }
             }
@@ -595,38 +598,77 @@ class MainActivity : Activity() {
     }
 
     private fun maintainLogs(message: String, operation: (android.content.Context, SQLiteJournal) -> String) {
-        if (logOperation || requestingService || !logAccess.beginMaintenance()) {
-            Toast.makeText(this, "请先结束任务、断开上位机并停止采集服务", Toast.LENGTH_LONG).show()
+        if (!canRequestLogMaintenance()) {
+            Toast.makeText(this, "请先停止任务并断开上位机连接", Toast.LENGTH_LONG).show()
             return
         }
         logOperation = true
         logMessage = message
         render()
-        val context = applicationContext
-        Thread({
-            val result = try {
-                runCatching {
-                    SQLiteJournal(context).use { journal ->
-                        val info = operation(context, journal)
-                        val stats = runCatching { journal.statistics() }
-                        info to stats
-                    }.let { (info, stats) ->
-                        val refreshed = stats.getOrNull()?.copy(bytes = logFileBytes(context))
-                        (info + (stats.exceptionOrNull()?.let { "\n统计刷新失败：${it.message}" } ?: "")) to refreshed
+        val deadline = android.os.SystemClock.elapsedRealtime() + 10000
+        if (CollectorService.running) {
+            runCatching { startService(Intent(this, CollectorService::class.java).setAction("STOP_IDLE_FOR_LOGS")) }
+                .onFailure {
+                    logOperation = false
+                    logMessage = "无法停止空闲服务：${it.message}"
+                    render()
+                    return
+                }
+        }
+        // No task is stopped automatically. The service checks ownership on its event thread.
+        fun waitForOffline() {
+            if (isFinishing || isDestroyed) return
+            val snapshot = CollectorService.uiSnapshot
+            if (snapshot.manualActive || snapshot.activeRun != null || snapshot.activeAttempt != null ||
+                snapshot.preparedAttempt != null || snapshot.connected) {
+                logOperation = false
+                logMessage = "任务或上位机连接已启动，日志操作取消"
+                render()
+                return
+            }
+            if (!logAccess.beginMaintenance()) {
+                if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                    logOperation = false
+                    logMessage = "服务未停止，日志操作取消，请重试"
+                    render()
+                } else ui.postDelayed({ waitForOffline() }, 100)
+                return
+            }
+            val context = applicationContext
+            Thread({
+                val result = try {
+                    runCatching {
+                        SQLiteJournal(context).use { journal ->
+                            val info = operation(context, journal)
+                            val stats = runCatching { journal.statistics() }
+                            info to stats
+                        }.let { (info, stats) ->
+                            val refreshed = stats.getOrNull()?.copy(bytes = logFileBytes(context))
+                            (info + (stats.exceptionOrNull()?.let { "\n统计更新失败：${it.message}" } ?: "")) to refreshed
+                        }
+                    }
+                } finally {
+                    logAccess.endMaintenance()
+                }
+                ui.post {
+                    logOperation = false
+                    if (!isFinishing && !isDestroyed) {
+                        result.onSuccess { (info, stats) ->
+                            logMessage = info
+                            logStats = stats
+                            offlineStatsLoaded = stats != null
+                            Toast.makeText(this, info, Toast.LENGTH_LONG).show()
+                        }.onFailure {
+                            logMessage = "日志操作失败：${it.message}（若导出失败，目标文件可能不完整）"
+                            offlineStatsLoaded = false
+                            Toast.makeText(this, logMessage, Toast.LENGTH_LONG).show()
+                        }
+                        render()
                     }
                 }
-            } finally {
-                logAccess.endMaintenance()
-            }
-            ui.post {
-                logOperation = false
-                if (!isFinishing && !isDestroyed) {
-                    result.onSuccess { (info, stats) -> logMessage = info; logStats = stats }
-                        .onFailure { logMessage = "日志操作失败：${it.message}（若导出失败，目标文件可能不完整）" }
-                    render()
-                }
-            }
-        }, "gnss-log-maintenance").start()
+            }, "gnss-log-maintenance").start()
+        }
+        waitForOffline()
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()

@@ -11,7 +11,7 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class JournalLogManagementTest {
-    @Test fun exportAndClearOnlyFullyAckedRunsAndExplicitManualHistory() {
+    @Test fun exportAndClearAllHistoryIncludingUnacknowledgedEvents() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "logs-test-" + UUID.randomUUID() + ".db"
         try {
@@ -43,24 +43,34 @@ class JournalLogManagementTest {
                 assertEquals(2, lines.count { it.optString("stream") == "ack" })
                 assertEquals(1, lines.count { it.optString("stream") == "command" })
                 assertEquals(5L, journal.count())
-                val result = journal.clearHistory(false)
-                assertEquals(2, result.automatic)
-                assertEquals(0, result.manual)
+                // Cached statistics track additional inserts and incremental / duplicate ACKs.
+                append("partial")
+                assertEquals(LogStatistics(6, 2, 3, 0), journal.statistics())
+                journal.ack("partial", partial.getJSONObject(1).getLong("seq"))
+                assertEquals(LogStatistics(6, 2, 2, 0), journal.statistics())
+                journal.ack("partial", partialSeq)
+                assertEquals(LogStatistics(6, 2, 2, 0), journal.statistics())
+                journal.appendManual("m2", "SESSION_START", JSONObject())
+                assertEquals(LogStatistics(6, 3, 2, 0), journal.statistics())
+                val result = journal.clearHistory()
+                assertEquals(6, result.automatic)
+                assertEquals(3, result.manual)
                 assertEquals(0, journal.fetch("full", 0).length())
-                assertEquals(2, journal.fetch("partial", 0).length())
-                assertEquals(1, journal.fetch("unacked", 0).length())
-                assertEquals(LogStatistics(3, 2, 2, 0), journal.statistics())
-                assertEquals("reply", journal.claim("command", "request"))
+                assertEquals(0, journal.fetch("partial", 0).length())
+                assertEquals(0, journal.fetch("unacked", 0).length())
+                assertEquals(LogStatistics(0, 0, 0, 0), journal.statistics())
+                val empty = StringWriter()
+                assertEquals(0L, journal.exportLogs(empty))
+                assertEquals(1, empty.toString().trim().lines().size)
+                assertNull(journal.claim("command", "request"))
                 append("new")
                 assertTrue(journal.fetch("new", 0).getJSONObject(0).getLong("seq") > highest)
-                val second = journal.clearHistory(true)
-                assertEquals(0, second.automatic)
-                assertEquals(2, second.manual)
-                assertEquals(0L, journal.manualCount())
-                assertEquals(4L, journal.count())
-                journal.ack("partial", partial.getJSONObject(1).getLong("seq"))
-                assertEquals(2, journal.clearHistory(false).automatic)
-                assertEquals(2L, journal.count())
+                assertEquals(LogStatistics(1, 0, 1, 0), journal.statistics())
+            }
+            SQLiteJournal(context, name).use { journal ->
+                assertEquals(LogStatistics(1, 0, 1, 0), journal.statistics())
+                journal.clearHistory()
+                assertEquals(LogStatistics(0, 0, 0, 0), journal.statistics())
             }
         } finally {
             context.deleteDatabase(name)

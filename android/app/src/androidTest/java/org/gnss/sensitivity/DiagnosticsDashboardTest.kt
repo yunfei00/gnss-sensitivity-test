@@ -37,8 +37,10 @@ class DiagnosticsDashboardTest {
                 val density = activity.resources.displayMetrics.density
                 assertNotNull(dashboard)
                 assertEquals(0, scroll.scrollY)
+                assertNull(root.findViewWithTag<View>("diag_refresh"))
+                assertNull(root.findViewWithTag<View>("diag_stop_idle"))
                 for (tag in listOf("diag_startup", "diag_app", "diag_battery", "diag_background_help",
-                    "diag_permission", "diag_location", "diag_refresh", "diag_stop_idle", "diag_export", "diag_clear")) {
+                    "diag_permission", "diag_location", "diag_export", "diag_clear")) {
                     val button = root.findViewWithTag<Button>(tag)
                     assertNotNull(tag, button)
                     assertEquals(tag, View.VISIBLE, button.visibility)

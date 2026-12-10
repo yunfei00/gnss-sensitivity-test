@@ -39,9 +39,13 @@ class CollectorService : Service() {
             private set
         @Volatile var running = false
             private set
+        @Volatile var logStatistics: LogStatistics? = null
+            private set
     }
 
     private var logServiceLease = false
+    private var lastLogSizeSample = -1L
+    private var sampledLogBytes = 0L
     private lateinit var worker: HandlerThread
     private lateinit var handler: Handler
     private lateinit var journal: SQLiteJournal
@@ -136,6 +140,7 @@ class CollectorService : Service() {
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(powerReceiver, filter, null, handler)
+        logStatistics = null
         running = true
         handler.post { refresh() }
     }
@@ -378,6 +383,13 @@ class CollectorService : Service() {
 
     private fun refresh() {
         if (closed) return
+        // Counts are cached by the journal; sample filesystem size at most once every two seconds.
+        val now = SystemClock.elapsedRealtime()
+        if (lastLogSizeSample < 0 || now - lastLogSizeSample >= 2000) {
+            sampledLogBytes = logFileBytes(this)
+            lastLogSizeSample = now
+        }
+        logStatistics = journal.statistics().copy(bytes = sampledLogBytes)
         manual?.let { session ->
             val fix = session.fix
             uiSnapshot = CollectorDisplay(
