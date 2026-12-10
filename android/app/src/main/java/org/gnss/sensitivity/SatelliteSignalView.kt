@@ -15,17 +15,20 @@ import android.widget.TextView
 import java.util.Locale
 
 /** Presentation-only: no GNSS registration, service calls, or verdict decisions. */
+internal data class TrendRetention(val history: SignalTrendHistory, val endNs: Long)
+
 internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
-    private val ink = 0xff17283e.toInt()
-    private val muted = 0xff50647b.toInt()
-    private val good = 0xff008a69.toInt()
+    private val palette = UiTheme.current(context).palette
+    private val ink = palette.ink
+    private val muted = palette.muted
+    private val good = palette.good
     // Keep constellation names readable; reserve enough room for GLONASS + SVID.
     private val satelliteColumnWidth = 92
     private val summaryValues = ArrayList<TextView>()
     private val summary = LinearLayout(context).apply {
         tag = "satellite_summary"
         orientation = HORIZONTAL
-        background = rounded(0xffe6effc.toInt(), 8)
+        background = rounded(palette.summary, 8)
         for (label in listOf("有信号", "解算", "星历", "历书")) {
             val block = LinearLayout(context).apply {
                 orientation = VERTICAL
@@ -41,8 +44,13 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     }
     private val quality = SignalQualityView(context)
     private val trend = SignalTrendView(context)
-    private val history = SignalTrendHistory()
+    private var history = SignalTrendHistory()
     private var trendEndNs = 0L
+    fun retainTrend() = TrendRetention(history, trendEndNs)
+    fun restoreTrend(saved: TrendRetention) {
+        history = saved.history
+        trendEndNs = saved.endNs
+    }
     private val emptyTitle = cell(16, ink).apply {
         gravity = Gravity.CENTER
         setTypeface(typeface, Typeface.BOLD)
@@ -180,7 +188,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             phaseStrip.visibility = if (progressGroup in 1..8) View.VISIBLE else View.GONE
             phaseSegments.forEachIndexed { index, segment ->
                 // The active group is highlighted, not a percentage or assertion of completed downloads.
-                segment.background = rounded(if (index + 1 == progressGroup) 0xff2468c9.toInt() else 0xffcbd9e9.toInt(), 3)
+                segment.background = rounded(if (index + 1 == progressGroup) palette.accent else palette.track, 3)
             }
             phaseStrip.contentDescription = "当前阶段组 $progressGroup / 8"
         }
@@ -273,7 +281,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             bar.level = if (s.cn0.isFinite()) s.cn0.coerceIn(0.0, 50.0) else 0.0
             prn.setTextColor(if (frozen) muted else ink)
             value.setTextColor(if (frozen) muted else ink)
-            bar.tint = if (frozen) 0xff9aaabc.toInt() else if (s.used) good else 0xff3278d1.toInt()
+            bar.tint = if (frozen) palette.frozen else if (s.used) good else palette.signal
             bar.invalidate()
             flag(ephemeris, s.ephemeris)
             flag(almanac, s.almanac)
@@ -283,7 +291,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
                 ephemeris.setTextColor(muted)
                 almanac.setTextColor(muted)
             }
-            view.setBackgroundColor(if (index % 2 == 0) 0xffedf4fd.toInt() else 0xffffffff.toInt())
+            view.setBackgroundColor(if (index % 2 == 0) palette.row else palette.surface)
             view.contentDescription = "$id，C/N₀ ${value.text} dB-Hz，星历 ${ephemeris.text}，历书 ${almanac.text}，参与解算 ${used.text}"
         }
 
@@ -294,13 +302,14 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     }
 
     private class SignalBar(context: Context) : View(context) {
+        private val palette = UiTheme.current(context).palette
         var level = 0.0
-        var tint = 0xff3278d1.toInt()
+        var tint = palette.signal
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val r = height / 2f
-            paint.color = 0xffe0e8f2.toInt()
+            paint.color = palette.track
             canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), r, r, paint)
             paint.color = tint
             val end = (width * level / 50.0).toFloat()

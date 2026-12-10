@@ -28,12 +28,14 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
-    private val backgroundColor = 0xffedf3fb.toInt()
-    private val ink = 0xff17283e.toInt()
-    private val muted = 0xff50647b.toInt()
-    private val accent = 0xff2468c9.toInt()
-    private val navy = 0xff153c79.toInt()
-    private val danger = 0xff9d3328.toInt()
+    private val appearance by lazy { UiTheme.current(this) }
+    private val palette get() = appearance.palette
+    private val backgroundColor get() = palette.background
+    private val ink get() = palette.ink
+    private val muted get() = palette.muted
+    private val accent get() = palette.accent
+    private val navy get() = palette.header
+    private val danger get() = palette.danger
     private lateinit var monitorView: LinearLayout
     private lateinit var diagnosticsView: LinearLayout
     private lateinit var monitorTab: Button
@@ -87,6 +89,7 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(appearance.style)
         super.onCreate(savedInstanceState)
         manualMode = savedInstanceState?.getBoolean("manualMode") ?: true
         val content = column()
@@ -95,24 +98,32 @@ class MainActivity : Activity() {
             content.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                val appearance = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                view.windowInsetsController?.setSystemBarsAppearance(appearance, appearance)
+                val barsAppearance = if (appearance == UiTheme.SPACE) 0 else mask
+                view.windowInsetsController?.setSystemBarsAppearance(barsAppearance, mask)
                 insets
             }
         } else {
             window.statusBarColor = navy
-            window.navigationBarColor = navy
+            window.navigationBarColor = palette.background
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                (if (appearance == UiTheme.WHITE) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0) or
+                    (if (appearance != UiTheme.SPACE) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
         }
         val header = LinearLayout(this).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(navy, 0xff245da5.toInt()))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+                intArrayOf(navy, palette.headerEnd))
+            setPadding(dp(12), 0, dp(4), 0)
         }
-        header.addView(text(getString(R.string.app_name), 17, Color.WHITE, true),
+        header.addView(text(getString(R.string.app_name), 17, palette.headerInk, true),
             LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(text("v${BuildConfig.VERSION_NAME}", 12, 0xffc7d7eb.toInt()))
+        header.addView(text("v${BuildConfig.VERSION_NAME}", 12, palette.headerMuted))
+        header.addView(ThemePickerIcon(this, palette.headerInk).apply {
+            setOnClickListener { showThemePicker() }
+        }, LinearLayout.LayoutParams(dp(48), dp(40)))
         content.addView(header)
 
         val tabs = LinearLayout(this).apply { setPadding(dp(8), dp(2), dp(8), 0) }
@@ -135,8 +146,33 @@ class MainActivity : Activity() {
         monitorControls = buildControls().apply { tag = "monitor_controls" }
         content.addView(monitorControls)
         setContentView(content)
+        (lastNonConfigurationInstance as? TrendRetention)?.let { satellites.restoreTrend(it) }
         openPage(savedInstanceState?.getBoolean("diagnostics") ?: false)
         render()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onRetainNonConfigurationInstance(): Any? =
+        if (::satellites.isInitialized) satellites.retainTrend() else null
+
+    private fun showThemePicker() {
+        // Avoid recreating the UI while a foreground service start or a destructive/export
+        // log operation is pending. Ordinary running collection is safe to recolor.
+        if (requestingService || logOperation || offlineStatsLoading || logAccess.isMaintaining()) {
+            Toast.makeText(this, "请在当前操作完成后切换主题", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val themes = UiTheme.entries
+        val choices = themes.map { "${it.label} · ${it.description}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("外观主题")
+            .setSingleChoiceItems(choices, appearance.ordinal) { dialog, index ->
+                dialog.dismiss()
+                val chosen = themes[index]
+                if (chosen != appearance) {
+                    UiTheme.save(this, chosen)
+                    recreate() // Only Activity views; the foreground collector/USB session is untouched.
+                }
+            }.setNegativeButton("取消", null).show()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -192,7 +228,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildControls() = column(0).apply {
-        setBackgroundColor(Color.WHITE)
+        setBackgroundColor(palette.surface)
         setPadding(dp(8), dp(2), dp(8), dp(2))
         val modes = LinearLayout(this@MainActivity)
         manualModeButton = action("独立采集") { manualMode = true; render() }.apply { tag = "manual_mode" }
@@ -216,8 +252,8 @@ class MainActivity : Activity() {
                 } else sendStop(command)
             }
         }.apply { tag = "collector_stop" }
-        styleButton(start, accent, Color.WHITE)
-        styleButton(stop, 0xfffbeeea.toInt(), danger)
+        styleButton(start, accent, palette.onAccent)
+        styleButton(stop, palette.dangerFill, danger)
         controls.addView(start, weighted())
         controls.addView(stop, weighted())
         addView(controls)
@@ -296,7 +332,7 @@ class MainActivity : Activity() {
             addView(logError)
             exportLogsButton = diagnosticAction("导出日志", "diag_export") { chooseLogDestination() }
             clearLogsButton = diagnosticAction("清理日志", "diag_clear") { confirmClearLogs() }
-            styleButton(clearLogsButton, 0xfffbeeea.toInt(), danger)
+            styleButton(clearLogsButton, palette.dangerFill, danger)
             addView(diagnosticRow(exportLogsButton, clearLogsButton))
             logError.contentDescription = "最近异常与日志说明，点击查看完整信息"
             logError.isFocusable = true
@@ -352,7 +388,7 @@ class MainActivity : Activity() {
         monitorControls.visibility = if (diagnostics) View.GONE else View.VISIBLE
         for ((tab, selected) in listOf(monitorTab to !diagnostics, diagnosticsTab to diagnostics)) {
             tab.isSelected = selected
-            styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
+            styleButton(tab, if (selected) palette.selected else palette.control, if (selected) accent else muted)
         }
         if (diagnostics) diagnosticsScroll.scrollTo(0, 0)
         if (diagnostics) {
@@ -381,8 +417,8 @@ class MainActivity : Activity() {
         val locked = snapshot.manualActive || snapshot.activeRun != null || requestingService
         manualModeButton.isEnabled = !locked
         autoModeButton.isEnabled = !locked
-        styleButton(manualModeButton, if (manualMode) accent else 0xffe3ebf5.toInt(), if (manualMode) Color.WHITE else ink)
-        styleButton(autoModeButton, if (!manualMode) accent else 0xffe3ebf5.toInt(), if (!manualMode) Color.WHITE else ink)
+        styleButton(manualModeButton, if (manualMode) accent else palette.control, if (manualMode) palette.onAccent else ink)
+        styleButton(autoModeButton, if (!manualMode) accent else palette.control, if (!manualMode) palette.onAccent else ink)
         val fine = hasFineLocation()
         val gps = getSystemService(LocationManager::class.java)?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
         val progress = CollectorService.testProgress.takeUnless { manualMode }
@@ -411,7 +447,7 @@ class MainActivity : Activity() {
             else -> "需要检查设备"
         })
         phase.setTextColor(if (viewState.stage == MonitorStage.ERROR) danger
-            else if (viewState.stage == MonitorStage.LIVE) 0xff12634c.toInt() else accent)
+            else if (viewState.stage == MonitorStage.LIVE) palette.good else accent)
         val connectionText = when {
             progress != null -> progressSummary(progress, progressFresh, snapshot.activeAttempt != null)
             !fine -> "请授予精确定位权限"
@@ -479,9 +515,9 @@ class MainActivity : Activity() {
         used.setTextColor(valueColor)
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}")
         diagnosticPermission.show("精确定位  ${if (fine) "已授权" else "未授权"}")
-        diagnosticPermission.setTextColor(if (fine) 0xff12634c.toInt() else danger)
+        diagnosticPermission.setTextColor(if (fine) palette.good else danger)
         diagnosticGps.show("系统定位  ${if (gps) "已开启" else "已关闭"}")
-        diagnosticGps.setTextColor(if (gps) 0xff12634c.toInt() else danger)
+        diagnosticGps.setTextColor(if (gps) palette.good else danger)
         if (running) {
             offlineStatsLoaded = false
             CollectorService.logStatistics?.let { logStats = it }
@@ -813,8 +849,8 @@ class MainActivity : Activity() {
     private fun card(title: String, compact: Boolean = false,
                      verticalPadding: Int = if (compact) 8 else 12) = column(if (compact) 3 else 8).apply {
         background = GradientDrawable().apply {
-            setColor(Color.WHITE)
-            setStroke(dp(1), 0xffd6e0eb.toInt())
+            setColor(palette.surface)
+            setStroke(dp(1), palette.border)
             cornerRadius = dp(12).toFloat()
         }
         val padding = dp(if (compact) 8 else 12)
@@ -829,12 +865,12 @@ class MainActivity : Activity() {
         minimumHeight = dp(48)
         setPadding(dp(5), 0, dp(5), 0)
         setOnClickListener { run() }
-        styleButton(this, 0xffe3ebf5.toInt(), accent)
+        styleButton(this, palette.control, accent)
     }
 
     private fun styleButton(button: Button, fill: Int, foreground: Int) {
         val states = arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf())
-        button.backgroundTintList = ColorStateList(states, intArrayOf(0xffe7edf4.toInt(), fill))
+        button.backgroundTintList = ColorStateList(states, intArrayOf(palette.disabled, fill))
         button.setTextColor(ColorStateList(states, intArrayOf(muted, foreground)))
     }
 
@@ -843,7 +879,7 @@ class MainActivity : Activity() {
     private fun metric(parent: LinearLayout, title: String): TextView {
         val block = column(1).apply {
             background = GradientDrawable().apply {
-                setColor(0xffeef4fc.toInt())
+                setColor(palette.metric)
                 cornerRadius = dp(8).toFloat()
             }
             setPadding(dp(5), dp(3), dp(5), dp(3))

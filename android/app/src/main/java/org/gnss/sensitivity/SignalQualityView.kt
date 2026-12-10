@@ -14,9 +14,10 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 internal class SignalQualityView(context: Context) : LinearLayout(context) {
+    private val palette = UiTheme.current(context).palette
     private val values = ArrayList<TextView>()
-    private val colors = listOf(0xff155fae.toInt(), 0xff514299.toInt(), 0xff08734d.toInt(), 0xffad590b.toInt())
-    private val fills = listOf(0xffe5f1fd.toInt(), 0xffeeeafa.toInt(), 0xffe4f4ed.toInt(), 0xfffdf0df.toInt())
+    private val colors = palette.qualityColors
+    private val fills = palette.qualityFills
     private var last: Pair<SignalQuality, Boolean>? = null
     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
     init {
@@ -26,7 +27,7 @@ internal class SignalQualityView(context: Context) : LinearLayout(context) {
             text = "信号质量分析 · 当前帧 (dB-Hz)"
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xff17283e.toInt())
+            setTextColor(palette.ink)
             includeFontPadding = false
         }
         addView(title, LayoutParams(-1, -2))
@@ -43,7 +44,7 @@ internal class SignalQualityView(context: Context) : LinearLayout(context) {
                 textSize = 10f
                 gravity = Gravity.CENTER
                 includeFontPadding = false
-                setTextColor(0xff50647b.toInt())
+                setTextColor(palette.muted)
             }, LayoutParams(-1, -2))
             val value = TextView(context).apply {
                 text = "—"
@@ -66,12 +67,13 @@ internal class SignalQualityView(context: Context) : LinearLayout(context) {
         val numbers = listOf(metrics.average, metrics.usedAverage, metrics.strongest, metrics.weakest)
         values.forEachIndexed { i, view ->
             view.text = numbers[i]?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "—"
-            view.setTextColor(if (frozen) 0xff748396.toInt() else colors[i])
+            view.setTextColor(if (frozen) palette.frozen else colors[i])
         }
     }
 }
 
 internal class SignalTrendView(context: Context) : View(context) {
+    private val palette = UiTheme.current(context).palette
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var points: List<SignalTrendPoint> = emptyList()
     private var endNs = 0L
@@ -94,9 +96,9 @@ internal class SignalTrendView(context: Context) : View(context) {
         val bottom = height - dp(13f)
         if (right <= left || bottom <= top) return
         paint.style = Paint.Style.FILL
-        paint.color = 0xfff3f7fc.toInt()
+        paint.color = palette.chart
         canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), dp(7f), dp(7f), paint)
-        paint.color = 0xff50647b.toInt()
+        paint.color = palette.muted
         paint.textSize = dp(10f)
         canvas.drawText(if (frozen) "平均 C/N₀ · 最后60秒" else "平均 C/N₀ · 最近60秒", dp(5f), dp(12f), paint)
         val valid = points.mapNotNull { it.average }
@@ -111,18 +113,18 @@ internal class SignalTrendView(context: Context) : View(context) {
         fun y(v: Double) = bottom - ((v - min) / (max - min) * (bottom - top)).toFloat()
         fun x(ns: Long) = right - ((endNs - ns) / 60_000_000_000.0 * (right - left)).toFloat()
         for (v in listOf(min, (min + max) / 2, max)) {
-            paint.color = 0xffdbe5f1.toInt()
+            paint.color = palette.grid
             paint.strokeWidth = dp(.6f)
             canvas.drawLine(left, y(v), right, y(v), paint)
-            paint.color = 0xff64748b.toInt()
+            paint.color = palette.muted
             paint.textSize = dp(9f)
             canvas.drawText(String.format(Locale.ROOT, "%.0f", v), dp(3f), y(v) + dp(3f), paint)
         }
-        paint.color = 0xff64748b.toInt()
+        paint.color = palette.muted
         canvas.drawText("-60s", left, height - dp(2f), paint)
         canvas.drawText("-30s", (left + right) / 2 - dp(10f), height - dp(2f), paint)
         canvas.drawText("0s", right - dp(12f), height - dp(2f), paint)
-        paint.color = if (frozen) 0xff8a9aaf.toInt() else 0xff2468c9.toInt()
+        paint.color = if (frozen) palette.frozen else palette.accent
         paint.strokeWidth = dp(1.5f)
         var previous: SignalTrendPoint? = null
         for (point in points) {
