@@ -62,7 +62,7 @@ internal fun monitorPresentation(
         else present(MonitorStage.SEARCHING, "正在搜索卫星信号", "尚未收到有效卫星信号", current)
     }
     if (starting) return present(MonitorStage.CONNECTING, "正在启动采集服务", "请稍候")
-    if (manualMode && current.manualActive || !manualMode && current.activeAttempt != null) return active()
+    if ((manualMode && current.manualActive) || (!manualMode && current.activeAttempt != null)) return active()
     if (!manualMode && current.preparedAttempt != null) {
         return present(MonitorStage.WAITING_TRIAL, "正在准备试验", "等待上位机开始采集")
     }

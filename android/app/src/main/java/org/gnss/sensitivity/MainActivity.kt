@@ -375,10 +375,14 @@ class MainActivity : Activity() {
         presentation = viewState
         val display = viewState.display
         phase.show(when {
-            viewState.frozen -> viewState.title
+            viewState.frozen -> if (viewState.stage == MonitorStage.ERROR) "采集异常 · 历史快照" else "采集已停止 · 历史快照"
             snapshot.manualActive -> "独立采集中"
             snapshot.activeAttempt != null -> "正在采集"
-            else -> viewState.title
+            viewState.stage == MonitorStage.IDLE -> "待机"
+            viewState.stage == MonitorStage.CONNECTING -> "启动中"
+            viewState.stage == MonitorStage.WAITING_HOST -> "USB 就绪"
+            viewState.stage == MonitorStage.WAITING_TRIAL -> "自动化测试就绪"
+            else -> "需要检查设备"
         })
         phase.setTextColor(if (viewState.stage == MonitorStage.ERROR) danger
             else if (viewState.stage == MonitorStage.LIVE) 0xff12634c.toInt() else accent)
@@ -418,7 +422,8 @@ class MainActivity : Activity() {
             "本轮尚无新定位" else
             "最新  纬 ${format(display.liveLatitude, 6, "°")}  经 ${format(display.liveLongitude, 6, "°")}")
         result.show(when {
-            manualMode && viewState.frozen -> "最后一次独立采集 · 数据已停止更新"
+            manualMode && viewState.frozen -> if (viewState.stage == MonitorStage.ERROR)
+                "采集异常 · ${readableReason(display.reason)}" else "最后一次独立采集 · 数据已停止更新"
             manualMode -> if (snapshot.manualActive) "持续采集 · TTFF 仅供调试参考" else "等待独立采集"
             snapshot.activeAttempt != null -> "正在等待本轮结果"
             display.result == "OBSERVED" -> "首次定位已采集 · 待上位机判定"

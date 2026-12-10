@@ -3,9 +3,6 @@ package org.gnss.sensitivity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.RectF
-import android.os.SystemClock
-import android.os.PowerManager
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -107,10 +104,10 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         val showRows = signals.isNotEmpty()
         summary.visibility = if (showRows || frozen || state == MonitorStage.SEARCHING) View.VISIBLE else View.GONE
         headings.visibility = if (showRows) View.VISIBLE else View.GONE
-        emptyTitle.text = title
-        emptySubtitle.text = subtitle
+        if (emptyTitle.text.toString() != title) emptyTitle.text = title
+        if (emptySubtitle.text.toString() != subtitle) emptySubtitle.text = subtitle
         emptySubtitle.visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE
-        readiness.text = readyText
+        if (readiness.text.toString() != readyText) readiness.text = readyText
         readiness.visibility = if (readyText.isEmpty()) View.GONE else View.VISIBLE
         empty.visibility = if (showRows) View.GONE else View.VISIBLE
         tableScroll.visibility = if (showRows) View.VISIBLE else View.GONE
