@@ -133,6 +133,32 @@ class SatelliteMonitorLayoutTest {
         }
     }
 
+    @Test fun eightGpsRowsAndQualityFitCompact300dpViewport() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context = instrumentation.targetContext
+            val view = SatelliteSignalView(context)
+            val density = context.resources.displayMetrics.density
+            val width = (320 * density).toInt()
+            val height = (300 * density).toInt()
+            view.render((1..8).map { DisplaySatellite(1, it, 19.0 + it, it <= 4, true, false) })
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, width, height)
+            val table = view.findViewWithTag<LinearLayout>("satellite_rows")
+            val viewport = view.findViewWithTag<ScrollView>("satellite_scroll")
+            assertEquals(8, table.childCount)
+            if (context.resources.configuration.fontScale <= 1.05f) {
+                assertTrue("All eight rows fit: table=${table.height}, viewport=${viewport.height}",
+                    table.height <= viewport.height)
+                assertFalse("No scrolling needed for eight GPS rows", viewport.canScrollVertically(1))
+                assertTrue("Last row fully inside list", table.getChildAt(7).bottom <= viewport.height)
+            }
+            assertEquals(View.VISIBLE, view.findViewWithTag<View>("signal_quality").visibility)
+            assertEquals("23.5", view.findViewWithTag<TextView>("quality_value_0").text.toString())
+        }
+    }
+
     @Test fun constellationNamesAreReadableAndKeepOriginalSvid() {
         assertEquals("GPS 3", satelliteId(1, 3))
         assertEquals("SBAS 120", satelliteId(2, 120))

@@ -35,7 +35,7 @@ internal class SignalQualityView(context: Context) : LinearLayout(context) {
             val block = LinearLayout(context).apply {
                 orientation = VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(3), dp(2), dp(3))
+                setPadding(dp(2), dp(2), dp(2), dp(2))
                 background = GradientDrawable().apply { setColor(fills[i]); cornerRadius = dp(7).toFloat() }
             }
             block.addView(TextView(context).apply {
@@ -58,7 +58,7 @@ internal class SignalQualityView(context: Context) : LinearLayout(context) {
             block.addView(value, LayoutParams(-1, -2))
             row.addView(block, LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(3) })
         }
-        addView(row, LayoutParams(-1, -2).apply { topMargin = dp(3) })
+        addView(row, LayoutParams(-1, -2).apply { topMargin = dp(2) })
     }
     fun render(metrics: SignalQuality, frozen: Boolean) {
         if (last == (metrics to frozen)) return

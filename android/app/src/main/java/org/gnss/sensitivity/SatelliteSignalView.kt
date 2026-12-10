@@ -30,7 +30,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             val block = LinearLayout(context).apply {
                 orientation = VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(0, dp(3), 0, dp(3))
+                setPadding(0, dp(2), 0, dp(2))
             }
             val value = cell(18, ink).apply { gravity = Gravity.CENTER; setTypeface(typeface, Typeface.BOLD) }
             summaryValues.add(value)
@@ -90,7 +90,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         addView(headings, LayoutParams(-1, -2))
         addView(empty, LayoutParams(-1, 0, 1f))
         addView(tableScroll, LayoutParams(-1, 0, 1f))
-        addView(quality, LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        addView(quality, LayoutParams(-1, -2).apply { topMargin = dp(2) })
         addView(trend, LayoutParams(-1, 0).apply { topMargin = dp(3) })
         render(emptyList())
     }
@@ -141,7 +141,9 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private fun line() = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(23)
+        // Read-only telemetry rows: compact spacing, unchanged text and signal-bar sizes.
+        // Wrap-content still expands for larger accessibility fonts.
+        minimumHeight = dp(21)
     }
 
     fun setAnimationAllowed(allowed: Boolean) {

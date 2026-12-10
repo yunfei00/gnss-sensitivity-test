@@ -145,17 +145,27 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
     }
 
-    private fun buildMonitor() = page().apply {
-        // Satellite telemetry is always the first card, before configuration/details.
-        addView(card("卫星信号 · C/N₀", compact = true).apply {
-            phase = text("", 13, accent, true)
+    private fun buildMonitor() = column(4).apply {
+        setPadding(dp(8), dp(2), dp(8), dp(5))
+        // Share a title row with collection state; do not spend a separate line on it.
+        addView(card("卫星信号 · C/N₀", compact = true, verticalPadding = 5).apply {
+            val title = getChildAt(0)
+            removeViewAt(0)
+            phase = text("", 13, accent, true).apply {
+                gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
+                maxWidth = dp(156)
+            }
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(phase, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(4) })
+            })
             connection = text("", 12, muted)
-            addView(phase)
             addView(connection)
             satellites = SatelliteSignalView(this@MainActivity).apply { tag = "satellite_signals" }
             addView(satellites, LinearLayout.LayoutParams(-1, 0, 1f))
         }, LinearLayout.LayoutParams(-1, 0, 1f))
-        addView(card("试验与定位", compact = true).apply {
+        addView(card("试验与定位", compact = true, verticalPadding = 5).apply {
             tag = "fixed_metrics"
             val line = LinearLayout(this@MainActivity)
             ttff = metric(line, "TTFF")
@@ -166,7 +176,7 @@ class MainActivity : Activity() {
             result = text("", 13, ink, true)
             addView(result)
         })
-        addView(card("定位详情 · 点击查看完整信息", compact = true).apply {
+        addView(card("定位详情 · 点击查看完整信息", compact = true, verticalPadding = 5).apply {
             tag = "fixed_position"
             setOnClickListener { showPositionDetails() }
             isFocusable = true
@@ -733,14 +743,15 @@ class MainActivity : Activity() {
 
     private fun page() = column(6).apply { setPadding(dp(8), dp(2), dp(8), dp(8)) }
 
-    private fun card(title: String, compact: Boolean = false) = column(if (compact) 3 else 8).apply {
+    private fun card(title: String, compact: Boolean = false,
+                     verticalPadding: Int = if (compact) 8 else 12) = column(if (compact) 3 else 8).apply {
         background = GradientDrawable().apply {
             setColor(Color.WHITE)
             setStroke(dp(1), 0xffd6e0eb.toInt())
             cornerRadius = dp(12).toFloat()
         }
         val padding = dp(if (compact) 8 else 12)
-        setPadding(padding, padding, padding, padding)
+        setPadding(padding, dp(verticalPadding), padding, dp(verticalPadding))
         addView(text(title, if (compact) 14 else 15, ink, true))
     }
 
@@ -768,7 +779,7 @@ class MainActivity : Activity() {
                 setColor(0xffeef4fc.toInt())
                 cornerRadius = dp(8).toFloat()
             }
-            setPadding(dp(5), dp(4), dp(5), dp(4))
+            setPadding(dp(5), dp(3), dp(5), dp(3))
         }
         block.addView(text(title, 12, muted))
         val value = text("—", 18, ink, true)
