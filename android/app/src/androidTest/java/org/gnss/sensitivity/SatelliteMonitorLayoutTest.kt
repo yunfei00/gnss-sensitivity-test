@@ -43,6 +43,17 @@ class SatelliteMonitorLayoutTest {
         }
     }
 
+    @Test fun constellationNamesAreReadableAndKeepOriginalSvid() {
+        assertEquals("GPS 3", satelliteId(1, 3))
+        assertEquals("SBAS 120", satelliteId(2, 120))
+        assertEquals("GLONASS 24", satelliteId(3, 24))
+        assertEquals("QZSS 193", satelliteId(4, 193))
+        assertEquals("北斗 16", satelliteId(5, 16))
+        assertEquals("Galileo 12", satelliteId(6, 12))
+        assertEquals("NavIC 4", satelliteId(7, 4))
+        assertEquals("其他 10", satelliteId(0, 10))
+    }
+
     @Test fun eightGpsSignalsFitCompactTableAndRefreshWithoutDroppingRows() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
@@ -61,7 +72,7 @@ class SatelliteMonitorLayoutTest {
             assertEquals(8, table.childCount)
             assertTrue(summary.text.contains("可见 8 颗"))
             assertTrue(summary.text.contains("解算 4 颗"))
-            assertTrue(table.getChildAt(0).contentDescription.startsWith("G08"))
+            assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 8，"))
             assertTrue(table.getChildAt(0).contentDescription.contains("26.0 dB-Hz"))
             assertTrue(table.getChildAt(0).contentDescription.contains("历书 未知"))
             val firstRow = table.getChildAt(0)

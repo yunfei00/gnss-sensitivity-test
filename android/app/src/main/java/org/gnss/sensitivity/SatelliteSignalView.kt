@@ -15,11 +15,13 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private val ink = 0xff17283e.toInt()
     private val muted = 0xff50647b.toInt()
     private val good = 0xff12634c.toInt()
+    // Keep constellation names readable; reserve enough room for GLONASS + SVID.
+    private val satelliteColumnWidth = 92
     private val summary = cell(12, muted)
     private val empty = cell(13, muted)
     private val table = LinearLayout(context).apply { orientation = VERTICAL }
     private val headings = line().apply {
-        addView(fixedCell("卫星", 49, muted))
+        addView(fixedCell("卫星", satelliteColumnWidth, muted))
         addView(cell(11, muted).apply { text = "C/N₀ (dB-Hz)" }, LayoutParams(0, -2, 1f))
         for (label in listOf("星历", "历书", "解算")) addView(fixedCell(label, 37, muted))
     }
@@ -82,7 +84,11 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
 
     private inner class SignalRow {
         val view = line()
-        private val prn = fixedCell("", 49, ink).apply { setTypeface(typeface, Typeface.BOLD) }
+        private val prn = fixedCell("", satelliteColumnWidth, ink).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(3), 0, dp(2), 0)
+            setTypeface(typeface, Typeface.BOLD)
+        }
         private val bar = SignalBar(context)
         private val value = cell(12, ink).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -144,9 +150,15 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
 }
 
 internal fun satelliteId(constellation: Int, svid: Int): String {
-    val prefix = when (constellation) {
-        1 -> "G"; 2 -> "S"; 3 -> "R"; 4 -> "J"; 5 -> "C"; 6 -> "E"; 7 -> "I"
-        else -> "U$constellation-"
+    val name = when (constellation) {
+        1 -> "GPS"
+        2 -> "SBAS"
+        3 -> "GLONASS"
+        4 -> "QZSS"
+        5 -> "北斗"
+        6 -> "Galileo"
+        7 -> "NavIC"
+        else -> "其他"
     }
-    return prefix + svid.toString().padStart(2, '0')
+    return "$name $svid"
 }
