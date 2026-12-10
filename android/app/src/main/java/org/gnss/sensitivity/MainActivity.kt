@@ -469,7 +469,8 @@ class MainActivity : Activity() {
         satellites.render(display.satellites, viewState.stage, viewState.title, viewState.subtitle,
             if (viewState.stage == MonitorStage.IDLE) readyText else "", viewState.frozen,
             display.monitorId, display.satelliteFrameNs,
-            monitorVisible && !showDiagnostics && isResumedForMonitor())
+            monitorVisible && !showDiagnostics && isResumedForMonitor(),
+            if (preparing) progress?.group ?: 0 else 0)
         satellites.setAnimationAllowed(monitorVisible && !showDiagnostics && isResumedForMonitor() &&
             getSystemService(PowerManager::class.java)?.isInteractive == true)
         val valueColor = if (viewState.frozen) muted else ink
@@ -515,13 +516,14 @@ class MainActivity : Activity() {
     }
 
     private fun progressSummary(progress: TestProgress, fresh: Boolean, collecting: Boolean): String {
-        val prefix = listOfNotNull(progress.power?.let { String.format(Locale.ROOT, "%g dBm", it) },
-            progress.number?.let { "第${it}次" }).joinToString(" · ")
+        val prefix = listOfNotNull(progress.power?.let {
+            "${java.math.BigDecimal.valueOf(it).stripTrailingZeros().toPlainString()} dBm"
+        }, progress.number?.let { "第${it}次" }).joinToString(" · ")
         val stage = when {
             progress.stage in terminalStages -> progress.label
             !fresh -> "状态未更新"
-            collecting -> "正式采集"
-            else -> progress.label
+            collecting -> "6/8 正式采集"
+            else -> if (progress.group > 0) "${progress.group}/8 ${progress.label}" else progress.label
         }
         val wait = if (fresh && !collecting) progress.remaining(android.os.SystemClock.elapsedRealtime())?.let {
             if (it > 0) " · 约${it}s" else " · 等待确认"

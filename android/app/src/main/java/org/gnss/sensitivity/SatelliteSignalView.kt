@@ -51,12 +51,23 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private val emptySubtitle = cell(12, muted).apply { gravity = Gravity.CENTER }
     private val readiness = cell(12, good).apply { gravity = Gravity.CENTER }
     private val illustration = GnssIdleIllustration(context)
+    private val phaseSegments = (1..8).map { View(context) }
+    private val phaseStrip = LinearLayout(context).apply {
+        tag = "test_progress_strip"
+        gravity = Gravity.CENTER_VERTICAL
+        for ((index, segment) in phaseSegments.withIndex()) {
+            addView(segment, LayoutParams(0, dp(5), 1f).apply { if (index > 0) leftMargin = dp(3) })
+        }
+        visibility = View.GONE
+    }
+    private var previousGroup = -1
     private val empty = LinearLayout(context).apply {
         tag = "satellite_empty"
         orientation = VERTICAL
         gravity = Gravity.CENTER
         setPadding(dp(8), dp(4), dp(8), dp(8))
         addView(illustration, LayoutParams(-1, 0, 1f))
+        addView(phaseStrip, LayoutParams(-1, dp(5)).apply { bottomMargin = dp(6) })
         addView(emptyTitle, LayoutParams(-1, -2))
         addView(emptySubtitle, LayoutParams(-1, -2).apply { topMargin = dp(4) })
         addView(readiness, LayoutParams(-1, -2).apply { topMargin = dp(7) })
@@ -160,9 +171,19 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         frozen: Boolean = false,
         sessionId: String? = null,
         frameNs: Long? = null,
-        observeTrend: Boolean = true
+        observeTrend: Boolean = true,
+        progressGroup: Int = 0
     ) {
         stage = state
+        if (previousGroup != progressGroup) {
+            previousGroup = progressGroup
+            phaseStrip.visibility = if (progressGroup in 1..8) View.VISIBLE else View.GONE
+            phaseSegments.forEachIndexed { index, segment ->
+                // The active group is highlighted, not a percentage or assertion of completed downloads.
+                segment.background = rounded(if (index + 1 == progressGroup) 0xff2468c9.toInt() else 0xffcbd9e9.toInt(), 3)
+            }
+            phaseStrip.contentDescription = "当前阶段组 $progressGroup / 8"
+        }
         // Filter presentation only; keep the original receiver frames and used-in-fix evidence intact.
         val signals = satellites.filter { it.cn0.isFinite() && it.cn0 > 0.0 }.sortedByDescending { it.cn0 }
         val showRows = signals.isNotEmpty()
