@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -242,7 +243,7 @@ class MainActivity : Activity() {
             actions.addView(exportLogsButton, weighted())
             actions.addView(clearLogsButton, weighted())
             addView(actions)
-            addView(text("导出与清理需先结束任务、断开上位机并停止空闲服务。未全部确认传输的自动化任务完整保留；独立采集日志可选清理。", 12, muted))
+            addView(text("刷新统计、导出和清理需先结束任务、断开上位机并停止空闲服务。未全部确认传输的自动化任务完整保留；独立采集日志可选清理。", 12, muted))
         })
 
     }
@@ -328,15 +329,15 @@ class MainActivity : Activity() {
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
             "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
         val stats = logStats
-        records.show(if (stats == null) "自动化测试日志：—\n独立采集日志：—\n存储空间：—"
+        records.show(if (stats == null) "自动化测试日志：—\n独立采集日志：—\n存储空间：—\n停止采集服务后可刷新统计"
             else "自动化测试日志：${stats.automatic} 条\n独立采集日志：${stats.manual} 条\n" +
-                "尚未确认传输：${stats.unacknowledged} 条\n存储空间：${format(stats.bytes / 1048576.0, 2, " MB")}")
+                "尚未确认传输：${stats.unacknowledged} 条\n存储空间：${format(stats.bytes / 1048576.0, 2, " MB")}\n（最近一次刷新）")
         logError.show("最近异常：${readableReason(snapshot.lastError)}" + if (logMessage.isEmpty()) "" else "\n$logMessage")
         val idle = snapshot.activeRun == null && snapshot.activeAttempt == null && snapshot.preparedAttempt == null && !snapshot.manualActive
         val available = !logOperation && !requestingService && logAccess.canMaintain()
         exportLogsButton.isEnabled = available
         clearLogsButton.isEnabled = available
-        refreshLogsButton.isEnabled = !logOperation && idle && !snapshot.connected
+        refreshLogsButton.isEnabled = available
         stopIdleButton.isEnabled = !logOperation && running && idle && !snapshot.connected
 
     }
@@ -388,14 +389,17 @@ class MainActivity : Activity() {
     }
 
     private fun refreshLogStats() {
-        val snapshot = CollectorService.uiSnapshot
-        if (logOperation || snapshot.activeRun != null || snapshot.manualActive || snapshot.connected) return
+        if (logOperation || requestingService || !logAccess.beginMaintenance()) return
         logOperation = true
         val context = applicationContext
         Thread({
-            val result = runCatching {
-                if (!context.getDatabasePath(LOG_DATABASE).exists()) LogStatistics(0, 0, 0, 0)
-                else SQLiteJournal(context).use { it.statistics() }.copy(bytes = logFileBytes(context))
+            val result = try {
+                runCatching {
+                    if (!context.getDatabasePath(LOG_DATABASE).exists()) LogStatistics(0, 0, 0, 0)
+                    else SQLiteJournal(context).use { it.statistics() }.copy(bytes = logFileBytes(context))
+                }
+            } finally {
+                logAccess.endMaintenance()
             }
             ui.post {
                 logOperation = false
@@ -434,17 +438,22 @@ class MainActivity : Activity() {
 
     private fun confirmClearLogs() {
         if (!logAccess.canMaintain() || logOperation || requestingService) return
-        val clearManual = booleanArrayOf(false)
+        val clearManual = CheckBox(this).apply {
+            text = "同时删除所有独立采集历史日志（请先导出）"
+            isChecked = false
+        }
+        val choices = column().apply {
+            setPadding(dp(20), dp(6), dp(20), dp(6))
+            addView(clearManual)
+        }
         AlertDialog.Builder(this)
             .setTitle("清理历史日志")
             .setMessage("仅删除全部事件已被上位机确认的自动化任务。未确认的任务完整保留；建议先导出。操作不可撤销。")
-            .setMultiChoiceItems(arrayOf("同时删除所有独立采集历史日志（请先导出）"), clearManual) { _, _, checked ->
-                clearManual[0] = checked
-            }
+            .setView(choices)
             .setNegativeButton("取消", null)
             .setPositiveButton("确认清理") { _, _ ->
                 maintainLogs("正在清理日志…") { _, journal ->
-                    val result = journal.clearHistory(clearManual[0])
+                    val result = journal.clearHistory(clearManual.isChecked)
                     "已删除自动化 ${result.automatic} 条、独立采集 ${result.manual} 条。" +
                         (result.compactWarning?.let { "数据已删除，但空间整理失败：$it" } ?: "已整理数据库空间。")
                 }
