@@ -23,7 +23,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -189,6 +188,16 @@ class MainActivity : Activity() {
             backgroundStatus = text("", 13, muted)
             addView(backgroundStatus)
             addView(text("如灭屏后采集卡住，请在应用管理中检查「允许后台活动」。电池优化豁免不等同于厂商后台活动授权。", 13, muted))
+            addView(action("打开应用启动管理") {
+                val destination = openStartupManagement(this@MainActivity)
+                if (destination != StartupDestination.DIRECT) {
+                    Toast.makeText(this@MainActivity,
+                        if (destination == StartupDestination.APP_DETAILS)
+                            "系统不允许直接跳转，请在应用管理中关闭自动管理，开启允许后台活动"
+                        else "请在系统设置中搜索应用启动管理，关闭自动管理，开启允许后台活动",
+                        Toast.LENGTH_LONG).show()
+                }
+            })
             addView(action("打开本应用管理") {
                 runCatching {
                     startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -213,10 +222,11 @@ class MainActivity : Activity() {
             addView(records)
         })
         addView(card("Root 诊断").apply {
-            addView(text("用于需要芯片复位的机型准备。基础 GNSS 采集使用 Android 定位权限。", 13, muted))
+            addView(text("APP Root 与 ADB Shell Root 是独立权限。基础 GNSS 采集无需 Root。", 13, muted))
+            addView(text("本机检测仅验证 APP 能否以 UID 0 执行命令。如电脑 adb shell 已是 #，请在 Windows「设备调试 → Root 检测」确认 ADB Shell Root，或执行 adb shell id。", 12, muted))
             rootStatus = text("", 13, ink).also { it.setTextIsSelectable(true) }
             addView(rootStatus)
-            probe = action("检测 Root") {
+            probe = action("检测 APP Root") {
                 probing = true
                 render()
                 Thread({
@@ -310,7 +320,9 @@ class MainActivity : Activity() {
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
             "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
         records.show("已写入 ${display.recordCount} 条事件\n最近异常  ${readableReason(display.lastError)}")
-        rootStatus.show(if (probing) "正在检测 Root…" else CollectorService.rootEvidence)
+        rootStatus.show(if (probing) "正在检测 APP Root，请留意系统授权弹窗…" else
+            "APP 进程 UID：${android.os.Process.myUid()}\n" + CollectorService.rootEvidence +
+                "\nADB Shell Root：请从 Windows 设备调试检测（APP 无法自行确认）")
         probe.isEnabled = !probing
     }
 
@@ -357,15 +369,7 @@ class MainActivity : Activity() {
     }
 
     private fun probeRoot() {
-        CollectorService.rootEvidence = runCatching {
-            val process = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
-            try {
-                if (!process.waitFor(5, TimeUnit.SECONDS)) "su -c id: timeout"
-                else "su -c id: exit=${process.exitValue()}, ${process.inputStream.readBytes().decodeToString().trim()}"
-            } finally {
-                process.destroyForcibly()
-            }
-        }.getOrElse { "su -c id: ${it.message}" }
+        CollectorService.rootEvidence = probeAppRoot(android.os.Process.myUid(), ::runRootIdentity)
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
