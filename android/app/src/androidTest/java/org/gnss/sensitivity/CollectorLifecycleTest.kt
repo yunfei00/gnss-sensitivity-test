@@ -83,7 +83,7 @@ class CollectorLifecycleTest {
             }
             Socket("127.0.0.1", 18765).use { socket ->
                 socket.soTimeout = 5000
-                val request = envelope("HELLO", UUID.randomUUID().toString())
+                val request = envelope("HELLO", UUID.randomUUID().toString(), null, JSONObject())
                 socket.getOutputStream().bufferedWriter().apply {
                     write(request.toString() + "\n"); flush()
                 }
