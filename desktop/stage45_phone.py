@@ -18,6 +18,8 @@ ASSISTANCE_WAIT_S = 30.0
 HEARTBEAT_S = 3.0
 CELLULAR_RETRY_INTERVAL_S = 2.0
 CELLULAR_RECOVERY_TIMEOUT_S = 30.0
+LOCATION_READY_TIMEOUT_S = 5.0
+LOCATION_READY_POLL_S = 0.5
 POWER_FIELDS = ("screen_interactive", "display_state", "wake_lock_held", "power_save_mode",
                 "device_idle_mode", "battery_optimization_exempt", "charging", "battery_level",
                 "last_gnss_callback_elapsed_ns")
@@ -206,17 +208,66 @@ class UsbGnssAdapter:
             raise DeviceError("位置服务实际开关状态与配置不一致")
         return actual
 
-    def _idle_status(self, mode):
-        status = self.phone.command("PING")
-        self._record_status(status)
-        if self.monitor_power:
-            self._check_status(status)
-        if (status.get("ready") is not True or status.get("active_attempt") is not None
-                or status.get("local_stop") is True
-                or (self.instance_id is not None and status.get("instance_id") != self.instance_id)
-                or (self.run_id is not None and status.get("active_run") != self.run_id)):
-            raise DeviceError("手机未就绪、上一轮未结束或会话变化: " + mode)
-        return status
+    def _idle_status(self, mode, *, stage="启动准备检查", ready_wait_s=0):
+        # Only a temporary readiness failure immediately after enabling location may be retried.
+        # Never retry or repair a changed session, active/prepared attempt, manual task or local stop.
+        started = monotonic()
+        deadline = started + ready_wait_s
+        waiting = False
+        while True:
+            self._check_stop()
+            status = self.phone.command("PING")
+            self._record_status(status)
+            context = {
+                key: status.get(key, "MISSING") for key in (
+                    "ready", "location_fault", "manual_active", "active_attempt",
+                    "prepared_attempt", "active_run", "instance_id", "local_stop",
+                    "wake_lock_held", "last_error", "app_version")
+            }
+            context.update(expected_run=self.run_id, expected_instance=self.instance_id)
+            detail = json.dumps(context, ensure_ascii=False, sort_keys=True)
+            prefix = f"{stage}（{mode}）："
+            if self.monitor_power:
+                try:
+                    self._check_status(status)
+                except LinkError as exc:
+                    self.log(prefix + str(exc) + "；" + detail)
+                    raise LinkError(prefix + str(exc) + "；" + detail) from exc
+            if self.instance_id is not None and status.get("instance_id") != self.instance_id:
+                reason = "手机服务实例变化"
+            elif self.run_id is not None and status.get("active_run") != self.run_id:
+                reason = "手机测试会话变化"
+            elif status.get("local_stop") is True:
+                reason = "手机端已停止测试"
+            elif status.get("active_attempt") is not None:
+                reason = "上一轮试验尚未结束"
+            elif status.get("prepared_attempt") is not None:
+                reason = "手机仍有已准备但未执行的试验"
+            elif status.get("manual_active") is True:
+                reason = "手机仍在独立采集"
+            elif status.get("ready") is not True:
+                fault = status.get("location_fault")
+                reason = {"GPS_DISABLED": "系统定位或 GPS 尚未开启",
+                          "LOCATION_PERMISSION_LOST": "精确定位权限不可用"}.get(
+                              fault, "手机定位服务未就绪")
+                remaining = deadline - monotonic()
+                # Older APPs do not report location_fault. A literal false readiness with
+                # the same idle session is the only legacy case allowed to wait here.
+                if (status.get("ready") is False and fault in (None, "GPS_DISABLED")
+                        and remaining > 0 and ready_wait_s > 0):
+                    if not waiting:
+                        self.log(prefix + "等待定位服务恢复；" + detail)
+                    waiting = True
+                    self._wait_preparation(min(LOCATION_READY_POLL_S, remaining))
+                    continue
+                if waiting:
+                    reason += f"（恢复等待已达 {ready_wait_s:g} 秒）"
+            else:
+                if waiting:
+                    self.log(prefix + f"定位服务已恢复，等待 {monotonic() - started:.1f} 秒")
+                return status
+            self.log(prefix + reason + "；" + detail)
+            raise DeviceError(prefix + reason + "；" + detail)
 
     @staticmethod
     def _network_evidence(status):
@@ -296,13 +347,16 @@ class UsbGnssAdapter:
             self.restore_location = False
             # Android may clean up the HAL when location is off. Send the deletion
             # request after enabling it, before the assistance waiting window.
-            evidence["network_after_location_on"] = self._network_evidence(self._idle_status(mode))
+            ready_started = monotonic()
+            restored = self._idle_status(mode, stage="恢复定位后", ready_wait_s=LOCATION_READY_TIMEOUT_S)
+            evidence["location_ready_wait_s"] = round(monotonic() - ready_started, 3)
+            evidence["network_after_location_on"] = self._network_evidence(restored)
             self.log("恢复定位后网络状态: " + json.dumps(evidence["network_after_location_on"], ensure_ascii=False))
             self._shell("cmd", "location", "providers", "send-extra-command", "gps", "delete_aiding_data")
             evidence["aid_deletion"] = "REQUEST_SENT_HAL_UNVERIFIED"
             self.log(f"等待 SIM 网络辅助数据准备 {self.assistance_wait_s:g} 秒；此阶段不计入 TTFF")
             self._wait_preparation(self.assistance_wait_s)
-            after = self._idle_status(mode)
+            after = self._idle_status(mode, stage="辅助数据等待结束后")
             evidence["network_after"] = self._network_evidence(after)
             try:
                 after, recovered = self._wait_cellular(after, "辅助准备后", mode, evidence["network_recovery"])
@@ -315,7 +369,7 @@ class UsbGnssAdapter:
                 self.notify("CELLULAR_ASSISTANCE_WAIT", {"seconds": self.assistance_wait_s})
                 self.log(f"蜂窝网络恢复后重新等待辅助数据 {self.assistance_wait_s:g} 秒")
                 self._wait_preparation(self.assistance_wait_s)
-                after = self._idle_status(mode)
+                after = self._idle_status(mode, stage="蜂窝网络恢复并等待辅助数据后")
             evidence["network_after"] = self._network_evidence(after)
             self._require_cellular(after, "辅助准备后")
             evidence["cellular_after"] = True
@@ -345,7 +399,7 @@ class UsbGnssAdapter:
             raise DeviceError("本轮启动模式与运行配置不一致")
         self.prepared = None
         self._check_stop()
-        status = self._idle_status(mode)
+        status = self._idle_status(mode, stage="本轮开始前")
         attempt_id = str(uuid4())
         self.sample_attempt = attempt_id
         self.power_anchor = status.get("power_sample_elapsed_ns")
@@ -402,7 +456,7 @@ class UsbGnssAdapter:
                 raise LinkError("收到重复试验最终结果")
             if results:
                 payload = results[0]["payload"].copy()
-                status = self._idle_status(self.startup_mode)
+                status = self._idle_status(self.startup_mode, stage="收到本轮最终结果后")
                 if self.startup_mode in ("COLD", "AGPS"):
                     self._require_cellular(status, "定位后")
                 attach_satellite_frame(payload, satellite_frames)

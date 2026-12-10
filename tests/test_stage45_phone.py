@@ -107,7 +107,7 @@ def test_cellular_recovery_rechecks_and_keeps_audit(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "monotonic", lambda: clock[0])
     monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     statuses = iter([cellular_status(False), cellular_status(True)])
-    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses))
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode, **kwargs: next(statuses))
     audit = []
     status, recovered = adapter._wait_cellular(cellular_status(False), "辅助准备前", "COLD", audit)
     assert recovered and status["cellular_default_network"] is True
@@ -157,9 +157,71 @@ def test_cold_recovery_after_preparation_repeats_assistance_wait(tmp_path, monke
     monkeypatch.setattr(adapter, "_location", lambda mode: str(mode))
     monkeypatch.setattr(adapter, "_shell", lambda *args: "")
     statuses = iter([cellular_status(True), cellular_status(False), cellular_status(True), cellular_status(True)])
-    monkeypatch.setattr(adapter, "_idle_status", lambda mode: next(statuses))
+    monkeypatch.setattr(adapter, "_idle_status", lambda mode, **kwargs: next(statuses))
     evidence = json.loads(adapter._auto_cold("COLD", "attempt", cellular_status(True)))
     assert waits == [2, 30, 2, 30]
     assert evidence["network_recovery"][1]["recovered"]
     assert evidence["cellular_before"] and evidence["cellular_after"]
     assert "CELLULAR_ASSISTANCE_WAIT" in updates
+
+
+def test_location_restore_waits_only_for_transient_readiness(tmp_path, monkeypatch):
+    import desktop.stage45_phone as module
+    clock = [0.0]
+    logs = []
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None, log=logs.append)
+    adapter.run_id, adapter.instance_id = "run", "instance"
+    adapter.monitor_power = True
+    base = {"active_run": "run", "instance_id": "instance", "wake_lock_held": True,
+            "active_attempt": None, "manual_active": False}
+    states = iter([{**base, "ready": False, "location_fault": "GPS_DISABLED"},
+                   {**base, "ready": False, "location_fault": "GPS_DISABLED"},
+                   {**base, "ready": True, "location_fault": None}])
+    class Phone:
+        def command(self, kind):
+            assert kind == "PING"
+            return next(states)
+    adapter.phone = Phone()
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    assert adapter._idle_status("COLD", stage="恢复定位后", ready_wait_s=5)["ready"]
+    assert clock[0] == 1
+    assert any("定位服务已恢复" in line for line in logs)
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"active_attempt": "previous"}, "上一轮试验尚未结束"),
+    ({"prepared_attempt": "previous"}, "已准备但未执行"),
+    ({"manual_active": True}, "独立采集"),
+    ({"instance_id": "new"}, "实例变化"),
+    ({"active_run": "new"}, "会话变化"),
+    ({"local_stop": True}, "已停止"),
+    ({"location_fault": "LOCATION_PERMISSION_LOST"}, "精确定位权限"),
+    ({"ready": "false"}, "未就绪"),
+])
+def test_location_restore_never_waits_for_wrong_session_or_busy_phone(tmp_path, monkeypatch, changes, message):
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    adapter.run_id, adapter.instance_id = "run", "instance"
+    status = {"active_run": "run", "instance_id": "instance", "ready": False,
+              "active_attempt": None, **changes}
+    class Phone:
+        def command(self, kind):
+            return status
+    adapter.phone = Phone()
+    def unexpected_wait(seconds):
+        pytest.fail("Busy/invalid session must not be retried")
+    monkeypatch.setattr(adapter, "_wait_preparation", unexpected_wait)
+    with pytest.raises(DeviceError, match=message):
+        adapter._idle_status("COLD", stage="恢复定位后", ready_wait_s=5)
+
+
+def test_location_restore_timeout_remains_invalid(tmp_path, monkeypatch):
+    import desktop.stage45_phone as module
+    clock = [0.0]
+    adapter = UsbGnssAdapter(None, "adb", tmp_path / "audit.sqlite", None)
+    adapter.phone = FakePhone(ready=False)
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(adapter, "_wait_preparation", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    with pytest.raises(DeviceError, match="恢复等待已达 5 秒"):
+        adapter._idle_status("COLD", stage="恢复定位后", ready_wait_s=5)
+    assert clock[0] == 5
