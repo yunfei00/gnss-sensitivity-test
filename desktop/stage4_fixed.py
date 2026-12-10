@@ -212,15 +212,21 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
     _persist(path, record)
     gss_touched = phone_touched = False
     power = plan.power_dbm
+    phase = "仪表预检"
     try:
         stop.check()
+        notify("PHASE", {"stage": "POWER", "detail": phase})
         record["instrument"] = gss.preflight()
         stop.check()
+        phase = "初始化手机任务"
+        notify("PHASE", {"stage": "CHECK", "detail": phase})
         phone_touched = True
         record["phone"] = phone.preflight()
         _persist(path, record)
         stop.check()
         gss_touched = True
+        phase = "场景准备与时间对齐"
+        notify("PHASE", {"stage": "ALIGN", "detail": phase})
         _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES, 0, 1)
         _progress(phone, "POWER", detail="准备仪表场景与时间对齐")
         gss.start_scenario(plan.scenario_id)
@@ -250,6 +256,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             _persist(path, record)
             notify("LEVEL", level.copy())
             try:
+                phase = "设定及核验功率"
+                notify("PHASE", {"stage": "POWER", "detail": phase})
                 _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES,
                                   0, len(record["levels"]))
                 _progress(phone, "POWER", detail="设置仪表功率")
@@ -284,6 +292,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 _progress_context(phone, power, number, plan.quick_count if plan.mode == "quick" else SAMPLES,
                                   level["valid"], len(record["levels"]))
                 notify("TRIAL", {"power_dbm": power, "number": number, "started_monotonic": started})
+                phase = "执行单轮采集与判定"
+                notify("PHASE", {"stage": "ACQUIRE", "detail": phase})
                 verdict, raw, fault = _attempt(config, power, gss, phone, stop)
                 item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
                         "elapsed_s": round(monotonic() - started, 3), "raw": raw,
@@ -393,6 +403,10 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         reason = "TASK_TIMEOUT" if isinstance(exc, UserStop) and not stop.event.is_set() and stop.is_set() else str(exc)
         record["status"] = "STOPPED" if isinstance(exc, UserStop) and reason == "USER_STOP" else "PAUSED"
         record["reason"] = reason
+        if record["status"] == "PAUSED":
+            record["failure_stage"] = getattr(phone, "progress_stage", None) if phase == "执行单轮采集与判定" else phase
+            record["failure_stage"] = record["failure_stage"] or phase
+            notify("PHASE", {"stage": "ERROR", "detail": f"{record['failure_stage']} · {reason}"})
         _progress(phone, "STOPPED" if record["status"] == "STOPPED" else "ERROR",
                   detail=reason, terminal=True)
         if plan.quick_sweep:

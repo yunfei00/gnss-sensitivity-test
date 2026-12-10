@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGrid
 
 from .cn0_history import (attempt_plot_data, load_history, satellite_label,
                           satellite_runs, time_label)
+from .theme import current_theme, semantic_color
 
 
 class HistoryPlot(QWidget):
@@ -103,7 +104,7 @@ class HistoryPlot(QWidget):
             p.drawLine(QPointF(xx, top), QPointF(xx, bottom))
             status = point["status"]
             if status in ("FAIL", "INVALID"):
-                pen = QPen(QColor("#dc2626" if status == "FAIL" else "#d97706"))
+                pen = QPen(semantic_color(current_theme(self), status))
                 pen.setStyle(Qt.PenStyle.DashLine)
                 p.setPen(pen)
                 p.drawLine(QPointF(xx, top), QPointF(xx, bottom))

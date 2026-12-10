@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .presentation import quantity, reason_text
+from .theme import current_theme, semantic_color
 
 STYLE = """
 QMainWindow, QDialog, QWidget#workspace { background: #eef2f7; color: #17283e; }
@@ -111,7 +112,8 @@ def screenshot_cell(row):
     if relative:
         cell = QTableWidgetItem("查看截图")
         cell.setData(Qt.ItemDataRole.UserRole, relative)
-        cell.setForeground(QColor("#1956a5"))
+        cell.setData(Qt.ItemDataRole.UserRole + 1, "LINK")
+        cell.setForeground(semantic_color(current_theme(None), "LINK"))
         font = cell.font()
         font.setUnderline(True)
         cell.setFont(font)

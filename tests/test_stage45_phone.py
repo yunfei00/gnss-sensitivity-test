@@ -112,7 +112,7 @@ def test_cellular_recovery_rechecks_and_keeps_audit(tmp_path, monkeypatch):
     status, recovered = adapter._wait_cellular(cellular_status(False), "辅助准备前", "COLD", audit)
     assert recovered and status["cellular_default_network"] is True
     assert clock[0] == 4
-    assert [kind for kind, _ in updates] == ["CELLULAR_WAIT", "CELLULAR_WAIT", "CELLULAR_RECOVERED"]
+    assert [kind for kind, _ in updates] == ["PHASE", "CELLULAR_WAIT", "CELLULAR_WAIT", "CELLULAR_RECOVERED"]
     assert [item["elapsed_s"] for item in audit[0]["checks"]] == [0, 2, 4]
 
 

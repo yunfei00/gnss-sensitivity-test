@@ -1,5 +1,7 @@
 # 数据、报告与验收
 
+v0.3.0 无硬件验收包括 pytest、真实 PySide6 渲染的主题与操作界面、Windows 打包冒烟、Android 单元测试/Lint/APK 和 Android 模拟器。截图与报告均标识 MOCK。完整真机及射频闭环另按现场操作卡逐项验收。
+
 ## 数据模型
 run(id, started_utc, scenario_id, scenario_hash, reference_lat, reference_lon, startup_mode, software_versions, connection_mode, lte_evidence, calibration_ref, mock_flag)
 level(id, run_id, set_power_dbm, readback_dbm, valid_count, pass_count, status)

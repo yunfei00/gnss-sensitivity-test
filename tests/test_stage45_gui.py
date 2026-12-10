@@ -42,8 +42,8 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert window.tabs.currentWidget() is page
         assert window.height() == 470
-        assert not page.findChildren(QSplitter)
-        assert all(not area.isVisible() for area in page.findChildren(QScrollArea))
+        assert page.findChildren(QSplitter) == [page.workspace_splitter]
+        assert page.config_view.isVisible() and page.page_view.isVisible()
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
         assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
         assert page.attempts.isVisible()
@@ -68,12 +68,17 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.quick_stop.isVisible()
         assert page.attempts.height() >= 65
+        assert page.attempts.isColumnHidden(7) and page.attempts.isColumnHidden(9)
+        for column in (7, 9):
+            page.attempts.setColumnHidden(column, False)
         assert page.attempts.columnWidth(7) >= 180
         assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
         assert page.attempts.columnWidth(9) >= 280
+        for column in (7, 9):
+            page.attempts.setColumnHidden(column, True)
         assert page.attempts.horizontalHeader().visualIndex(10) == 3
-        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
-        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
+        page.config_view.ensureWidgetVisible(page.quick_stop, 0, 0)
+        assert page.config_view.viewport().rect().contains(page.quick_stop.mapTo(page.config_view.viewport(), page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
         quick_button = next(button for button in page.quick_actions if button.text() == "开始快速测试")
         page.fields["target"].setText("invalid")
@@ -144,6 +149,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert "已完成" in window.state.text()
         assert report != page.report and report.is_file() and page.report.is_file()
         window.tabs.setCurrentWidget(window.history_page)
+        wait_for(app, lambda: window.history.rowCount() == 2)
         assert window.history.rowCount() == 2
         assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()

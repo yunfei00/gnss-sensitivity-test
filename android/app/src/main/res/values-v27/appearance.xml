@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="GnssBLUE" parent="GnssBLUEBase">
+        <item name="android:navigationBarColor">#edf3fb</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="GnssSPACE" parent="GnssSPACEBase">
+        <item name="android:navigationBarColor">#080f1c</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="GnssWHITE" parent="GnssWHITEBase">
+        <item name="android:navigationBarColor">#f3f4f6</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="GnssPINK" parent="GnssPINKBase">
+        <item name="android:navigationBarColor">#fff3f7</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

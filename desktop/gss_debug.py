@@ -2,10 +2,12 @@
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QSettings
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QComboBox, QPushButton, QLabel, QPlainTextEdit, QMessageBox, QDoubleSpinBox, QToolButton, QFrame)
 from .gss_versions import DIALECTS
 from .gss_remote import exchange, render_command, describe_response, XML_END, run_operation
+from .gss_remote import STATES
+from .widgets import card, label, scroll
 
 OPERATIONS = (("identify", "型号 / 版本"), ("state", "查询状态"),
               ("current", "当前场景"), ("scenario", "加载场景"), ("trigger", "软件触发模式"), ("start", "启动场景"), ("stop", "停止场景"),
@@ -41,14 +43,21 @@ class GssDebugPage(QWidget):
         super().__init__()
         self.window = window
         self.worker = None
+        self.rf_active = False
+        self.stop_pending = False
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "GNSS-Sensitivity", "GSS7000")
         legacy = QSettings("GNSS-Sensitivity", "GSS7000")
         for key in legacy.allKeys():
             if not self.settings.contains(key):
                 self.settings.setValue(key, legacy.value(key))
         self.settings.sync()
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("独立 TCP 调试：每条命令新建连接；须核对现场协议。发送成功不等于 RF 状态已验证。"))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        content.setMinimumHeight(480)
+        outer.addWidget(scroll(content))
+        layout = QVBoxLayout(content)
+        layout.addWidget(label("GSS7000 仪表控制", "heading"))
         layout.setSpacing(5)
         layout.setContentsMargins(8, 8, 8, 8)
         self.host = QLineEdit(str(self.settings.value("host", "")))
@@ -76,15 +85,21 @@ class GssDebugPage(QWidget):
                 else:
                     row.addWidget(item)
             return row
-        layout.addLayout(line("IP / 主机", (self.host, 1), "端口", self.port, "版本", self.version))
+        connection, connection_body = card("连接与仪表状态")
+        connection_body.addLayout(line("IP / 主机", (self.host, 1), "端口", self.port, "版本", self.version))
+        self.connection_state = label("未检查 · 按命令建立临时 TCP", "muted", True)
+        self.identity = label("仪表身份、场景与起始时间待查询", "muted", True)
+        connection_body.addWidget(self.connection_state)
+        connection_body.addWidget(self.identity)
+        layout.addWidget(connection)
         settings_row = line("发送结束符", self.tx, "响应结束符", self.rx)
         self.rx.setToolTip("无 = 不读回")
         settings_row.addStretch()
-        layout.addLayout(settings_row)
         self.advanced = QFrame()
         advanced_layout = QVBoxLayout(self.advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.setSpacing(4)
+        advanced_layout.addLayout(settings_row)
         self.operation = QComboBox()
         for key, title in OPERATIONS:
             self.operation.addItem(title, key)
@@ -117,12 +132,17 @@ class GssDebugPage(QWidget):
             widget.clicked.connect(lambda checked=False, k=key: self.quick(k))
             self.quick_buttons[key] = widget
             return widget
-        layout.addLayout(line(button("连接 / 状态", "state"), button("仪表信息", "identify"),
+        connection_body.addLayout(line(button("检查状态", "state"), button("仪表信息", "identify"),
                               button("当前场景", "current"), button("场景时间", "time")))
         self.scenario_path = QLineEdit(str(self.settings.value("scenario_path", "")))
         self.scenario_path.setPlaceholderText("仪表上的场景完整路径")
-        layout.addLayout(line("场景", (self.scenario_path, 1), button("加载", "scenario"),
-                              button("启动", "start"), button("停止并复位", "stop")))
+        scenario, scenario_body = card("场景控制")
+        scenario_body.addLayout(line((self.scenario_path, 1), button("加载", "scenario"),
+                                    button("启动", "start"), button("停止并复位", "stop")))
+        align = QPushButton("对齐工作台场景时间")
+        align.clicked.connect(lambda: self.window.stage45_page.begin("time_sync"))
+        scenario_body.addWidget(align)
+        layout.addWidget(scenario)
         self.power = QDoubleSpinBox()
         self.power.setRange(-200, 100)
         self.power.setSuffix(" dB")
@@ -130,10 +150,14 @@ class GssDebugPage(QWidget):
         self.svid = QLineEdit("23")
         self.svid.setMaximumWidth(55)
         self.svid.setToolTip("仅用于指定卫星功率读回，不影响全部 GPS 功率设置")
-        layout.addLayout(line("GPS 参考功率", self.power, button("设置全部 GPS", "power"),
-                              "读回 SVID", self.svid, button("读取功率", "read_power")))
+        power, power_body = card("功率控制 · 仪表参考 dB")
+        power_body.addLayout(line(self.power, button("设置全部 GPS", "power"),
+                                  "读回 SVID", self.svid, button("读取功率", "read_power")))
         self.power_status = QLabel("已确认设置值：未知（非仪表读回）")
-        layout.addWidget(self.power_status)
+        power_body.addWidget(self.power_status)
+        self.power_context = label("目标 dBm 和校准推算在测试工作台显示；本页参考值使用 dB。", "muted", True)
+        power_body.addWidget(self.power_context)
+        layout.addWidget(power)
         self.advanced_toggle = QToolButton()
         self.advanced_toggle.setText("展开高级指令调试")
         self.advanced_toggle.setCheckable(True)
@@ -144,8 +168,20 @@ class GssDebugPage(QWidget):
         layout.addWidget(self.advanced)
         self.advanced.hide()
         self.output = QPlainTextEdit()
+        self.output.setProperty("role", "terminal")
         self.output.setReadOnly(True)
         self.output.setMaximumBlockCount(2000)
+        log_actions = QHBoxLayout()
+        self.log_filter = QComboBox()
+        self.log_filter.addItems(["全部通信", "仅 TX", "仅 RX", "仅异常"])
+        self.log_filter.currentIndexChanged.connect(self.render_output)
+        log_actions.addWidget(self.log_filter)
+        copy = QPushButton("复制通信日志")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.output.toPlainText()))
+        log_actions.addWidget(copy)
+        log_actions.addStretch(1)
+        layout.addLayout(log_actions)
+        self.lines = []
         layout.addWidget(self.output, 1)
         self.version.currentTextChanged.connect(self.version_changed)
         self.host.textChanged.connect(self.invalidate_power)
@@ -175,11 +211,13 @@ class GssDebugPage(QWidget):
         self.settings.setValue("version", self.version.currentText())
         self.invalidate_power()
         self.quick_buttons["read_power"].setEnabled(DIALECTS[self.version.currentText()].read_power)
+        self.quick_buttons["read_power"].setToolTip("返回版本支持的卫星读回" if DIALECTS[self.version.currentText()].read_power
+                                                    else "当前版本无已验证的远程功率查询")
         self.svid.setEnabled(DIALECTS[self.version.currentText()].read_power)
         self.load_template()
 
-    def quick(self, key):
-        if self.worker is not None or self.window.worker is not None:
+    def quick(self, key, confirmed=False):
+        if self.worker is not None or self.window.worker is not None or self.window.stage45_page.worker is not None or self.window.debug_page.worker is not None:
             return
         try:
             host, port = self.host.text().strip(), int(self.port.text())
@@ -205,11 +243,13 @@ class GssDebugPage(QWidget):
                 commands = [dialect.power_query(svid)]
             elif key == "time":
                 commands = [dialect.time_command]
-            if key in ("scenario", "start", "stop", "power") and QMessageBox.question(self, "确认操作", "确认屏蔽环境、场景及功率单位后执行？") != QMessageBox.StandardButton.Yes:
+            if not confirmed and key in ("scenario", "start", "stop", "power") and QMessageBox.question(self, "确认操作", "确认屏蔽环境、场景及功率单位后执行？") != QMessageBox.StandardButton.Yes:
                 return
             self.invalidate_power()
             self.append("版本: " + dialect.version)
             self.worker = Probe((host, port, ENDS[self.tx.currentText()], commands, expected, True))
+            self.connection_state.setText("正在通信…")
+            self.worker.success.connect(lambda state, data: self.show_response(key, state, data))
             if key == "power":
                 value = self.power.value()
                 self.worker.success.connect(lambda state, data: self.power_status.setText(f"已确认设置值：{value:g} dB（非仪表读回）"))
@@ -260,7 +300,17 @@ class GssDebugPage(QWidget):
 
     def append(self, message):
         line = datetime.now().isoformat(timespec="seconds") + " " + message
-        self.output.appendPlainText(line)
+        kind = ("tx" if message.startswith(("TX", "发送")) else "rx" if message.startswith(("RX", "响应", "PASS"))
+                else "error" if message.startswith("FAIL") else "note")
+        self.lines.append((kind, line))
+        if len(self.lines) > 2000:
+            del self.lines[:-2000]
+        if self.log_filter.currentIndex() in (0, ("note", "tx", "rx", "error").index(kind)):
+            self.output.appendPlainText(line)
+        if message.startswith("FAIL"):
+            self.connection_state.setText("通信或操作异常 · " + message)
+        elif message.startswith("响应:"):
+            self.connection_state.setText("本次收到原始响应 · TCP 已释放")
         try:
             path = Path("results/gss-debug/commands.log")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,11 +319,15 @@ class GssDebugPage(QWidget):
         except OSError as exc:
             self.output.appendPlainText("日志保存失败: " + str(exc))
 
+    def render_output(self, index):
+        kind = (None, "tx", "rx", "error")[index]
+        self.output.setPlainText("\n".join(line for category, line in self.lines if kind is None or category == kind))
+
     def refresh(self, busy):
         self.setEnabled(not busy and self.worker is None)
 
     def submit(self, command):
-        if self.worker is not None or self.window.worker is not None:
+        if self.worker is not None or self.window.worker is not None or self.window.stage45_page.worker is not None or self.window.debug_page.worker is not None:
             return
         try:
             port = int(self.port.text())
@@ -293,6 +347,7 @@ class GssDebugPage(QWidget):
         self.worker = Probe((self.host.text().strip(), port, command,
                              ENDS[self.tx.currentText()], XML_END if self.rx.currentText() == "XML" else ENDS[self.rx.currentText()]))
         self.worker.result.connect(self.append)
+        self.connection_state.setText("正在通信…")
         self.worker.finished.connect(self.done)
         self.window.set_busy(False)
         self.worker.start()
@@ -300,6 +355,29 @@ class GssDebugPage(QWidget):
     def done(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
+        if self.stop_pending:
+            self.stop_pending = False
+            self.quick("stop", confirmed=True)
+            if self.worker is not None:
+                return
         self.window.set_busy(self.window.worker is not None)
         if getattr(self.window, "closing", False):
             self.window.close()
+
+    def show_response(self, key, state, data):
+        if key in {"state", "current", "scenario", "start", "stop"}:
+            self.rf_active = state in (4, 5, 7) if key != "stop" else state != 2
+        self.connection_state.setText(f"最近通信 {datetime.now():%H:%M:%S} · 状态 {state} {STATES.get(state, '未知')} · 临时 TCP 已释放")
+        if key in {"identify", "current", "time", "read_power"}:
+            target = {"identify": "仪表身份", "current": "场景", "time": "场景起始时间", "read_power": "功率原始读回"}[key]
+            self.identity.setText(f"{target} · {data or '无返回值'}")
+            self.identity.setToolTip(self.identity.text())
+
+    def safe_stop(self):
+        if QMessageBox.question(self, "GSS7000 安全停止", "停止当前仪表场景并核对是否返回就绪状态？") != QMessageBox.StandardButton.Yes:
+            return
+        if self.worker is not None:
+            self.stop_pending = True
+            self.connection_state.setText("安全停止已排队 · 当前指令结束后执行")
+        else:
+            self.quick("stop", confirmed=True)

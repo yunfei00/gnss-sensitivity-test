@@ -67,6 +67,7 @@ class UsbGnssAdapter:
 
     def progress(self, stage, *, detail="", wait_s=None, verdict=None, terminal=False):
         """Negotiated display-only PING payload; no extra socket or GNSS request."""
+        self.notify("PHASE", {"stage": stage, "detail": detail, "wait_s": wait_s})
         if not self.progress_supported or not self.configured or self.phone is None:
             return
         self.progress_sequence += 1
@@ -79,12 +80,23 @@ class UsbGnssAdapter:
                 "detail": str(detail)[:500], "wait_s": wait_s, "verdict": verdict,
                 "failed_stage": failed_stage}
         try:
-            status = self.phone.command("PING", payload={"test_progress": data})
+            try:
+                status = self.phone.command("PING", payload={"test_progress": data})
+            except LinkError:
+                raise
+            except DeviceError as exc:
+                # A correlated ERROR may only reject the optional display payload.
+                self.log(f"手机阶段展示被拒绝 [{stage}]: {exc}；使用普通 PING 复核")
+                status = self.phone.command("PING")
+                self.progress_supported = False
             self._record_status(status)
             if self.monitor_power:
                 self._check_status(status)
+            elif (status.get("instance_id") != self.instance_id or status.get("active_run") != self.run_id
+                  or status.get("local_stop") is True):
+                raise LinkError("手机服务实例或任务状态变化")
         except (DeviceError, OSError) as exc:
-            self.log("手机进度同步失败: " + str(exc))
+            self.log(f"手机进度同步失败 [{stage}]: {exc}")
             if not terminal:
                 raise
 

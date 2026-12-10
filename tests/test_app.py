@@ -104,7 +104,8 @@ def test_usb_discovery_selection_and_hotplug(app, console):
 def test_real_config_requires_device(console):
     window, _ = console
     assert not window.start.isEnabled()
-    assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == ["测试工作台", "历史与报告", "设备调试", "GSS7000 调试"]
+    assert [button.text() for _, button in window.nav_buttons] == ["测试工作台", "手机调试", "仪表调试", "历史与报告", "设备状态"]
+    assert not window.tabs.tabBar().isVisible()
     assert not hasattr(window, "configuration")
     assert not hasattr(window, "resume")
 
@@ -139,7 +140,7 @@ def test_toolbar_always_uses_workbench(console, monkeypatch):
     assert window.tabs.currentWidget() is window.stage45_page
 
 
-def test_history_cn0_tab_uses_selected_record(console, tmp_path):
+def test_history_cn0_tab_uses_selected_record(console, tmp_path, app):
     import json
     window, _ = console
     root = tmp_path / "history-fixture"
@@ -158,6 +159,7 @@ def test_history_cn0_tab_uses_selected_record(console, tmp_path):
     window.stage45_page.fields["folder"].setText(str(root))
     window.tabs.setCurrentWidget(window.history_page)
     window.report_tabs.setCurrentWidget(window.history_cn0)
+    wait_for(app, lambda: len(window.entries) == 2)
     assert window.report_tabs.tabText(2) == "C/N₀ 趋势"
     assert len(window.entries) == 2
     for index in range(2):

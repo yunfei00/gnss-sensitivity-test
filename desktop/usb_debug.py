@@ -5,13 +5,16 @@ from threading import Event
 from time import monotonic
 from uuid import uuid4
 
-from PySide6.QtCore import QThread, Signal, QSettings
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QPlainTextEdit, QLabel, QGridLayout, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit
+from PySide6.QtCore import QThread, Signal, QSettings, Qt
+from PySide6.QtWidgets import QApplication, QComboBox, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QPlainTextEdit, QLabel, QGridLayout, QSplitter, QLineEdit
 
 from .adb import run_adb
 from .core import LinkError
 from .protocol import EVENTS, envelope, validate
 from .transports import AdbTransport
+from .widgets import card, label, scroll, table
+from .operator_views import MetricPlot, fill_satellites
+from .satellite_cn0 import average_cn0
 
 
 def exchange(transport, run, kind, seq, attempt=None, payload=None):
@@ -83,7 +86,10 @@ class DebugWorker(QThread):
             nonlocal seq
             seq += 1
             self.usb.check()
-            return exchange(transport, run, kind, seq, attempt, payload)
+            self.log.emit("TX " + kind)
+            response = exchange(transport, run, kind, seq, attempt, payload)
+            self.log.emit("RX " + kind)
+            return response
 
         def fetch(out, *, limit=30, cleanup=False):
             nonlocal cursor, final_result_seen
@@ -186,7 +192,7 @@ class DebugWorker(QThread):
                     self.log.emit(outcome)
             self.log.emit("本地日志: " + str(path))
         except Exception as exc:
-            outcome = "操作失败"
+            outcome = "通信异常" if isinstance(exc, (LinkError, OSError)) else "操作失败"
             self.phase.emit(outcome)
             self.log.emit("错误: " + str(exc))
         finally:
@@ -219,9 +225,15 @@ class UsbDebugPage(QWidget):
         super().__init__()
         self.window = window
         self.worker = None
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("真实 USB 手机独立调试（无需仪器，不产生灵敏度结果）"))
-        layout.addWidget(QLabel("选择顶部 USB 设备；手机授权精确定位并手动启动 USB 采集服务。"))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        content.setMinimumHeight(475)
+        outer.addWidget(scroll(content))
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(5)
+        layout.addWidget(label("手机定位监控", "heading"))
         self.settings = QSettings("GNSS", "SensitivityTest")
         reference_row = QHBoxLayout()
         self.ref_lat = QLineEdit(str(self.settings.value("usb_debug/reference_lat", "")))
@@ -244,38 +256,93 @@ class UsbDebugPage(QWidget):
         row.addWidget(self.stop_button)
         layout.addLayout(row)
         self.values = {}
+        overview = QHBoxLayout()
         for title, fields in (
             ("设备状态", (("phase", "运行状态"), ("model", "手机型号"),
                          ("android_version", "Android 版本"), ("app_version", "APP 版本"),
                          ("ready", "定位就绪"), ("shell_root", "ADB Root"),
-                         ("root", "APP Root"), ("last_error", "手机最近异常"))),
+                         ("serial", "USB 序列号"), ("adb", "ADB"), ("root", "APP Root"),
+                         ("network", "LTE/网络"), ("wake_lock_held", "WakeLock"),
+                         ("display_state", "屏幕"), ("last_error", "最近异常"))),
             ("实时定位", (("ttff_s", "TTFF (s)"), ("used_in_fix", "解算卫星"),
                          ("latitude", "纬度"), ("longitude", "经度"),
                          ("satellite_count", "可见信号数"), ("horizontal_error_m", "定位误差 (m)"), ("result", "采集结果"))),
         ):
-            group = QGroupBox(title)
-            grid = QGridLayout(group)
+            group, section = card(title)
+            section.setContentsMargins(7, 5, 7, 5)
+            grid = QGridLayout()
             for i, (key, caption) in enumerate(fields):
                 value = QLabel("—")
-                value.setWordWrap(True)
                 self.values[key] = value
                 grid.addWidget(QLabel(caption), i // 2, (i % 2) * 2)
                 grid.addWidget(value, i // 2, (i % 2) * 2 + 1)
-            layout.addWidget(group)
-        self.satellites = QTableWidget(0, 4)
-        self.satellites.setHorizontalHeaderLabels(["卫星系统", "编号", "C/N₀ (dB-Hz)", "参与解算"])
-        self.satellites.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.satellites.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self.satellites, 2)
-        layout.addWidget(QLabel("通信与运行日志"))
+            section.addLayout(grid)
+            overview.addWidget(group, 1)
+        layout.addLayout(overview)
+        self.signal_stats = label("平均 —  ·  解算平均 —  ·  最强 —  ·  最弱 —", "muted")
+        layout.addWidget(self.signal_stats)
+        self.satellites = table(("卫星系统", "SVID", "C/N₀", "信号", "解算", "星历", "历书"))
+        self.plot = MetricPlot()
+        self.trend = []
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.satellites)
+        split.addWidget(self.plot)
+        split.setSizes([220, 145])
+        layout.addWidget(split, 1)
+        log_button = QPushButton("通信日志")
+        log_button.setCheckable(True)
+        layout.addWidget(log_button)
+        self.log_panel = QWidget()
+        logs = QVBoxLayout(self.log_panel)
+        actions = QHBoxLayout()
+        self.log_filter = QComboBox()
+        self.log_filter.addItems(["全部日志", "仅错误", "命令", "响应", "GNSS 事件"])
+        self.log_filter.currentIndexChanged.connect(self.render_logs)
+        self.log_lines = []
+        actions.addWidget(self.log_filter)
+        for title, callback in (("清空显示", self.clear_logs), ("复制", self.copy_logs), ("打开日志目录", self.open_logs)):
+            button = QPushButton(title)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        logs.addLayout(actions)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
+        self.output.setProperty("role", "terminal")
         self.output.setMaximumBlockCount(2000)
-        layout.addWidget(self.output, 1)
+        logs.addWidget(self.output)
+        layout.addWidget(self.log_panel, 1)
+        self.log_panel.hide()
+        log_button.toggled.connect(self.log_panel.setVisible)
         self.device_key = None
+
+    def render_logs(self, *_):
+        index = self.log_filter.currentIndex()
+        prefixes = ((), ("错误", "停止/归档"), ("TX ",), ("RX ", "HELLO:", "PING:"), ("{",))
+        self.output.setPlainText("\n".join(line for line in self.log_lines if not index or line.startswith(prefixes[index])))
+
+    def append_log(self, text):
+        self.log_lines.append(text)
+        if len(self.log_lines) > 2000:
+            del self.log_lines[:-2000]
+        index = self.log_filter.currentIndex()
+        prefixes = ((), ("错误", "停止/归档"), ("TX ",), ("RX ", "HELLO:", "PING:"), ("{",))
+        if not index or text.startswith(prefixes[index]):
+            self.output.appendPlainText(text)
+
+    def clear_logs(self):
+        self.log_lines.clear()
+        self.output.clear()
+
+    def copy_logs(self):
+        QApplication.clipboard().setText(self.output.toPlainText())
+
+    def open_logs(self):
+        directory = self.window.root / "usb-debug"
+        self.window.open_path(directory) if directory.is_dir() else self.append_log("尚无采集日志")
 
     def set_value(self, key, value):
         self.values[key].setText("—" if value is None else str(value))
+        self.values[key].setToolTip(self.values[key].text())
 
     def show_status(self, status):
         for key in ("model", "android_version", "app_version", "root", "shell_root", "last_error"):
@@ -283,6 +350,11 @@ class UsbDebugPage(QWidget):
                 self.set_value(key, status[key])
         if "ready" in status:
             self.set_value("ready", "是" if status["ready"] is True else "否")
+        if "cellular_default_network" in status:
+            self.set_value("network", "蜂窝默认" if status["cellular_default_network"] is True else "非蜂窝默认")
+        for key in ("wake_lock_held", "display_state"):
+            if key in status:
+                self.set_value(key, status[key])
 
     def show_event(self, event):
         data = event["payload"]
@@ -296,15 +368,25 @@ class UsbDebugPage(QWidget):
                     value = f"{value:.3f}" if key in ("ttff_s", "horizontal_error_m") else f"{value:.6f}"
                 self.set_value(key, value)
         if kind == "SATELLITE_STATUS":
-            satellites = data.get("satellites", [])
+            satellites = fill_satellites(self.satellites, data.get("satellites"))
             self.set_value("satellite_count", len(satellites))
-            self.satellites.setRowCount(len(satellites))
-            names = {1: "GPS", 2: "SBAS", 3: "GLONASS", 4: "QZSS", 5: "北斗", 6: "Galileo", 7: "NavIC"}
-            for row, sat in enumerate(satellites):
-                values = (names.get(sat.get("constellation"), "其他"), sat.get("svid"),
-                          sat.get("cn0_db_hz"), "是" if sat.get("used_in_fix") else "否")
-                for col, value in enumerate(values):
-                    self.satellites.setItem(row, col, QTableWidgetItem(str(value)))
+            average = average_cn0(satellites)
+            fixed = average_cn0([sat for sat in satellites if sat["used_in_fix"]])
+            from .presentation import quantity
+            values = [average, fixed, satellites[0]["cn0_db_hz"] if satellites else None,
+                      satellites[-1]["cn0_db_hz"] if satellites else None]
+            self.signal_stats.setText("  ·  ".join(f"{name} {quantity(value, digits=1)}" for name, value in
+                                                   zip(("平均", "解算平均", "最强", "最弱"), values)))
+            if isinstance(event.get("monotonic_ns"), int):
+                now = event["monotonic_ns"] / 1e9
+                self.trend = [(t, v) for t, v in self.trend if t >= now - 60]
+                self.trend.append((now, average))
+                points = []
+                for time, value in self.trend:
+                    if points and time - now - points[-1][0] > 2.5:
+                        points.append((time - now, None))
+                    points.append((time - now, value))
+                self.plot.show_data([("LINK", points)], "最近 60 秒 · 平均 C/N₀ (dB-Hz)", (-60, 0))
         if kind == "ATTEMPT_RESULT":
             if "used_in_fix" not in data:
                 self.set_value("used_in_fix", None)
@@ -320,12 +402,16 @@ class UsbDebugPage(QWidget):
             for field in self.values:
                 self.set_value(field, None)
             self.satellites.setRowCount(0)
+            self.plot.show_data([], "")
+            if device:
+                self.set_value("serial", device.serial)
+                self.set_value("adb", device.state)
         for button in self.actions:
             button.setEnabled(not busy and self.worker is None and self.window.serial.currentData() is not None)
         self.stop_button.setEnabled(self.worker is not None and getattr(self.worker, "action", None) == "collect")
 
     def begin(self, action):
-        if self.worker is not None or self.window.worker is not None:
+        if self.worker is not None or self.window.worker is not None or self.window.stage45_page.worker is not None:
             return
         if getattr(self.window, "gss_page", None) and self.window.gss_page.worker is not None:
             return
@@ -356,8 +442,10 @@ class UsbDebugPage(QWidget):
             for field in ("ttff_s", "used_in_fix", "latitude", "longitude", "satellite_count", "horizontal_error_m", "result"):
                 self.set_value(field, None)
             self.satellites.setRowCount(0)
+            self.trend.clear()
+            self.plot.show_data([], "")
         self.worker = DebugWorker(usb, self.window.adb, action, self.window.root / "usb-debug", reference)
-        self.worker.log.connect(self.output.appendPlainText)
+        self.worker.log.connect(self.append_log)
         self.worker.status.connect(self.show_status)
         self.worker.telemetry.connect(self.show_event)
         self.worker.phase.connect(lambda value: self.set_value("phase", value))

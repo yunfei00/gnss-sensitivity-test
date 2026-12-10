@@ -1,6 +1,6 @@
 # GNSS 灵敏度自动化测试工具
 
-v0.2.0 候选版。Windows 控制 GSS7000（SimREPLAYplus），通过 USB ADB 接收 Android GNSS 遥测。手机使用真实 SIM/LTE 获取辅助信息。场景为静态，GSS7000 手动加载最新真实星历，并由操作员核对仅启用 8 颗 GPS 卫星。
+v0.3.0。Windows 控制 GSS7000（SimREPLAYplus），通过 USB ADB 接收 Android GNSS 遥测。手机使用真实 SIM/LTE 获取辅助信息。场景为静态，GSS7000 手动加载最新真实星历，并由操作员核对仅启用 8 颗 GPS 卫星。
 
 1. **准备**：在仪表原厂界面加载星历和静态场景。核对场景时间、有效期、WGS84 真值、GPS 8 星、屏蔽环境和真实 SIM/LTE。首次输入仪表地址并选择固定星历文件路径，软件保存设置。点击「开始环境检查」，独立检查仪表及场景、手机采集服务与蜂窝网络、本地星历有效覆盖，显示三项结果；同名文件覆盖后点击「刷新星历」重新读取。按 GPS 周、Toe、健康状态及拟合时长（保守最多四小时）计算电脑当前时间至少八颗健康 GPS 的覆盖期，以北京时间显示；不是实际场景八星有效性的证明。无法远程读取的场景时间、星历加载及卫星配置由现场核对；参考坐标在「高级参数」保存；冷启动自动准备并记录，底层 HAL 清理及实际辅助数据注入仍须现场验证，不再要求填写人工依据。
 2. **快速定位临界区域**：调节功率，使用可输入或下拉选择的次数进行冷启动试验；可单档测量或自动搜索。将最近核验功率带入正式测试。
@@ -27,13 +27,14 @@ uv run --locked python -m desktop --workflow-mock search --output results/mock-v
 
 - Windows 候选 EXE 由 GitHub Actions 生成，文件名含桌面版本。正式发布从指定 Git Tag 构建 Windows x64 单文件 EXE，窗口和文件属性与 Tag 一致。使用 USB 仍需本机 ADB（PATH 或 `GNSS_ADB`）。
 - Android APP 独立升级到 v0.3.0（监控首屏优先显示卫星信号，沿用 v0.2.0 灭屏能力），继续使用 USB JSONL v1。自动化测试在 APP 可见时启动采集服务，随后可以按电源键灭屏。本地运行 `.\android\build-debug.ps1` 或下载 CI 的 `android-debug`，使用 `adb -s SERIAL install -r gnss-android-v0.3.0-debug.apk` 安装。覆盖安装要求签名一致。
-- 正式发布前须完成真实设备验收并确认打包与签名策略。
+- 本版本按无硬件验收发布。投入实验室正式测量前，按现场操作卡核验设备链路和 RF。APK 使用调试签名。
 
 ## 文档
 
 - [测试工作台与现场操作](docs/phase-one.md)
 - [流程图与判定规则](docs/test-procedure.md)
 - [当前状态及验收边界](docs/STATUS.md)
+- [v0.3.0 更新记录](docs/release-v0.3.0.md)
 - [GSS7000 接口与校准](docs/instruments.md)
 - [真机验收清单](docs/stage-45-field-checklist.md)
 - [Android 与通信协议](docs/android.md)、[USB JSONL](docs/protocol.md)

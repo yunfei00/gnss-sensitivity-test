@@ -20,7 +20,16 @@ def ranked_satellites(entries):
         satellites[key] = {"constellation": constellation, "svid": svid,
                            "cn0_db_hz": max(float(cn0), prior["cn0_db_hz"] if prior else 0),
                            "used_in_fix": used}
+        for flag in ("has_ephemeris", "has_almanac"):
+            values = [value for value in (entry.get(flag), (prior or {}).get(flag)) if type(value) is bool]
+            if values:
+                satellites[key][flag] = any(values)
     return sorted(satellites.values(), key=lambda s: (-s["cn0_db_hz"], s["constellation"], s["svid"]))
+
+
+def average_cn0(entries):
+    values = [satellite["cn0_db_hz"] for satellite in ranked_satellites(entries)]
+    return math.fsum(values) / len(values) if values else None
 
 
 def attach_satellite_frame(payload, frames):
