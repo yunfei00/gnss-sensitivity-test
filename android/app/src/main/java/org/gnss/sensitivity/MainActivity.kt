@@ -328,10 +328,11 @@ class MainActivity : Activity() {
         accuracyLabel.show(if (manualMode) "定位精度" else "水平误差")
         error.show(format(if (manualMode) display.manualAccuracyM else display.errorM, 2, " m"))
         used.show(display.usedInFix?.toString() ?: "—")
-        coordinates.show("首次  ${format(display.latitude, 6, "°")}  /  ${format(display.longitude, 6, "°")}")
+        coordinates.visibility = if (manualMode) View.GONE else View.VISIBLE
+        coordinates.show("首次  纬 ${format(display.latitude, 6, "°")}  经 ${format(display.longitude, 6, "°")}")
         livePosition.show(if (manualMode && !display.manualActive) "等待开始独立采集" else if (display.liveLatitude == null || display.liveLongitude == null)
             "本轮尚无新定位" else
-            "最新  ${format(display.liveLatitude, 6, "°")}  /  ${format(display.liveLongitude, 6, "°")}")
+            "最新  纬 ${format(display.liveLatitude, 6, "°")}  经 ${format(display.liveLongitude, 6, "°")}")
         result.show(when {
             manualMode -> if (display.manualActive) "持续采集 · TTFF 仅供调试参考" else "等待独立采集"
             display.activeAttempt != null -> "正在等待本轮结果"
@@ -366,7 +367,7 @@ class MainActivity : Activity() {
         val display = if (manualMode && !snapshot.manualActive) CollectorDisplay(lastError = snapshot.lastError) else snapshot
         val trial = display.activeAttempt ?: display.preparedAttempt ?: display.latestAttempt
         val body = buildString {
-            append("首次纬度：${format(display.latitude, 6, "°")}\n首次经度：${format(display.longitude, 6, "°")}\n")
+            if (!manualMode) append("首次纬度：${format(display.latitude, 6, "°")}\n首次经度：${format(display.longitude, 6, "°")}\n")
             append("最新纬度：${format(display.liveLatitude, 6, "°")}\n最新经度：${format(display.liveLongitude, 6, "°")}\n")
             append("TTFF：${format(display.ttff, 3, " s")}\n")
             if (manualMode) append("定位精度：${format(display.manualAccuracyM, 2, " m")}\n")
