@@ -39,7 +39,6 @@ class CollectorService : Service() {
             private set
         @Volatile var running = false
             private set
-        @Volatile var rootEvidence = "尚未检测 Root"
     }
 
     private lateinit var worker: HandlerThread
@@ -314,7 +313,7 @@ class CollectorService : Service() {
         .put("ready", ready() && manual == null).put("active_run", run ?: JSONObject.NULL)
         .put("active_attempt", active?.id ?: JSONObject.NULL).put("local_stop", localStop)
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android_api", Build.VERSION.SDK_INT)
-        .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", rootEvidence)
+        .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", "不检查（基础采集无需 Root）")
         .put("device_id", deviceId).put("instance_id", instanceId)
         .put("wifi_connected", wifiConnected())
         .put("cellular_default_network", cellularDefaultNetwork())

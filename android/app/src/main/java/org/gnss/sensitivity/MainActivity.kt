@@ -51,10 +51,8 @@ class MainActivity : Activity() {
     private lateinit var satellites: SatelliteSignalView
     private lateinit var monitorControls: LinearLayout
     private lateinit var systemChecks: TextView
-    private lateinit var rootStatus: TextView
     private lateinit var start: Button
     private lateinit var stop: Button
-    private lateinit var probe: Button
     private lateinit var scroll: ScrollView
     private lateinit var manualModeButton: Button
     private lateinit var autoModeButton: Button
@@ -62,7 +60,6 @@ class MainActivity : Activity() {
     private var manualMode = true
     private var requestingService = false
     private var showDiagnostics = false
-    private var probing = false
 
     private val update = object : Runnable {
         override fun run() {
@@ -221,24 +218,7 @@ class MainActivity : Activity() {
             records = text("", 14, ink)
             addView(records)
         })
-        addView(card("Root 诊断").apply {
-            addView(text("APP Root 与 ADB Shell Root 是独立权限。基础 GNSS 采集无需 Root。", 13, muted))
-            addView(text("本机检测仅验证 APP 能否以 UID 0 执行命令。如电脑 adb shell 已是 #，请在 Windows「设备调试 → Root 检测」确认 ADB Shell Root，或执行 adb shell id。", 12, muted))
-            rootStatus = text("", 13, ink).also { it.setTextIsSelectable(true) }
-            addView(rootStatus)
-            probe = action("检测 APP Root") {
-                probing = true
-                render()
-                Thread({
-                    probeRoot()
-                    ui.post {
-                        probing = false
-                        if (!isFinishing && !isDestroyed) render()
-                    }
-                }, "root-diagnostics").start()
-            }
-            addView(probe)
-        })
+
     }
 
     private fun openPage(diagnostics: Boolean) {
@@ -320,10 +300,7 @@ class MainActivity : Activity() {
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
             "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
         records.show("已写入 ${display.recordCount} 条事件\n最近异常  ${readableReason(display.lastError)}")
-        rootStatus.show(if (probing) "正在检测 APP Root，请留意系统授权弹窗…" else
-            "APP 进程 UID：${android.os.Process.myUid()}\n" + CollectorService.rootEvidence +
-                "\nADB Shell Root：请从 Windows 设备调试检测（APP 无法自行确认）")
-        probe.isEnabled = !probing
+
     }
 
     override fun onStart() { super.onStart(); ui.post(update) }
@@ -366,10 +343,6 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
-    }
-
-    private fun probeRoot() {
-        CollectorService.rootEvidence = probeAppRoot(android.os.Process.myUid(), ::runRootIdentity)
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
