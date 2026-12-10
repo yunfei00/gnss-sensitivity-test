@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Locale
 
@@ -19,7 +20,13 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private val satelliteColumnWidth = 92
     private val summary = cell(12, muted)
     private val empty = cell(13, muted)
-    private val table = LinearLayout(context).apply { orientation = VERTICAL }
+    private val table = LinearLayout(context).apply { orientation = VERTICAL; tag = "satellite_rows" }
+    private val tableScroll = ScrollView(context).apply {
+        tag = "satellite_scroll"
+        isFillViewport = false
+        isVerticalScrollBarEnabled = true
+        addView(table, ScrollView.LayoutParams(-1, -2))
+    }
     private val headings = line().apply {
         addView(fixedCell("卫星", satelliteColumnWidth, muted))
         addView(cell(11, muted).apply { text = "C/N₀ (dB-Hz)" }, LayoutParams(0, -2, 1f))
@@ -35,7 +42,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         empty.text = "等待卫星遥测"
         empty.setPadding(0, dp(6), 0, dp(6))
         addView(empty, LayoutParams(-1, -2))
-        addView(table, LayoutParams(-1, -2))
+        addView(tableScroll, LayoutParams(-1, 0, 1f))
         render(emptyList())
     }
 
@@ -72,7 +79,8 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         headings.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
         empty.text = if (satellites.isEmpty()) "等待卫星遥测" else "等待有效卫星信号"
         empty.visibility = if (signals.isEmpty()) View.VISIBLE else View.GONE
-        table.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
+        tableScroll.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
+        table.visibility = tableScroll.visibility
         // Reuse rows across 500 ms refreshes; no scroll jumps or rebuilding unchanged frames.
         while (rows.size < signals.size) {
             val row = SignalRow()

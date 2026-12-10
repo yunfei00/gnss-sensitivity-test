@@ -142,16 +142,19 @@ class CollectorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!logServiceLease || closed) return START_NOT_STICKY
-        if (intent?.action == "STOP_IDLE_FOR_LOGS") handler.post {
-            // Recheck on the same event thread that owns run/manual state; never stop a live task.
-            if (!closed && run == null && manual == null && active == null && prepared == null && client == null) {
+        if (intent?.action in setOf("STOP_IDLE_FOR_LOGS", "STOP_USB_IDLE")) handler.post {
+            // Recheck on the event thread; a new CONFIGURE_RUN must never be interrupted.
+            // Explicit USB stop can disconnect an idle host, but log maintenance requires disconnection first.
+            val usbStop = intent?.action == "STOP_USB_IDLE"
+            if (!closed && run == null && manual == null && active == null && prepared == null && (usbStop || client == null)) {
                 closed = true
                 runCatching { server?.close() }
                 runCatching { client?.close() }
                 stopSelf()
             } else {
                 Handler(android.os.Looper.getMainLooper()).post {
-                    android.widget.Toast.makeText(this, "请先结束采集并断开上位机连接，再停止服务", android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(this, if (usbStop) "请先结束当前自动化任务，再停止 USB 通信" else
+                        "请先结束采集并断开上位机连接，再停止服务", android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }

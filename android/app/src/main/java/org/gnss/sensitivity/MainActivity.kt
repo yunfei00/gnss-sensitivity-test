@@ -42,7 +42,6 @@ class MainActivity : Activity() {
     private lateinit var connection: TextView
     private lateinit var backgroundStatus: TextView
     private lateinit var batterySettings: Button
-    private lateinit var identifiers: TextView
     private lateinit var ttff: TextView
     private lateinit var error: TextView
     private lateinit var used: TextView
@@ -63,7 +62,7 @@ class MainActivity : Activity() {
     private lateinit var systemChecks: TextView
     private lateinit var start: Button
     private lateinit var stop: Button
-    private lateinit var scroll: ScrollView
+    private lateinit var diagnosticsScroll: ScrollView
     private lateinit var manualModeButton: Button
     private lateinit var autoModeButton: Button
     private lateinit var accuracyLabel: TextView
@@ -113,16 +112,14 @@ class MainActivity : Activity() {
         tabs.addView(diagnosticsTab, weighted())
         content.addView(tabs)
 
-        val pages = column()
         monitorView = buildMonitor()
         diagnosticsView = buildDiagnostics()
-        pages.addView(monitorView)
-        pages.addView(diagnosticsView)
-        scroll = ScrollView(this).apply {
+        diagnosticsScroll = ScrollView(this).apply {
             isFillViewport = true
-            addView(pages)
+            addView(diagnosticsView)
         }
-        content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        content.addView(monitorView, LinearLayout.LayoutParams(-1, 0, 1f))
+        content.addView(diagnosticsScroll, LinearLayout.LayoutParams(-1, 0, 1f))
         monitorControls = buildControls().apply { tag = "monitor_controls" }
         content.addView(monitorControls)
         setContentView(content)
@@ -144,9 +141,10 @@ class MainActivity : Activity() {
             addView(phase)
             addView(connection)
             satellites = SatelliteSignalView(this@MainActivity).apply { tag = "satellite_signals" }
-            addView(satellites)
-        })
+            addView(satellites, LinearLayout.LayoutParams(-1, 0, 1f))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
         addView(card("试验与定位", compact = true).apply {
+            tag = "fixed_metrics"
             val line = LinearLayout(this@MainActivity)
             ttff = metric(line, "TTFF")
             error = metric(line, "水平误差")
@@ -156,13 +154,14 @@ class MainActivity : Activity() {
             result = text("", 13, ink, true)
             addView(result)
         })
-        addView(card("定位详情", compact = true).apply {
-            livePosition = text("等待新的 GPS 定位", 13, ink).also { it.setTextIsSelectable(true) }
+        addView(card("定位详情 · 点击查看完整信息", compact = true).apply {
+            tag = "fixed_position"
+            setOnClickListener { showPositionDetails() }
+            isFocusable = true
+            livePosition = text("等待新的 GPS 定位", 12, ink)
             addView(livePosition)
             coordinates = text("", 12, muted)
             addView(coordinates)
-            identifiers = text("", 11, muted).also { it.setTextIsSelectable(true) }
-            addView(identifiers)
         })
     }
 
@@ -179,10 +178,18 @@ class MainActivity : Activity() {
         start = action("开始采集") { requestCollector() }.apply { tag = "collector_start" }
         stop = action("停止当前试验") {
             if (CollectorService.running) {
-                startService(Intent(this@MainActivity, CollectorService::class.java)
-                    .setAction(if (manualMode) "STOP_MANUAL" else "STOP_RUN_LOCAL"))
+                val snapshot = CollectorService.uiSnapshot
+                val command = if (manualMode) "STOP_MANUAL"
+                    else if (snapshot.activeRun != null || snapshot.activeAttempt != null || snapshot.preparedAttempt != null)
+                        "STOP_RUN_LOCAL" else "STOP_USB_IDLE"
+                if (command == "STOP_USB_IDLE" && snapshot.connected) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("停止 USB 通信")
+                        .setMessage("上位机仍连接，停止通信将断开连接。请确认已完成结果保存。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("停止") { _, _ -> sendStop(command) }.show()
+                } else sendStop(command)
             }
-        }
+        }.apply { tag = "collector_stop" }
         styleButton(start, accent, Color.WHITE)
         styleButton(stop, 0xfffbeeea.toInt(), danger)
         controls.addView(start, weighted())
@@ -251,13 +258,13 @@ class MainActivity : Activity() {
     private fun openPage(diagnostics: Boolean) {
         showDiagnostics = diagnostics
         monitorView.visibility = if (diagnostics) View.GONE else View.VISIBLE
-        diagnosticsView.visibility = if (diagnostics) View.VISIBLE else View.GONE
+        diagnosticsScroll.visibility = if (diagnostics) View.VISIBLE else View.GONE
         monitorControls.visibility = if (diagnostics) View.GONE else View.VISIBLE
         for ((tab, selected) in listOf(monitorTab to !diagnostics, diagnosticsTab to diagnostics)) {
             tab.isSelected = selected
             styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
         }
-        scroll.scrollTo(0, 0)
+        if (diagnostics) diagnosticsScroll.scrollTo(0, 0)
         if (diagnostics) refreshLogStats()
     }
 
@@ -307,23 +314,24 @@ class MainActivity : Activity() {
             requestingService -> "正在启动 USB"
             else -> "启动 USB 通信"
         })
-        stop.show(if (manualMode) "停止采集" else "结束自动化测试")
+        val taskActive = snapshot.activeRun != null || snapshot.activeAttempt != null || snapshot.preparedAttempt != null
+        stop.show(when {
+            manualMode -> "停止采集"
+            taskActive -> "结束自动化测试"
+            else -> "停止 USB 通信"
+        })
         start.isEnabled = !requestingService && !logAccess.isMaintaining() &&
             (if (manualMode) !display.manualActive && display.activeRun == null else !display.listening)
-        stop.isEnabled = running && if (manualMode) display.manualActive else display.activeRun != null
-        val trial = display.activeAttempt ?: display.preparedAttempt ?: display.latestAttempt
-        identifiers.visibility = if (manualMode) View.GONE else View.VISIBLE
-        identifiers.show("运行 ${display.activeRun ?: "—"}\n试验 ${trial ?: "—"}")
+        stop.isEnabled = running && !requestingService &&
+            (if (manualMode) snapshot.manualActive else taskActive || snapshot.listening)
         ttff.show(format(display.ttff, 3, " s"))
         accuracyLabel.show(if (manualMode) "定位精度" else "水平误差")
         error.show(format(if (manualMode) display.manualAccuracyM else display.errorM, 2, " m"))
         used.show(display.usedInFix?.toString() ?: "—")
-        coordinates.show("纬度 ${format(display.latitude, 6, "°")}   经度 ${format(display.longitude, 6, "°")}")
+        coordinates.show("首次  ${format(display.latitude, 6, "°")}  /  ${format(display.longitude, 6, "°")}")
         livePosition.show(if (manualMode && !display.manualActive) "等待开始独立采集" else if (display.liveLatitude == null || display.liveLongitude == null)
-            "本轮尚无新定位 · 不显示上一轮坐标" else
-            "最新纬度 ${format(display.liveLatitude, 6, "°")}  经度 ${format(display.liveLongitude, 6, "°")}\n" +
-            (if (manualMode) "定位精度 ${format(display.manualAccuracyM, 2, " m")} · 新定位 ${display.liveFixCount} 条" else
-            "实时误差 ${format(display.liveErrorM, 2, " m")} · 新定位 ${display.liveFixCount} 条 · 回调延迟 ${display.liveAgeMs ?: 0} ms"))
+            "本轮尚无新定位" else
+            "最新  ${format(display.liveLatitude, 6, "°")}  /  ${format(display.liveLongitude, 6, "°")}")
         result.show(when {
             manualMode -> if (display.manualActive) "持续采集 · TTFF 仅供调试参考" else "等待独立采集"
             display.activeAttempt != null -> "正在等待本轮结果"
@@ -347,6 +355,34 @@ class MainActivity : Activity() {
         refreshLogsButton.isEnabled = available
         stopIdleButton.isEnabled = !logOperation && running && idle && !snapshot.connected
 
+    }
+
+    private fun sendStop(command: String) {
+        if (CollectorService.running) startService(Intent(this, CollectorService::class.java).setAction(command))
+    }
+
+    private fun showPositionDetails() {
+        val snapshot = CollectorService.uiSnapshot
+        val display = if (manualMode && !snapshot.manualActive) CollectorDisplay(lastError = snapshot.lastError) else snapshot
+        val trial = display.activeAttempt ?: display.preparedAttempt ?: display.latestAttempt
+        val body = buildString {
+            append("首次纬度：${format(display.latitude, 6, "°")}\n首次经度：${format(display.longitude, 6, "°")}\n")
+            append("最新纬度：${format(display.liveLatitude, 6, "°")}\n最新经度：${format(display.liveLongitude, 6, "°")}\n")
+            append("TTFF：${format(display.ttff, 3, " s")}\n")
+            if (manualMode) append("定位精度：${format(display.manualAccuracyM, 2, " m")}\n")
+            else {
+                append("水平误差：${format(display.errorM, 2, " m")}\n")
+                append("实时误差：${format(display.liveErrorM, 2, " m")}\n")
+                append("回调延迟：${display.liveAgeMs?.let { "$it ms" } ?: "—"}\n")
+                append("运行：${display.activeRun ?: "—"}\n试验：${trial ?: "—"}\n")
+            }
+            append("解算卫星：${display.usedInFix ?: "—"}\n新定位：${display.liveFixCount} 条\n")
+            append("结果：${readableReason(display.reason)}")
+        }
+        val detail = text(body, 14, ink).apply { setPadding(dp(20), dp(8), dp(20), dp(8)); setTextIsSelectable(true) }
+        AlertDialog.Builder(this).setTitle("完整定位详情")
+            .setView(ScrollView(this).apply { addView(detail) })
+            .setPositiveButton("关闭", null).show()
     }
 
     override fun onStart() { super.onStart(); ui.post(update) }

@@ -77,6 +77,10 @@ class CollectorLifecycleTest {
                 }
                 ready
             }
+            instrumentation.runOnMainSync {
+                assertTrue(button("collector_stop").isEnabled)
+                assertEquals("停止 USB 通信", button("collector_stop").text.toString())
+            }
             Socket("127.0.0.1", 18765).use { socket ->
                 socket.soTimeout = 5000
                 val request = envelope("HELLO", UUID.randomUUID().toString())
@@ -87,6 +91,16 @@ class CollectorLifecycleTest {
                 assertEquals("DEVICE_STATUS", response.getString("type"))
                 assertTrue(response.getJSONObject("payload").getBoolean("ready"))
             }
+            awaitState("Host disconnected") { !CollectorService.uiSnapshot.connected }
+            instrumentation.runOnMainSync { assertTrue(button("collector_stop").performClick()) }
+            awaitState("Stopping idle USB service") { !CollectorService.running && logAccess.canMaintain() }
+            awaitState("USB can be started again") {
+                var enabled = false
+                instrumentation.runOnMainSync { enabled = button("collector_start").isEnabled }
+                enabled
+            }
+            instrumentation.runOnMainSync { assertTrue(button("collector_start").performClick()) }
+            awaitState("Restarting USB after stop") { CollectorService.uiSnapshot.listening }
         } finally {
             instrumentation.runOnMainSync {
                 activity.stopService(Intent(context, CollectorService::class.java))

@@ -31,6 +31,15 @@ class SatelliteMonitorLayoutTest {
                 val card = signals.parent as ViewGroup
                 val monitor = card.parent as ViewGroup
                 assertSame(card, monitor.getChildAt(0))
+                val metrics = activity.window.decorView.findViewWithTag<View>("fixed_metrics")
+                val position = activity.window.decorView.findViewWithTag<View>("fixed_position")
+                assertTrue(metrics.getGlobalVisibleRect(Rect()))
+                assertTrue(position.getGlobalVisibleRect(Rect()))
+                val signalTable = signals as SatelliteSignalView
+                signalTable.render((1..60).map { DisplaySatellite(1 + it % 6, it, 20.0 + it / 10.0, it % 3 == 0) })
+                assertEquals(60, signalTable.findViewWithTag<LinearLayout>("satellite_rows").childCount)
+                val viewport = signalTable.findViewWithTag<ScrollView>("satellite_scroll")
+                assertNotNull(viewport)
                 var ancestor = controls.parent
                 while (ancestor != null) {
                     assertFalse(ancestor is ScrollView)
@@ -40,6 +49,29 @@ class SatelliteMonitorLayoutTest {
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
             instrumentation.waitForIdleSync()
+        }
+    }
+
+    @Test fun largeSatelliteListUsesBoundedIndependentViewport() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context = instrumentation.targetContext
+            val view = SatelliteSignalView(context)
+            val dp = context.resources.displayMetrics.density
+            view.render((1..60).map { DisplaySatellite(1 + it % 6, it, 22.0 + it / 10.0, false) })
+            val width = (320 * dp).toInt()
+            val height = (220 * dp).toInt()
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, width, height)
+            val viewport = view.findViewWithTag<ScrollView>("satellite_scroll")
+            val rows = view.findViewWithTag<LinearLayout>("satellite_rows")
+            assertEquals(60, rows.childCount)
+            assertTrue(viewport.height > 0)
+            assertTrue(viewport.height < rows.height)
+            assertTrue(viewport.canScrollVertically(1))
+            viewport.scrollTo(0, rows.height)
+            assertTrue(viewport.scrollY > 0)
         }
     }
 
@@ -68,7 +100,7 @@ class SatelliteMonitorLayoutTest {
             )
             val original = listOf(weak, strong, zero) + invalid
             view.render(original)
-            val table = view.getChildAt(3) as LinearLayout
+            val table = view.findViewWithTag<LinearLayout>("satellite_rows")
             val summary = view.getChildAt(0) as TextView
             val empty = view.getChildAt(2) as TextView
             assertEquals(2, table.childCount)
@@ -108,7 +140,7 @@ class SatelliteMonitorLayoutTest {
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
             assertTrue("Compact eight-satellite table height: ${view.measuredHeight}", view.measuredHeight <= 320 * dp)
             val summary = view.getChildAt(0) as TextView
-            val table = view.getChildAt(3) as LinearLayout
+            val table = view.findViewWithTag<LinearLayout>("satellite_rows")
             assertEquals(8, table.childCount)
             assertTrue(summary.text.contains("有信号 8 颗"))
             assertTrue(summary.text.contains("解算 4 颗"))
