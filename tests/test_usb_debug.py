@@ -130,3 +130,74 @@ def test_worker_full_debug_collect_with_real_run_level_events(tmp_path, monkeypa
     assert [e["seq"] for e in events] == [11, 12, 13, 14]
     assert calls.count("ACK") == 2 and calls[-1] == "disconnect"
     assert not any("错误:" in line for line in logs)
+
+
+def test_status_only_reports_verified_snapshot_without_configuring(tmp_path, monkeypatch):
+    from desktop.usb_debug import DebugWorker
+    from types import SimpleNamespace
+    calls = []
+    class Wire(Transport):
+        def __init__(self, *args): pass
+        def connect(self): calls.append("connect")
+        def disconnect(self): calls.append("disconnect")
+        def send_command(self, request):
+            calls.append(request["type"])
+            super().send_command(request)
+        def receive_event(self):
+            response = super().receive_event()
+            response["payload"]["instance_id"] = "same"
+            return response
+    monkeypatch.setattr("desktop.usb_debug.AdbTransport", Wire)
+    worker = DebugWorker(SimpleNamespace(check=lambda: None), "adb", "status", tmp_path)
+    phases, logs = [], []
+    worker.phase.connect(phases.append)
+    worker.log.connect(logs.append)
+    worker.run()
+    assert calls == ["connect", "HELLO", "PING", "disconnect"]
+    assert phases[-1] == "通信检查通过 · 定位就绪"
+    assert any("检查快照" in line for line in logs)
+    assert not list(tmp_path.glob("*.jsonl"))
+
+
+def test_stop_drains_multiple_batches_even_when_stop_flag_set(tmp_path, monkeypatch):
+    from desktop.usb_debug import DebugWorker
+    from types import SimpleNamespace
+    import json
+    calls = []
+    class Wire:
+        def __init__(self, *args):
+            self.events = []
+            self.run = None
+            self.attempt = None
+        def connect(self): pass
+        def disconnect(self): calls.append("disconnect")
+        def send_command(self, request): self.request = request
+        def receive_event(self):
+            q = self.request
+            kind, run, attempt = q["type"], q["run_id"], q["attempt_id"]
+            calls.append(kind)
+            if kind == "CONFIGURE_RUN":
+                self.run = run
+            if kind == "START_ATTEMPT":
+                self.attempt = attempt
+                worker.stop.set()
+            if kind == "STOP_RUN":
+                self.run = None
+                self.events = [envelope("DEVICE_STATUS", run, payload={"power_event": "STATE_CHANGED"}, seq=i)
+                               for i in range(1, 26)]
+                self.events.append(envelope("ATTEMPT_RESULT", run, self.attempt,
+                                            {"status": "INVALID", "reason": "USER_STOP"}, seq=26))
+            data = {"response_to": q["message_id"], "ready": True, "instance_id": "phone",
+                    "active_run": self.run, "active_attempt": None, "wake_lock_held": self.run is not None}
+            if kind == "FETCH_EVENTS":
+                data["events"] = [e for e in self.events if e["seq"] > q["payload"]["last_ack_seq"]][:24]
+            return envelope("DEVICE_STATUS", run, attempt, data)
+    monkeypatch.setattr("desktop.usb_debug.AdbTransport", Wire)
+    worker = DebugWorker(SimpleNamespace(check=lambda: None), "adb", "collect", tmp_path)
+    phases = []
+    worker.phase.connect(phases.append)
+    worker.run()
+    assert phases[-1] == "用户停止 · 已确认停止"
+    events = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()]
+    assert [e["seq"] for e in events] == list(range(1, 27))
+    assert calls.count("ACK") == 2

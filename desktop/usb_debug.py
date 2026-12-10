@@ -77,6 +77,7 @@ class DebugWorker(QThread):
         outcome = None
         instance = None
         cursor = 0
+        final_result_seen = False
 
         def command(kind, attempt=None, payload=None):
             nonlocal seq
@@ -84,8 +85,8 @@ class DebugWorker(QThread):
             self.usb.check()
             return exchange(transport, run, kind, seq, attempt, payload)
 
-        def fetch(out, *, limit=30):
-            nonlocal cursor
+        def fetch(out, *, limit=30, cleanup=False):
+            nonlocal cursor, final_result_seen
             finished = None
             for _ in range(limit):
                 events = command("FETCH_EVENTS", payload={"last_ack_seq": cursor}).get("events")
@@ -103,13 +104,14 @@ class DebugWorker(QThread):
                             display["payload"].pop("horizontal_error_m", None)
                         self.telemetry.emit(display)
                         if event["type"] == "ATTEMPT_RESULT":
-                            if finished is not None:
+                            if final_result_seen:
                                 raise LinkError("收到重复最终结果")
+                            final_result_seen = True
                             finished = event["payload"]
                 out.flush()
-                command("ACK", payload={"seq": next_cursor})
                 cursor = next_cursor
-                if finished is not None or self.stop.is_set():
+                command("ACK", payload={"seq": cursor})
+                if not cleanup and (finished is not None or self.stop.is_set()):
                     return finished
             raise LinkError("事件补传批次超限")
 
@@ -200,7 +202,7 @@ class DebugWorker(QThread):
                     # Include STOP_RUN audit and any cancelled attempt result after the original file closes.
                     if owned:
                         with path.open("a", encoding="utf-8") as out:
-                            fetch(out)
+                            fetch(out, cleanup=True)
                     self.phase.emit((outcome or "用户停止") + " · 已确认停止")
                     self.log.emit("已确认本轮任务和采集停止，手机 USB 服务保留")
                 except Exception as exc:
