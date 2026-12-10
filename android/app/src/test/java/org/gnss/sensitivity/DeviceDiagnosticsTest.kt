@@ -35,6 +35,19 @@ class DeviceDiagnosticsTest {
         assertTrue(result.contains("APP 已获得 Root 命令权限"))
     }
 
+    @Test fun missingSuDoesNotMisclassifyRootedAdbDevices() {
+        var calls = 0
+        val result = probeAppRoot(10123) { _, _ ->
+            calls++
+            RootIdentity(error = "Cannot run program \"su\": error=2, No such file or directory")
+        }
+        assertEquals(1, calls)
+        assertTrue(result.contains("APP Root 未确认"))
+        assertTrue(result.contains("ADB Shell Root"))
+        assertTrue(result.contains("adb shell id"))
+        assertTrue(result.contains("error=2"))
+    }
+
     @Test fun timeoutAndDeniedAreNotDeviceRootVerdicts() {
         for (response in listOf(RootIdentity(timedOut = true), RootIdentity(1, "Permission denied"),
                 RootIdentity(error = "su not found"))) {

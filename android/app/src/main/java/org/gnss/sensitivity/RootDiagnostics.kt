@@ -21,6 +21,15 @@ internal fun probeAppRoot(uid: Int, run: (List<String>, Long) -> RootIdentity): 
     for ((command, seconds) in candidates) {
         val result = run(command, seconds)
         val label = command.joinToString(" ")
+        val missingSu = result.error?.let {
+            it.contains("error=2,") || it.contains("No such file or directory", ignoreCase = true)
+        } == true
+        if (missingSu) {
+            return "APP Root 未确认（不代表手机未 Root）\n" +
+                "当前 APP 无法启动 su：程序不存在于可访问路径，或执行所需文件缺失。\n" +
+                "工程机可能仅提供 ADB Shell Root。请在 Windows 设备调试中检测 ADB Root，或执行 adb shell id。\n" +
+                "原始错误：${result.error}"
+        }
         if (identityIsRoot(result)) return "APP 已获得 Root 命令权限（UID 0）\n$label：${result.output.trim()}"
         evidence += "$label：${when {
             result.timedOut -> "授权或执行超时（$seconds 秒）"
