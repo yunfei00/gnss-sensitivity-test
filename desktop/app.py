@@ -582,7 +582,7 @@ class MainWindow(QMainWindow):
         else:
             path = selection[0] / "task.json"
             if self.history_cn0.path != path:
-                self.history_cn0.load(path)
+                self.history_cn0.load(path, selection[1])
 
     def select_history(self, *_):
         selection = self.selected()
@@ -684,6 +684,8 @@ class MainWindow(QMainWindow):
             event.ignore()
         elif self.history_scan is not None:
             self.history_scan.requestInterruption()
+            event.ignore()
+        elif self.stage45_page.ephemeris_reader is not None:
             event.ignore()
         elif self.adb_monitor.isRunning():
             self.adb_monitor.stop.set()

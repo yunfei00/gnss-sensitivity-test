@@ -112,6 +112,14 @@ def capture(output):
             scale = window.devicePixelRatioF()
             window.resize(round(1366 / scale), round(768 / scale))
             screenshot("10-compact-1366")
+            minimum_tests = ((1366, 768), (1600, 900), (1920, 1080), (2560, 1440))
+            for width, height in minimum_tests:
+                for dpi in (1, 1.25, 1.5, 2):
+                    window.resize(round(width / dpi), round(height / dpi))
+                    app.processEvents()
+                    for widget in (window.nav_toggle, window.stop, page.config_view, page.attempts):
+                        if not widget.isVisible() or widget.width() < 1 or widget.height() < 1:
+                            raise AssertionError(f"Unavailable {widget}: {width}×{height} @ {dpi:g}")
         finally:
             advance.set()
             window.close()

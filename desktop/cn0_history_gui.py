@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGrid
                                QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolTip,
                                QVBoxLayout, QWidget)
 
-from .cn0_history import (attempt_plot_data, load_history, satellite_label,
+from .cn0_history import (attempt_plot_data, load_history, parse_history, satellite_label,
                           satellite_runs, time_label)
 from .theme import current_theme, semantic_color
 
@@ -208,9 +208,9 @@ class Cn0HistoryPanel(QWidget):
         self.refresh_selection_count()
         self.info.setText(message)
 
-    def load(self, path):
+    def load(self, path, task=None):
         try:
-            history = load_history(path)
+            history = load_history(path) if task is None else parse_history(task)
         except (ValueError, OSError, TypeError, OverflowError) as exc:
             self.clear(f"加载失败：{exc}")
             return

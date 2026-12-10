@@ -34,7 +34,10 @@ def time_label(trial, *, full=False):
 
 def load_history(path):
     """Use only the archived report snapshots, never merge tasks or expand raw frames."""
-    task = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return parse_history(json.loads(Path(path).read_text(encoding="utf-8-sig")))
+
+
+def parse_history(task):
     if not isinstance(task, dict) or not isinstance(task.get("levels"), list):
         raise ValueError("不是有效的 GNSS task.json")
     levels = {}

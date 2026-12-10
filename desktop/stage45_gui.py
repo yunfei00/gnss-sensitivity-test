@@ -183,6 +183,14 @@ class WorkflowWorker(QThread):
     def run(self):
         v, action = self.values, self.action
         try:
+            ephemeris = None
+            if self.plan and not self.mock:
+                ephemeris = inspect_ephemeris(v["ephemeris_path"])
+                self.update.emit("EPHEMERIS", ephemeris)
+                if not ephemeris or ephemeris.get("status") != "GPS_EPOCHS_READ":
+                    raise DeviceError("星历文件不可读：" + ephemeris_description(ephemeris))
+                if ephemeris_identity(ephemeris) != ephemeris_identity(v.get("checked_ephemeris")):
+                    raise DeviceError("星历文件或有效性已变化，请重新核对现场条件")
             if action == "check":
                 if self.mock:
                     self.update.emit("GSS", {"identity": "MOCK · GSS7000", "scenario": "Mock static",
@@ -245,7 +253,7 @@ class WorkflowWorker(QThread):
                     self.phone_adapter = phone
             if self.plan:
                 evidence = {"ephemeris": v["ephemeris_path"] or None,
-                            "ephemeris_metadata": inspect_ephemeris(v["ephemeris_path"]) if v["ephemeris_path"] else None,
+                            "ephemeris_metadata": ephemeris,
                             "ephemeris_loaded_source": "MOCK" if self.mock else "OPERATOR_CONFIRMED",
                             "scenario_time": v["time"] or None,
                             "scenario_time_source": "MOCK" if self.mock else
@@ -289,6 +297,21 @@ class WorkflowWorker(QThread):
         except Exception as exc:
             self.message.emit("ERROR", str(exc))
             self.completed.emit({"status": "PAUSED", "reason": str(exc)})
+
+
+def ephemeris_identity(data):
+    return tuple((data or {}).get(key) for key in ("file", "size_bytes", "mtime_ns", "validity"))
+
+
+class EphemerisRead(QThread):
+    completed = Signal(str, object)
+
+    def __init__(self, path, parent):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        self.completed.emit(self.path, inspect_ephemeris(self.path))
 
 
 class Stage45Page(QWidget):
@@ -352,6 +375,8 @@ class Stage45Page(QWidget):
         self.ephemeris_status.setParent(panel)
         self.ephemeris_status.hide()
         self.ephemeris_data = None
+        self.ephemeris_reader = None
+        self.pending_ephemeris = False
         self.ephemeris_summary()
         self.environment_status = label("环境检查：待检查（仪表、手机、星历）", "heading", True)
         self.environment_status.setParent(panel)
@@ -811,12 +836,33 @@ class Stage45Page(QWidget):
             self.settings.setValue("ephemeris_path", path)
 
     def ephemeris_summary(self, *_):
-        path = self.fields["ephemeris_path"].text()
+        path = self.fields["ephemeris_path"].text().strip()
         self.settings.setValue("ephemeris_path", path)
-        self.settings.sync()
-        data = inspect_ephemeris(path) if path else None
-        self.set_ephemeris_data(data)
-        return data
+        if not path:
+            self.set_ephemeris_data(None)
+            return
+        self.ephemeris_status.setText("星历：正在读取")
+        self.update_environment_header()
+        if self.ephemeris_reader is not None:
+            self.pending_ephemeris = True
+            return
+        reader = self.ephemeris_reader = EphemerisRead(path, self)
+        reader.completed.connect(self.install_ephemeris_preview)
+        reader.finished.connect(self.finish_ephemeris_preview)
+        reader.start()
+
+    def install_ephemeris_preview(self, path, data):
+        if path == self.fields["ephemeris_path"].text().strip() and not self.window.closing:
+            self.set_ephemeris_data(data)
+
+    def finish_ephemeris_preview(self):
+        reader, self.ephemeris_reader = self.ephemeris_reader, None
+        reader.deleteLater()
+        if self.window.closing:
+            self.window.close()
+        elif self.pending_ephemeris:
+            self.pending_ephemeris = False
+            self.ephemeris_summary()
 
     def set_ephemeris_data(self, data):
         old = self.ephemeris_data
@@ -838,10 +884,7 @@ class Stage45Page(QWidget):
             self.ephemeris_status.setText("星历：不可读")
         else:
             self.ephemeris_status.setText(f"星历：{state} · 有效期待核对")
-        def identity(value):
-            return tuple(value.get(k) for k in ("file", "size_bytes", "mtime_ns")) if value else None
-        changed = identity(old) != identity(data) or (
-            (old or {}).get("validity") != (data or {}).get("validity"))
+        changed = ephemeris_identity(old) != ephemeris_identity(data)
         readable = bool(data and data.get("status") == "GPS_EPOCHS_READ")
         if hasattr(self, "confirmed") and (changed or not readable):
             self.confirmed.setChecked(False)
@@ -955,6 +998,7 @@ class Stage45Page(QWidget):
         v = {key: field.text().strip() for key, field in self.fields.items()}
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
+                 checked_ephemeris=self.ephemeris_data,
                  connection_check=self.gss_snapshot, phone_check=self.phone_snapshot,
                  auto_time_sync=self.auto_time_sync.isChecked(), quick_sweep=self.quick_sweep.isChecked(),
                  quick_single=self.quick_single.isChecked(), step=self.step.currentText())
@@ -968,7 +1012,9 @@ class Stage45Page(QWidget):
                     if not v["host"] or not 1 <= int(v["port"]) <= 65535:
                         raise ValueError("填写仪表地址和有效端口")
                 if action in MODES:
-                    data = self.ephemeris_summary()
+                    if self.ephemeris_reader is not None:
+                        raise DeviceError("正在读取星历，请等待读取完成")
+                    data = self.ephemeris_data
                     if not data or data.get("status") != "GPS_EPOCHS_READ":
                         raise DeviceError("星历文件不可读：" + ephemeris_description(data))
                     if data.get("validity") != "COVERED":

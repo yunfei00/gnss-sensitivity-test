@@ -375,6 +375,7 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
                            "calibration": "test", "plane": "test", "folder": str(tmp_path / "output")}.items():
             page.fields[key].setText(value)
         page.fields["scenario"].setText("GPS static")
+        wait_for(app, lambda: page.ephemeris_reader is None)
         page.established = True
         page.checked_device = device
         page.phone_checked_device = device
