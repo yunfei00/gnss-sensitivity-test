@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .presentation import reason_text
+from .failure_screenshot import screenshot_path
 from .satellite_cn0 import cn0_display, ranked_satellites, CONSTELLATIONS
 
 MODES = {"quick": "快速试验", "fixed": "固定功率", "search": "临界点搜索"}
@@ -46,10 +47,15 @@ def export_stage45(directory):
     csv_path = directory / "report.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow((*COLUMNS, *SCREEN_COLUMNS, "cn0_db_hz_desc", "cn0_satellites_detail", "beijing_time"))
+        writer.writerow((*COLUMNS, *SCREEN_COLUMNS, "cn0_db_hz_desc", "cn0_satellites_detail", "beijing_time",
+                         "failure_screenshot_path", "failure_screenshot_status", "failure_screenshot_reason",
+                         "failure_screenshot_beijing_time"))
         for row in rows:
+            shot = row.get("failure_screenshot") or {}
             values = (*(row.get(key) for key in COLUMNS), *screen_columns(row),
-                      cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True), beijing_time(row.get("utc")))
+                      cn0_display(row.get("raw")), cn0_display(row.get("raw"), detailed=True), beijing_time(row.get("utc")),
+                      screenshot_path(row), shot.get("status"), shot.get("reason"),
+                      beijing_time(shot.get("capture_utc")) if shot.get("capture_utc") else None)
             writer.writerow([("'" + value if isinstance(value, str) and value.lstrip().startswith(
                 ("=", "+", "-", "@")) else value) for value in values])
     html_path = write_stage45_html(directory, task)
@@ -88,10 +94,23 @@ def render_stage45_html(task, *, preview=False):
     rows = [item for level in task["levels"] for item in level.get("attempts", [])]
     def cells(values, kind="td"):
         return "<tr>" + "".join(f"<{kind}>{escape(str('—' if value is None else value))}</{kind}>" for value in values) + "</tr>"
-    powers = ("档位 (dBm)", "PASS", "FAIL", "INVALID", "成功率", "档位结论")
-    power_rows = "".join(cells((level["power_dbm"], level["passed"], level["failed"], level["invalid"],
-                                 f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
-                                 level.get("verdict"))) for level in task["levels"])
+    early = task.get("formal_sample_policy", {}).get("early_decision") is True
+    powers = ("档位 (dBm)", "PASS", "FAIL", "INVALID", "实测成功率", "档位结论")
+    if early:
+        powers += ("有效次数", "免测次数", "结束原因")
+    def power_values(level):
+        power = level["power_dbm"]
+        if level.get("power_visit", 1) > 1:
+            power = f"{power:g}（第{level['power_visit']}批·复测）"
+        values = (power, level["passed"], level["failed"], level["invalid"],
+                  f"{level['success_rate']:.1%}" if level.get("success_rate") is not None else None,
+                  level.get("verdict"))
+        if early:
+            reason = {"PASS_TARGET_REACHED": "达到19次PASS", "FAIL_LIMIT_REACHED": "累计2次FAIL"}.get(
+                level.get("completion_reason"), "未完成")
+            values += (level.get("valid"), level.get("skipped_valid"), reason)
+        return values
+    power_rows = "".join(cells(power_values(level)) for level in task["levels"])
     details = {**task, "levels": [{k: v for k, v in level.items() if k != "attempts"} for level in task["levels"]]}
     command_only = any((level.get("power_evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK"
                        for level in task["levels"])
@@ -115,10 +134,19 @@ def render_stage45_html(task, *, preview=False):
         screen = {"ON": "亮屏", "OFF": "灭屏", "MIXED": "混合", "AMBIENT": "息屏显示", "UNKNOWN": "未知"}.get(display, display)
         status = escape(f"屏幕 {screen} · WakeLock {boolean(lock)} · 电量 {shown(battery)}% · 充电 {boolean(charging)}")
         reason = escape(reason_text(row.get("reason")))
+        shot = row.get("failure_screenshot") or {}
+        shot_path = screenshot_path(row)
+        if shot_path:
+            shot_note = (f'<br><b>失败现场：</b><a href="{escape(shot_path, quote=True)}">查看手机截图</a>'
+                         f' · {escape(beijing_time(shot.get("capture_utc")))}（北京时间）')
+        elif shot:
+            shot_note = f'<br><b>失败现场截图：</b>{escape(str(shot.get("reason") or "不可用"))}'
+        else:
+            shot_note = ""
         return (f'<tr class="trial">{columns}</tr>'
                 f'<tr class="trial-detail"><td colspan="8" style="background-color:#f4f7fb; padding:4px 8px;">'
                 f'<b>原因：</b>{reason}<br><b>卫星明细：</b>{satellite_inline(row.get("raw"))}'
-                f'<br><span style="color:#607185">{status}</span></td></tr>')
+                f'<br><span style="color:#607185">{status}</span>{shot_note}</td></tr>')
 
     attempt_rows = "".join(attempt_row(row) for row in rows)
     audit = ('<p>完整版本、环境、统计与审计请查看 <a href="task.json">任务 JSON</a>。</p>' if preview
@@ -127,6 +155,8 @@ def render_stage45_html(task, *, preview=False):
     threshold = task.get("confirmed_threshold_dbm")
     threshold_text = "未确认" if threshold is None else f"{threshold:g} dBm"
     sample_info = "快速试验独立记录" if task["mode"] == "quick" else "每档 20 个有效样本，至少 19 PASS"
+    if early and task["mode"] != "quick":
+        sample_info = "每档最多20个有效样本；19次PASS或累计2次FAIL即完成判定。成功率仅按实测样本计算，免测不计入"
     if task.get("plan", {}).get("quick_sweep"):
         sample_info = "快速粗细搜索（每档有效样本全部通过才判定该档PASS，非正式验收）"
         candidate = task.get("quick_candidate_dbm")
@@ -137,6 +167,12 @@ def render_stage45_html(task, *, preview=False):
     if task["mode"] == "search" and "search_precision_db" in task.get("plan", {}):
         passed, failed, width = (task.get(key) for key in ("search_pass_dbm", "search_fail_dbm", "search_bracket_width_db"))
         sample_info += f"；搜索精度 {task['plan']['search_precision_db']:g} dB"
+        if task.get("search_unstable_powers_dbm"):
+            unstable = ", ".join(f"{power:g}" for power in task["search_unstable_powers_dbm"])
+            threshold_text += f"；复测结果不一致档位 {unstable} dBm（保留所有批次，不作稳定临界点确认）"
+        if task.get("reason") == "POWER_BOUND_REACHED":
+            threshold_text += (f"；已到允许功率边界（{shown(task['plan'].get('minimum_dbm'))}"
+                               f"～{shown(task['plan'].get('maximum_dbm'))} dBm）")
         threshold_text += f"；已测通过档 {shown(passed)} dBm，失败档 {shown(failed)} dBm，区间 {shown(width)} dB"
     qualification = ("<p>底层 GNSS HAL 冷启动清理效果及实际辅助数据注入尚未实机核验；"
                      "以下 PASS/FAIL 仅为测量指标判定，不代表正式冷启动条件已验收。</p>"

@@ -11,6 +11,30 @@ import math
 from . import __version__
 from .core import DeviceError, LinkError, PASS_COUNT, RunConfig, SAMPLES, UserStop, evaluate
 from .stage5_sweep import next_power, next_quick_power, quick_bracket, FORMAL_PRECISION_DB
+from .failure_screenshot import record_failure_screenshot
+
+
+MAX_QUICK_COUNT = 1000
+
+
+def quick_step_value(value):
+    try:
+        step = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("快速测试步长须为正数") from exc
+    if not math.isfinite(step) or step < 0.0001 or round(step, 4) != step:
+        raise ValueError("快速测试步长须为正数，最小0.0001 dB，最多四位小数")
+    return step
+
+
+def quick_count_value(value):
+    try:
+        count = int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("快速测试次数须为正整数") from exc
+    if not 1 <= count <= MAX_QUICK_COUNT:
+        raise ValueError(f"快速测试次数须在1到{MAX_QUICK_COUNT}之间")
+    return count
 
 
 @dataclass(frozen=True)
@@ -42,10 +66,13 @@ class TestPlan:
         numbers = (self.power_dbm, self.settle_s, self.task_timeout_s)
         if not all(math.isfinite(value) for value in numbers):
             raise ValueError("功率和时间必须为有限值")
-        if self.mode not in {"quick", "fixed", "search"} or self.quick_count not in (1, 3, 5):
-            raise ValueError("测试模式或快速测试次数无效")
+        if self.mode not in {"quick", "fixed", "search"}:
+            raise ValueError("测试模式无效")
+        if type(self.quick_count) is not int or not 1 <= self.quick_count <= MAX_QUICK_COUNT:
+            raise ValueError(f"快速测试次数须为1到{MAX_QUICK_COUNT}之间的整数")
         if self.quick_sweep:
-            if (self.mode != "quick" or self.quick_step_db not in (5, 2, 1, 0.5)
+            quick_step_value(self.quick_step_db)
+            if (self.mode != "quick"
                     or not math.isfinite(self.quick_minimum_dbm)
                     or not math.isfinite(self.quick_maximum_dbm)
                     or not self.quick_minimum_dbm <= self.power_dbm <= self.quick_maximum_dbm
@@ -101,12 +128,25 @@ def _persist(path, record):
     temporary.replace(path)
 
 
+def _progress(phone, stage, **kwargs):
+    callback = getattr(phone, "progress", None)
+    if callback is not None:
+        callback(stage, **kwargs)
+
+
+def _progress_context(phone, power, number, total, valid, batch):
+    callback = getattr(phone, "progress_context_for", None)
+    if callback is not None:
+        callback(power, number, total, valid, batch)
+
+
 def _attempt(config, power, gss, phone, stop):
     """Return the verdict, raw telemetry and any fault requiring immediate stop."""
     raw = None
     gss_operation = True
     try:
         stop.check()
+        _progress(phone, "POWER", detail="核验本轮仪表功率")
         if not gss.verify_power_dbm(power):
             raise DeviceError("本轮采集前功率未核验")
         gss_operation = False
@@ -115,6 +155,7 @@ def _attempt(config, power, gss, phone, stop):
         raw = phone.attempt(config.reference, config.observation_s)
         stop.check()
         gss_operation = True
+        _progress(phone, "RESULT", detail="核验功率与定位结果")
         if not gss.verify_power_dbm(power):
             raise DeviceError("本轮采集后场景或功率异常")
         gss_operation = False
@@ -142,6 +183,15 @@ def _statistics(level):
     level["success_rate"] = level["passed"] / level["valid"] if level["valid"] else None
 
 
+def formal_decision(level):
+    """A fixed 19-of-20 outcome is irrevocable after 19 PASS or 2 FAIL."""
+    if level["passed"] >= PASS_COUNT:
+        return "PASS"
+    if level["failed"] > SAMPLES - PASS_COUNT:
+        return "FAIL"
+    return None
+
+
 def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None):
     """Each trial is journaled before progressing, including interrupted attempts."""
     stop = stop if isinstance(stop, TaskStop) else TaskStop(stop or Event(), plan.task_timeout_s)
@@ -154,19 +204,31 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
     record = {"run_id": str(uuid4()), "started_utc": _now(), "software_version": __version__,
               "mode": plan.mode, "mock": plan.mock, "status": "RUNNING", "plan": asdict(plan),
               "environment": evidence or {}, "levels": [], "confirmed_threshold_dbm": None}
+    if plan.mode != "quick":
+        record["formal_sample_policy"] = {"maximum_valid": SAMPLES, "required_pass": PASS_COUNT,
+                                          "failure_limit": SAMPLES - PASS_COUNT + 1,
+                                          "early_decision": True}
     config = plan.evaluation_config()
     _persist(path, record)
     gss_touched = phone_touched = False
     power = plan.power_dbm
+    phase = "仪表预检"
     try:
         stop.check()
+        notify("PHASE", {"stage": "POWER", "detail": phase})
         record["instrument"] = gss.preflight()
         stop.check()
+        phase = "初始化手机任务"
+        notify("PHASE", {"stage": "CHECK", "detail": phase})
         phone_touched = True
         record["phone"] = phone.preflight()
         _persist(path, record)
         stop.check()
         gss_touched = True
+        phase = "场景准备与时间对齐"
+        notify("PHASE", {"stage": "ALIGN", "detail": phase})
+        _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES, 0, 1)
+        _progress(phone, "POWER", detail="准备仪表场景与时间对齐")
         gss.start_scenario(plan.scenario_id)
         alignment = getattr(gss, "time_evidence", None)
         if alignment:
@@ -176,6 +238,8 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
             _persist(path, record)
             notify("TIME_SYNC", alignment)
         completed = {}
+        formal_visits = {}
+        formal_fine = False
         quick_step = plan.quick_step_db
         while power is not None:
             stop.check()
@@ -183,11 +247,22 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                      "passed": 0, "failed": 0, "invalid": 0, "attempts": []}
             if plan.quick_sweep:
                 level["search_step_db"] = quick_step
+            if plan.mode == "search":
+                visits = formal_visits.setdefault(power, [])
+                level["power_visit"] = len(visits) + 1
+                level["search_batch"] = len(record["levels"]) + 1
+                level["boundary_recheck"] = bool(visits)
             record["levels"].append(level)
             _persist(path, record)
             notify("LEVEL", level.copy())
             try:
+                phase = "设定及核验功率"
+                notify("PHASE", {"stage": "POWER", "detail": phase})
+                _progress_context(phone, power, None, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                  0, len(record["levels"]))
+                _progress(phone, "POWER", detail="设置仪表功率")
                 gss.set_power_dbm(power)
+                _progress(phone, "POWER", detail="等待功率稳定", wait_s=plan.settle_s)
                 getattr(phone, "wait_with_heartbeat", stop.wait)(plan.settle_s)
                 stop.check()
                 verified = gss.verify_power_dbm(power)
@@ -201,18 +276,24 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 level["attempts"].append(item)
                 level["invalid"] += 1
                 _persist(path, record)
+                record_failure_screenshot(directory, len(record["levels"]), item, phone, stop)
+                _persist(path, record)
                 notify("ATTEMPT", item)
                 raise
             consecutive = 0
             while ((level["valid"] if plan.quick_sweep else len(level["attempts"])) < plan.quick_count
-                   if plan.mode == "quick" else level["valid"] < SAMPLES):
+                   if plan.mode == "quick" else formal_decision(level) is None and level["valid"] < SAMPLES):
                 stop.check()
                 started = monotonic()
                 number = len(level["attempts"]) + 1
                 begin_sample = getattr(phone, "begin_sample", None)
                 if begin_sample is not None:
                     begin_sample()
+                _progress_context(phone, power, number, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                  level["valid"], len(record["levels"]))
                 notify("TRIAL", {"power_dbm": power, "number": number, "started_monotonic": started})
+                phase = "执行单轮采集与判定"
+                notify("PHASE", {"stage": "ACQUIRE", "detail": phase})
                 verdict, raw, fault = _attempt(config, power, gss, phone, stop)
                 item = {**verdict, "number": number, "power_dbm": power, "utc": _now(),
                         "elapsed_s": round(monotonic() - started, 3), "raw": raw,
@@ -229,8 +310,19 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                     level["passed"] += int(verdict["status"] == "PASS")
                     level["failed"] += int(verdict["status"] == "FAIL")
                 _statistics(level)
+                if verdict["status"] == "INVALID":
+                    _progress(phone, "ERROR", detail=verdict.get("reason", "本轮无效"), verdict="INVALID", terminal=True)
+                else:
+                    _progress(phone, "SAVE", detail="保存本轮结果与必要截图", verdict=verdict["status"], terminal=True)
                 _persist(path, record)
+                if item["status"] in ("FAIL", "INVALID"):
+                    record_failure_screenshot(directory, len(record["levels"]), item, phone, stop)
+                    _persist(path, record)
                 notify("ATTEMPT", item)
+                if verdict["status"] != "INVALID":
+                    _progress_context(phone, power, number, plan.quick_count if plan.mode == "quick" else SAMPLES,
+                                      level["valid"], len(record["levels"]))
+                    _progress(phone, "ROUND_DONE", detail="本轮已保存", verdict=verdict["status"], terminal=True)
                 if fault is not None:
                     raise fault
                 if consecutive >= plan.consecutive_invalid or level["invalid"] >= plan.maximum_invalid:
@@ -257,21 +349,46 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
                 power, quick_step = candidate, next_step
                 continue
             if plan.mode != "quick":
-                level["verdict"] = "PASS" if level["passed"] >= PASS_COUNT else "FAIL"
+                level["verdict"] = formal_decision(level)
+                level["completion_reason"] = ("PASS_TARGET_REACHED" if level["verdict"] == "PASS"
+                                              else "FAIL_LIMIT_REACHED")
+                level["skipped_valid"] = SAMPLES - level["valid"]
                 completed[power] = level["verdict"]
             _persist(path, record)
+            if plan.mode != "quick":
+                notify("FORMAL_LEVEL", {key: level[key] for key in
+                       ("power_dbm", "verdict", "valid", "passed", "failed", "invalid",
+                        "completion_reason", "skipped_valid")})
             if plan.mode != "search":
                 record["reason"] = "QUICK_COMPLETE" if plan.mode == "quick" else "FIXED_COMPLETE"
                 break
+            formal_visits[power].append(level["verdict"])
+            unstable = sorted(p for p, results in formal_visits.items() if len(set(results)) > 1)
             passed, failed = quick_bracket(completed)
+            formal_fine = formal_fine or (passed is not None and failed is not None)
             candidate, reason = next_power(completed, power, plan.minimum_dbm, plan.maximum_dbm,
-                                           plan.maximum_levels, plan.search_precision_db, plan.power_dbm)
+                                           plan.maximum_levels, plan.search_precision_db, plan.power_dbm,
+                                           fine=formal_fine)
             width = round(passed - failed, 8) if passed is not None and failed is not None else None
-            record.update(search_pass_dbm=passed, search_fail_dbm=failed, search_bracket_width_db=width, reason=reason)
+            # A neighboring PASS/FAIL pair warrants one independent repeat of the
+            # failed batch. If it passes, keep walking at fine resolution.
+            recheck = False
+            if reason == "ADJACENT_BOUNDARY" and len(formal_visits[failed]) == 1:
+                if len(record["levels"]) < plan.maximum_levels:
+                    candidate, reason, recheck = failed, None, True
+                else:
+                    reason = "MAX_LEVELS_REACHED"
+            elif reason == "ADJACENT_BOUNDARY" and unstable:
+                reason = "UNSTABLE_BOUNDARY"
+            if candidate is not None and len(record["levels"]) >= plan.maximum_levels:
+                candidate, reason, recheck = None, "MAX_LEVELS_REACHED", False
+            record.update(search_pass_dbm=passed, search_fail_dbm=failed, search_bracket_width_db=width,
+                          search_unstable_powers_dbm=unstable, reason=reason)
             _persist(path, record)
             notify("SEARCH_LEVEL", {"power_dbm": power, "verdict": level["verdict"],
                                     "pass_dbm": passed, "fail_dbm": failed, "width_db": width,
-                                    "precision_db": plan.search_precision_db, "next_power_dbm": candidate})
+                                    "precision_db": plan.search_precision_db, "next_power_dbm": candidate,
+                                    "boundary_recheck": recheck, "unstable_powers_dbm": unstable})
             stop.check()
             power = candidate
         passes = [power for power, verdict in completed.items() if verdict == "PASS"]
@@ -281,10 +398,17 @@ def run_task(plan, gss, phone, directory, stop=None, notify=None, evidence=None)
         if plan.mode == "fixed":
             record["verdict"] = record["levels"][0]["verdict"]
         record["status"] = "FINISHED"
+        _progress(phone, "FINISHED", detail="测试任务结束，正在安全停止", terminal=True)
     except Exception as exc:
         reason = "TASK_TIMEOUT" if isinstance(exc, UserStop) and not stop.event.is_set() and stop.is_set() else str(exc)
         record["status"] = "STOPPED" if isinstance(exc, UserStop) and reason == "USER_STOP" else "PAUSED"
         record["reason"] = reason
+        if record["status"] == "PAUSED":
+            record["failure_stage"] = getattr(phone, "progress_stage", None) if phase == "执行单轮采集与判定" else phase
+            record["failure_stage"] = record["failure_stage"] or phase
+            notify("PHASE", {"stage": "ERROR", "detail": f"{record['failure_stage']} · {reason}"})
+        _progress(phone, "STOPPED" if record["status"] == "STOPPED" else "ERROR",
+                  detail=reason, terminal=True)
         if plan.quick_sweep:
             record["quick_boundary_found"] = False
         if record["levels"] and record["levels"][-1]["status"] == "RUNNING":

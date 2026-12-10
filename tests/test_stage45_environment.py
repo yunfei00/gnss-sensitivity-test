@@ -111,3 +111,21 @@ def test_blank_fit_interval_uses_explicit_estimate(tmp_path):
     assert data["fit_interval_assumed_records"] == 8
     assert "估算" in ephemeris_description(data)
     assert "记录时间（北京时间）" in ephemeris_description(data)
+
+
+def test_check_display_identifies_each_failure_without_changing_gate():
+    from desktop.stage45_environment import check_display
+    result = {"ready": False, "gss_ready": False, "phone_ready": False,
+              "ephemeris_ready": False, "ephemeris_readable": True}
+    original = result.copy()
+    details = check_display(result, {"identity": "GSS", "scenario": "", "state": 2},
+                            {"ready": True, "active_attempt": None, "wifi_connected": True},
+                            {"validity": "EXPIRED"})
+    assert details == [("仪表", "未通过", "场景未加载"),
+                       ("手机", "未通过", "蜂窝网络状态未验证、Wi-Fi 已连接"),
+                       ("星历", "警告", "星历已过期")]
+    assert result == original
+    result["ephemeris_readable"] = False
+    details = check_display(result, None, None, {"reason": "文件不存在"}, "GSS 超时", "USB 未授权")
+    assert details == [("仪表", "未通过", "GSS 超时"), ("手机", "未通过", "USB 未授权"),
+                       ("星历", "未通过", "文件不存在")]

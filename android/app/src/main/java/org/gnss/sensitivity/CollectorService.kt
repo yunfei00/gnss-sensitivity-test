@@ -39,9 +39,21 @@ class CollectorService : Service() {
             private set
         @Volatile var running = false
             private set
-        @Volatile var rootEvidence = "尚未检测 Root"
+        @Volatile var logStatistics: LogStatistics? = null
+            private set
+        @Volatile internal var lastManualMonitor: CollectorDisplay? = null
+            private set
+        @Volatile internal var lastAutomaticMonitor: CollectorDisplay? = null
+            private set
+        @Volatile internal var testProgress: TestProgress? = null
+            private set
+        @Volatile internal var progressContactMs: Long = 0L
+            private set
     }
 
+    private var logServiceLease = false
+    private var lastLogSizeSample = -1L
+    private var sampledLogBytes = 0L
     private lateinit var worker: HandlerThread
     private lateinit var handler: Handler
     private lateinit var journal: SQLiteJournal
@@ -50,6 +62,7 @@ class CollectorService : Service() {
     private lateinit var lease: CollectionLease
     private var lastPower: PowerSnapshot? = null
     private var lastGnssCallback: Long? = null
+    private var automaticFrameNs: Long? = null
     private var lastRunContact: Long? = null
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) = Unit
@@ -81,6 +94,8 @@ class CollectorService : Service() {
             }
         }
     }
+    // Only the event worker may start the USB listener; independent collection does not need it.
+    private var usbWorkerRunning = false
     @Volatile private var server: ServerSocket? = null
     @Volatile private var client: Socket? = null
     @Volatile private var closed = false
@@ -108,6 +123,12 @@ class CollectorService : Service() {
             .setContentText("USB GNSS 采集服务").setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "停止当前试验", stop).build())
             .setSmallIcon(android.R.drawable.ic_menu_mylocation).build())
+        // Foreground notification has already been posted; refuse collection during offline log maintenance.
+        if (!logAccess.beginService()) {
+            stopSelf()
+            return
+        }
+        logServiceLease = true
         location = checkNotNull(getSystemService(LocationManager::class.java))
         val preferences = getSharedPreferences("installation", MODE_PRIVATE)
         deviceId = preferences.getString("id", null) ?: UUID.randomUUID().toString().also {
@@ -128,12 +149,32 @@ class CollectorService : Service() {
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(powerReceiver, filter, null, handler)
+        logStatistics = null
+        testProgress = null
+        progressContactMs = 0L
         running = true
-        Thread(::serve, "gnss-loopback").start()
         handler.post { refresh() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!logServiceLease || closed) return START_NOT_STICKY
+        if (intent?.action in setOf("STOP_IDLE_FOR_LOGS", "STOP_USB_IDLE")) handler.post {
+            // Recheck on the event thread; a new CONFIGURE_RUN must never be interrupted.
+            // Explicit USB stop can disconnect an idle host, but log maintenance requires disconnection first.
+            val usbStop = intent?.action == "STOP_USB_IDLE"
+            if (!closed && run == null && manual == null && active == null && prepared == null && (usbStop || client == null)) {
+                closed = true
+                runCatching { server?.close() }
+                runCatching { client?.close() }
+                stopSelf()
+            } else {
+                Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(this, if (usbStop) "请先结束当前自动化任务，再停止 USB 通信" else
+                        "请先结束采集并断开上位机连接，再停止服务", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        if (intent?.action == "START_USB") handler.post { startUsb() }
         if (intent?.action == "START_MANUAL") handler.post { startManual() }
         if (intent?.action == "STOP_MANUAL") handler.post { stopManual(); refresh() }
         if (intent?.action == "STOP_RUN_LOCAL") handler.post {
@@ -153,6 +194,10 @@ class CollectorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (!logServiceLease) {
+            super.onDestroy()
+            return
+        }
         running = false
         closed = true
         lease.stop()
@@ -162,12 +207,24 @@ class CollectorService : Service() {
         runCatching { server?.close() }
         runCatching { client?.close() }
         handler.post {
-            stopManual("SERVICE_STOP")
-            endRun("SERVICE_STOP")
-            journal.close()
+            try {
+                stopManual("SERVICE_STOP")
+                endRun("SERVICE_STOP")
+            } finally {
+                try { journal.close() } finally { logAccess.endService() }
+            }
         }
         worker.quitSafely()
         super.onDestroy()
+    }
+
+    private fun startUsb() {
+        if (closed || usbWorkerRunning) return
+        if (manual != null || run != null || active != null || prepared != null) return
+        lastError = null
+        usbWorkerRunning = true
+        Thread(::serve, "gnss-loopback").start()
+        refresh()
     }
 
     private fun serve() {
@@ -213,6 +270,13 @@ class CollectorService : Service() {
                 endRun("TRANSPORT_ERROR")
                 refresh()
             }
+        } finally {
+            server = null
+            client = null
+            handler.post {
+                usbWorkerRunning = false
+                refresh()
+            }
         }
     }
 
@@ -223,6 +287,7 @@ class CollectorService : Service() {
             refresh()
             return
         }
+        lastManualMonitor = null
         lastError = null
         val id = UUID.randomUUID().toString()
         val session = ManualSession(location, handler, { refresh() }, { reason ->
@@ -248,6 +313,9 @@ class CollectorService : Service() {
 
     private fun stopManual(reason: String = "USER_STOP") {
         val session = manual ?: return
+        // Preserve the final real frame for presentation, independently of transport state.
+        lastManualMonitor = manualDisplay(session).copy(manualActive = false, wakeLockHeld = false,
+            reason = reason)
         auditPower("MANUAL_END", reason = reason)
         manual = null
         val id = manualId
@@ -281,6 +349,7 @@ class CollectorService : Service() {
         if (command.getString("run_id") == run) {
             lease.contact()
             lastRunContact = SystemClock.elapsedRealtimeNanos()
+            progressContactMs = SystemClock.elapsedRealtime()
         }
     }
 
@@ -303,18 +372,33 @@ class CollectorService : Service() {
         val stopping = active
         lease.stop()
         if (!closed) uiSnapshot = uiSnapshot.copy(wakeLockHeld = false)
-        if (reason != "RUN_STOPPED") lastError = reason
+        if (reason != "RUN_STOPPED") {
+            lastError = reason
+            testProgress?.takeIf { it.run == run && it.stage !in terminalStages }?.let {
+                val now = SystemClock.elapsedRealtime()
+                testProgress = it.copy(stage = if (reason == "USER_STOP") "STOPPED" else "ERROR",
+                    detail = reason, failedStage = it.stage, waitS = null, receivedMs = now,
+                    entries = (it.entries + ProgressEntry(if (reason == "USER_STOP") "STOPPED" else "ERROR",
+                        reason, now)).takeLast(32))
+            }
+        }
         auditPower("RUN_END", reason = reason)
         stopping?.complete("INVALID", reason)
         run = null
         prepared = null
     }
 
-    private fun status() = JSONObject()
-        .put("ready", ready() && manual == null).put("active_run", run ?: JSONObject.NULL)
+    private fun status(): JSONObject {
+        val fault = locationFault()
+        return JSONObject()
+        .put("ready", fault == null && manual == null).put("active_run", run ?: JSONObject.NULL)
         .put("active_attempt", active?.id ?: JSONObject.NULL).put("local_stop", localStop)
+        .put("prepared_attempt", prepared ?: JSONObject.NULL)
+        .put("manual_active", manual != null)
+        .put("location_fault", fault ?: JSONObject.NULL)
+        .put("test_progress_v1", true)
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android_api", Build.VERSION.SDK_INT)
-        .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", rootEvidence)
+        .put("android_version", Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME).put("root", "不检查（基础采集无需 Root）")
         .put("device_id", deviceId).put("instance_id", instanceId)
         .put("wifi_connected", wifiConnected())
         .put("cellular_default_network", cellularDefaultNetwork())
@@ -327,21 +411,34 @@ class CollectorService : Service() {
             val state = auditPower("STATE_CHANGED").json()
             state.keys().forEach { result.put(it, state.get(it)) }
         }
+    }
+
+    private fun manualDisplay(session: ManualSession): CollectorDisplay {
+        val fix = session.fix
+        return CollectorDisplay(
+            listening = server?.isClosed == false && !closed,
+            connected = client?.isClosed == false && !closed,
+            manualActive = true, manualAccuracyM = fix?.takeIf { it.hasAccuracy() }?.accuracy?.toDouble(),
+            latitude = fix?.latitude, longitude = fix?.longitude, ttff = session.ttff,
+            usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
+            satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
+            liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
+            wakeLockHeld = lease.held, monitorId = manualId?.let { "manual:$it" },
+            satelliteFrameNs = lastGnssCallback
+        )
+    }
 
     private fun refresh() {
         if (closed) return
+        // Counts are cached by the journal; sample filesystem size at most once every two seconds.
+        val now = SystemClock.elapsedRealtime()
+        if (lastLogSizeSample < 0 || now - lastLogSizeSample >= 2000) {
+            sampledLogBytes = logFileBytes(this)
+            lastLogSizeSample = now
+        }
+        logStatistics = journal.statistics().copy(bytes = sampledLogBytes)
         manual?.let { session ->
-            val fix = session.fix
-            uiSnapshot = CollectorDisplay(
-                listening = server?.isClosed == false && !closed,
-                connected = client?.isClosed == false && !closed,
-                manualActive = true, manualAccuracyM = fix?.takeIf { it.hasAccuracy() }?.accuracy?.toDouble(),
-                latitude = fix?.latitude, longitude = fix?.longitude, ttff = session.ttff,
-                usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
-                satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
-                liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
-                wakeLockHeld = lease.held
-            )
+            uiSnapshot = manualDisplay(session)
             return
         }
         fun number(key: String) = latest.optDouble(key).takeIf { it.isFinite() }
@@ -364,8 +461,13 @@ class CollectorService : Service() {
             liveErrorM = live.optDouble("horizontal_error_m").takeIf { it.isFinite() },
             liveAgeMs = live.optLong("age_ms", -1).takeIf { it >= 0 },
             liveFixCount = live.optLong("fix_count", 0), result = text("status"), reason = text("reason"),
-            lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held
+            lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held,
+            monitorId = (active?.id ?: text("attempt_id"))?.let { "automatic:$it" },
+            satelliteFrameNs = automaticFrameNs
         )
+        if (active == null && prepared == null && uiSnapshot.latestAttempt != null && uiSnapshot.result != null) {
+            lastAutomaticMonitor = uiSnapshot
+        }
     }
 
     private fun control(command: JSONObject): JSONObject {
@@ -374,7 +476,18 @@ class CollectorService : Service() {
         val id = command.takeUnless { it.isNull("attempt_id") }?.getString("attempt_id")
         val args = command.getJSONObject("payload")
         when (kind) {
-            "HELLO", "GET_STATUS", "PING" -> return status()
+            "HELLO", "GET_STATUS" -> return status()
+            "PING" -> {
+                // Optional UI-only extension. Reject stale/foreign progress without mutating collection.
+                if (run == target && manual == null && !localStop) {
+                    args.optJSONObject("test_progress")?.let { body ->
+                        parseTestProgress(target, body, SystemClock.elapsedRealtime(), testProgress)?.let {
+                            testProgress = it
+                        }
+                    }
+                }
+                return status()
+            }
             "CONFIGURE_RUN" -> {
                 check(ready() && active == null && manual == null) { "GPS disabled, precise location denied, or attempt active" }
                 if (run != target) {
@@ -383,8 +496,12 @@ class CollectorService : Service() {
                     lease.start(duration)
                     scheduleSupervision()
                     started.clear()
+                    testProgress = null
+                    progressContactMs = SystemClock.elapsedRealtime()
+                    lastAutomaticMonitor = null
                     latest = JSONObject()
                     live = JSONObject()
+                    automaticFrameNs = null
                 }
                 run = target
                 prepared = null
@@ -408,8 +525,10 @@ class CollectorService : Service() {
                             "No verified preparation for $mode"
                         }
                         prepared = id
+                        lastAutomaticMonitor = null
                         latest = JSONObject()
                         live = JSONObject()
+                    automaticFrameNs = null
                     }
                     "START_ATTEMPT" -> {
                         check(ready() && !localStop && active == null && id == prepared && id !in started)
@@ -426,6 +545,7 @@ class CollectorService : Service() {
                         prepared = null
                         latest = JSONObject()
                         live = JSONObject()
+                    automaticFrameNs = null
                         active = attempt
                         try {
                             lastGnssCallback = null
@@ -490,6 +610,7 @@ class CollectorService : Service() {
                 receiverStarted = true
                 val now = SystemClock.elapsedRealtimeNanos()
                 lastGnssCallback = now
+                automaticFrameNs = now
                 val used = mutableSetOf<Pair<Int, Int>>()
                 val satellites = JSONArray()
                 for (i in 0 until status.satelliteCount) {

@@ -22,7 +22,7 @@ REASONS = {
     "QUICK_COMPLETE": "快速测试完成", "FIXED_COMPLETE": "固定功率测试完成",
     "ADJACENT_BOUNDARY": "已确认相邻通过与未通过档位", "INVALID_LIMIT": "无效样本达到限制",
     "POWER_BOUND_REACHED": "已到达搜索功率边界", "TASK_TIMEOUT": "达到任务超时限制",
-    "NON_MONOTONIC": "档位结果不单调",
+    "NON_MONOTONIC": "档位结果不单调", "UNSTABLE_BOUNDARY": "临界区间已找到但复测不稳定",
 }
 
 

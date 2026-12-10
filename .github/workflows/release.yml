@@ -134,6 +134,9 @@ jobs:
       TAG: ${{ needs.version.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.version.outputs.commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/download-artifact@v4
         with:
           name: windows-release
@@ -150,7 +153,11 @@ jobs:
           files=(assets/*.exe assets/*.apk)
           [[ ${#files[@]} -eq 2 ]]
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Source commit: $SOURCE_COMMIT. Windows version follows the tag. Android APK uses its own version and debug signing. Hardware validation is separate." --draft
+            if [[ -f "docs/release-$TAG.md" ]]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "docs/release-$TAG.md" --draft
+            else
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Source commit: $SOURCE_COMMIT. Windows version follows the tag. Android APK uses its own version and debug signing. Hardware validation is separate." --draft
+            fi
           fi
           existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           for file in "${files[@]}"; do

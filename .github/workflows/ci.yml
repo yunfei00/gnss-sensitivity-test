@@ -15,6 +15,15 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
       - run: uv run --locked pytest -q
+      - name: Capture desktop acceptance screenshots
+        env:
+          QT_QPA_PLATFORM: windows
+        run: uv run --locked python -m scripts.capture_desktop_ui --output results/ui-v030
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-ui-screenshots
+          path: results/ui-v030/*.png
+          if-no-files-found: error
       - run: uv run --locked python -m desktop --mock --output results/ci
       - run: uv run --locked python -m desktop --workflow-mock quick --quick-count 5 --output results/workflow-quick
       - run: uv run --locked python -m desktop --workflow-mock fixed --output results/workflow-fixed

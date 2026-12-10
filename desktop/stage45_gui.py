@@ -6,11 +6,11 @@ from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStackedWidget,
-    QTabBar, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSplitter, QTabBar, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -21,15 +21,16 @@ from .gss_remote import STATES, run_operation
 from .mock import WorkflowMock
 from .phone import PhoneSession
 from .presentation import quantity, reason_text, state_text
-from .stage4_fixed import TaskStop, TestPlan, run_task
-from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description
+from .stage4_fixed import TaskStop, TestPlan, run_task, quick_step_value, quick_count_value
+from .stage45_environment import inspect_ephemeris, normalize_scenario, ephemeris_description, check_display
 from .stage45_instruments import GssCalibratedAdapter, synchronize_scenario_time
 from .stage45_phone import UsbGnssAdapter
 from .stage45_reports import MODES, export_stage45, dated_task_directory, beijing_time
-from .satellite_cn0 import cn0_display
+from .satellite_cn0 import average_cn0, cn0_display
 from .storage import Store
 from .transports import AdbTransport
-from .widgets import card, label, scroll, table
+from .widgets import card, label, scroll, table, screenshot_cell, bind_screenshot_column
+from .operator_views import NumericItem, ResultControls, color_item
 
 CONNECTION = {"host": ("GSS7000 地址", ""), "scenario": ("当前仪表场景（自动）", "")}
 MANUAL_ENV = {
@@ -38,11 +39,9 @@ MANUAL_ENV = {
 }
 ENV = {**CONNECTION, "ephemeris_path": ("星历文件（固定路径）", ""), **MANUAL_ENV,
        "port": ("TCP 端口", "15650")}
-QUICK = {"target": ("起始/目标功率 (dBm)", "-120"),
-         "quick_min": ("下探下限 (dBm，留空自动)", "")}
+QUICK = {"target": ("起始/目标功率 (dBm)", "-120")}
 START = {"start": ("起始功率 (dBm)", "-120")}
-SEARCH = {"min": ("搜索下限 (dBm)", "-140"), "max": ("搜索上限 (dBm)", "-110"),
-          "levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
+SEARCH = {"levels": ("最大档数", "25"), "search_precision": ("搜索精度 (dB)", "0.5")}
 ADV = {
     "measured": ("参考实测功率 (dBm)", ""), "reference": ("对应参考值 (dB)", ""),
     "low": ("校准下限 (dBm)", ""), "high": ("校准上限 (dBm)", ""),
@@ -56,20 +55,46 @@ ADV = {
 }
 
 
+def migrate_observation_setting(settings):
+    """Reduce the legacy 180-second saved window once; retain other settings."""
+    marker = "observation_60s_migrated"
+    if str(settings.value(marker, "false")).lower() == "true":
+        return
+    try:
+        old = float(settings.value("observation", "30"))
+    except (TypeError, ValueError):
+        old = None
+    if old == 180:
+        settings.setValue("observation", "60")
+    settings.setValue(marker, "true")
+    settings.sync()
+
+
 def build_plan(mode, v, mock=False):
+    quick_sweep = mode == "quick" and bool(v.get("quick_sweep")) and not v.get("quick_single", False)
+    # Real quick search uses the verified calibration envelope, not a manual floor.
+    quick_floor, quick_ceiling = -140.0, -110.0
+    if quick_sweep:
+        quick_floor = -200.0 if mock else float(v["low"])
+        quick_ceiling = max(-110.0, float(v["target"])) if mock else float(v["high"])
+    # Formal search also uses calibrated bounds, ignoring legacy manual limits.
+    formal_floor, formal_ceiling = -140.0, -110.0
+    if mode == "search":
+        formal_floor = -200.0 if mock else float(v["low"])
+        formal_ceiling = max(-110.0, float(v["start"])) if mock else float(v["high"])
     return TestPlan(float(v["target" if mode == "quick" else "start"]),
                     float(v["lat"] or ("0" if mock else "")), float(v["lon"] or ("0" if mock else "")),
                     v["scenario"] or ("Mock static" if mock else ""),
                     v["calibration"] or ("Mock calibration" if mock else ""), mode=mode, mock=mock,
-                    minimum_dbm=float(v["min"]) if mode == "search" else -140,
-                    maximum_dbm=float(v["max"]) if mode == "search" else -110,
+                    minimum_dbm=formal_floor,
+                    maximum_dbm=formal_ceiling,
                     search_precision_db=float(v.get("search_precision", "0.5")) if mode == "search" else 0.5,
-                    maximum_levels=int(v["levels"]) if mode == "search" else (200 if mode == "quick" and v.get("quick_sweep") else 1),
-                    quick_sweep=bool(mode == "quick" and v.get("quick_sweep")),
-                    quick_step_db=float(v.get("step", 1)),
-                    quick_minimum_dbm=float(v.get("quick_floor", -140)),
-                    quick_maximum_dbm=float(v.get("quick_ceiling", -110)),
-                    quick_count=int(v["count"]), observation_s=float(v["observation"]),
+                    maximum_levels=int(v["levels"]) if mode == "search" else (200 if quick_sweep else 1),
+                    quick_sweep=quick_sweep,
+                    quick_step_db=quick_step_value(v.get("step", 1)) if quick_sweep else 1.0,
+                    quick_minimum_dbm=quick_floor,
+                    quick_maximum_dbm=quick_ceiling,
+                    quick_count=quick_count_value(v["count"]) if mode == "quick" else 1, observation_s=float(v["observation"]),
                     settle_s=0 if mock else float(v["settle"]), task_timeout_s=float(v["timeout"]),
                     consecutive_invalid=int(v["consecutive"]), maximum_invalid=int(v["invalid"]))
 
@@ -158,6 +183,14 @@ class WorkflowWorker(QThread):
     def run(self):
         v, action = self.values, self.action
         try:
+            ephemeris = None
+            if self.plan and not self.mock:
+                ephemeris = inspect_ephemeris(v["ephemeris_path"])
+                self.update.emit("EPHEMERIS", ephemeris)
+                if not ephemeris or ephemeris.get("status") != "GPS_EPOCHS_READ":
+                    raise DeviceError("星历文件不可读：" + ephemeris_description(ephemeris))
+                if ephemeris_identity(ephemeris) != ephemeris_identity(v.get("checked_ephemeris")):
+                    raise DeviceError("星历文件或有效性已变化，请重新核对现场条件")
             if action == "check":
                 if self.mock:
                     self.update.emit("GSS", {"identity": "MOCK · GSS7000", "scenario": "Mock static",
@@ -220,7 +253,7 @@ class WorkflowWorker(QThread):
                     self.phone_adapter = phone
             if self.plan:
                 evidence = {"ephemeris": v["ephemeris_path"] or None,
-                            "ephemeris_metadata": inspect_ephemeris(v["ephemeris_path"]) if v["ephemeris_path"] else None,
+                            "ephemeris_metadata": ephemeris,
                             "ephemeris_loaded_source": "MOCK" if self.mock else "OPERATOR_CONFIRMED",
                             "scenario_time": v["time"] or None,
                             "scenario_time_source": "MOCK" if self.mock else
@@ -266,6 +299,21 @@ class WorkflowWorker(QThread):
             self.completed.emit({"status": "PAUSED", "reason": str(exc)})
 
 
+def ephemeris_identity(data):
+    return tuple((data or {}).get(key) for key in ("file", "size_bytes", "mtime_ns", "validity"))
+
+
+class EphemerisRead(QThread):
+    completed = Signal(str, object)
+
+    def __init__(self, path, parent):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        self.completed.emit(self.path, inspect_ephemeris(self.path))
+
+
 class Stage45Page(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -276,16 +324,23 @@ class Stage45Page(QWidget):
         self.gss_snapshot = self.phone_snapshot = None
         self.phone_checked_device = None
         self.phone_check_error = False
+        self.environment_checks = None
         self.logs = []
         self.fields = {}
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                                   "GNSS-Sensitivity", "Workflow-v0.2")
         self.settings.remove("cold")
+        migrate_observation_setting(self.settings)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 3, 0, 0)
         root.setSpacing(4)
         self.setStyleSheet('QPushButton { padding: 3px 8px; min-height: 18px; } QLineEdit, QComboBox { padding: 2px 5px; min-height: 20px; }')
-        body = root
+        self.body_widget = QWidget()
+        body = QVBoxLayout(self.body_widget)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        self.page_view = scroll(self.body_widget)
+        root.addWidget(self.page_view)
 
         panel, content = card()
         self.environment_panel = panel
@@ -320,8 +375,10 @@ class Stage45Page(QWidget):
         self.ephemeris_status.setParent(panel)
         self.ephemeris_status.hide()
         self.ephemeris_data = None
+        self.ephemeris_reader = None
+        self.pending_ephemeris = False
         self.ephemeris_summary()
-        self.environment_status = label("环境检查：待检查（仪表 / 手机 / 星历）", "heading", True)
+        self.environment_status = label("环境检查：待检查（仪表、手机、星历）", "heading", True)
         self.environment_status.setParent(panel)
         self.environment_status.hide()
         self.confirmed = QCheckBox("现场条件已确认")
@@ -337,7 +394,9 @@ class Stage45Page(QWidget):
         self.auto_time_sync.toggled.connect(lambda checked: self.settings.setValue("auto_time_sync", "true" if checked else "false"))
         self.time_sync_button = self.button("立即对齐时间", lambda: self.begin("time_sync"))
         content.addWidget(self.auto_time_sync)
-        self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 300)
+        self.environment_check_detail = label("仪表、手机、星历：待检查", "muted", True)
+        content.addWidget(self.environment_check_detail)
+        self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 400, scrollable=True)
         self.environment_toggle = self.button("环境设置", self.show_environment)
         env_card, env_body = card()
         env_body.setContentsMargins(7, 4, 7, 4)
@@ -353,6 +412,19 @@ class Stage45Page(QWidget):
         env_details.addWidget(self.ephemeris_summary_label, 1)
         env_details.addWidget(self.confirmed)
         env_body.addLayout(env_details)
+        self.ephemeris_summary_label.hide()
+        env_details.insertStretch(0, 1)
+        tiles = QHBoxLayout()
+        self.environment_tiles = {}
+        for name in ("仪表", "手机", "LTE", "星历"):
+            tile, fields = card(name)
+            fields.setContentsMargins(7, 3, 7, 3)
+            value = self.compact_label("未核验")
+            fields.addWidget(value)
+            tile.mouseReleaseEvent = lambda _event: self.show_environment()
+            self.environment_tiles[name] = value
+            tiles.addWidget(tile, 1)
+        env_body.addLayout(tiles)
         body.addWidget(env_card)
 
         actions, actions_layout = card()
@@ -370,44 +442,60 @@ class Stage45Page(QWidget):
         mode_row.addWidget(self.advanced_toggle)
         actions_layout.addLayout(mode_row)
         self.test_stack = QStackedWidget()
+        self.test_stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         self.test_tabs.currentChanged.connect(self.test_stack.setCurrentIndex)
         actions_layout.addWidget(self.test_stack)
-        body.addWidget(actions)
+        actions_layout.addStretch(1)
 
         quick = QWidget()
         q = QVBoxLayout(quick)
         q.setContentsMargins(0, 0, 0, 0)
         q.setSpacing(3)
-        self.step = self.combo("step", ["5", "2", "1", "0.5"])
-        self.count = self.combo("count", ["1", "3", "5"])
+        self.step = self.combo("step", ["5", "2", "1", "0.5"], editable=True)
+        self.count = self.combo("count", ["1", "3", "5"], editable=True)
+        self.step.setToolTip("可直接输入或下拉选择初始步长，单位 dB")
+        self.count.setToolTip("可直接输入或下拉选择每档测量次数（1～1000）")
         self.quick_sweep = QCheckBox("自动搜索 0.5 dB")
         self.quick_sweep.setChecked(str(self.settings.value("quick_sweep", "true")).lower() == "true")
+        self.quick_single = QCheckBox("仅测试当前功率")
+        self.quick_single.setToolTip("仅测量当前指定功率，执行次数栏设置的次数后停止，不搜索其他档位")
+        self.quick_single.setChecked(not self.quick_sweep.isChecked())
         self.quick_sweep.toggled.connect(lambda checked: self.settings.setValue("quick_sweep", "true" if checked else "false"))
+        self.quick_sweep.toggled.connect(lambda checked: self.quick_single.setChecked(not checked))
+        self.quick_single.toggled.connect(lambda checked: self.quick_sweep.setChecked(not checked))
         fields_row = QHBoxLayout()
         fields_row.setSpacing(12)
-        self.inline_fields(fields_row, QUICK, ("功率 (dBm)", "下限 (dBm)"))
-        self.field_group(fields_row, "步长", self.step)
-        self.field_group(fields_row, "次数", self.count)
-        fields_row.addWidget(self.quick_sweep)
+        self.inline_fields(fields_row, QUICK, ("起始功率 (dBm)",))
+        self.fields["target"].setToolTip("自动搜索不另设上下限，使用高级参数中的已校准功率范围。")
         fields_row.addStretch(1)
         q.addLayout(fields_row)
-        buttons = QHBoxLayout()
+        sampling = QHBoxLayout()
+        self.field_group(sampling, "步长", self.step)
+        self.field_group(sampling, "次数", self.count)
+        sampling.addStretch(1)
+        q.addLayout(sampling)
+        options = QHBoxLayout()
+        options.addWidget(self.quick_sweep)
+        options.addWidget(self.quick_single)
+        options.addStretch(1)
+        q.addLayout(options)
+        buttons = QGridLayout()
         self.quick_actions = []
         for title, action in (
             ("设置功率", lambda: self.begin("set")), ("读取功率", lambda: self.begin("read")),
             ("增加功率", lambda: self.adjust(1)), ("降低功率", lambda: self.adjust(-1)),
-            ("用作正式起始功率", self.transfer), ("开始快速测试", lambda: self.begin("quick")),
+            ("转入正式起始档", self.transfer), ("开始快速测试", lambda: self.begin("quick")),
         ):
             button = self.button(title, action)
             self.quick_actions.append(button)
             if title == "开始快速测试":
                 button.setProperty("role", "primary")
-                buttons.addStretch(1)
-            buttons.addWidget(button)
+            index = len(self.quick_actions) - 1
+            buttons.addWidget(button, index // 3, index % 3)
         self.quick_stop = self.button("停止快速测试", self.stop_quick)
         self.quick_stop.setProperty("role", "stop")
         self.quick_stop.setEnabled(False)
-        buttons.addWidget(self.quick_stop)
+        buttons.addWidget(self.quick_stop, 2, 0, 1, 3)
         q.addLayout(buttons)
         self.quick_candidate = None
         self.quick_candidate_label = self.compact_label("快速候选通过档 —")
@@ -424,27 +512,33 @@ class Stage45Page(QWidget):
         formal_row = QHBoxLayout()
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
         formal_row.addWidget(self.mode)
-        self.inline_fields(formal_row, START, ("起始功率 (dBm)",))
-        formal_row.addWidget(label(f"{SAMPLES} 次 / 至少 {PASS_COUNT} PASS"))
         formal_row.addStretch(1)
         self.formal = self.button("开始正式测试", self.start_formal)
         self.formal.setProperty("role", "primary")
         self.stop_button = self.button("停止当前操作", self.stop)
         self.stop_button.setProperty("role", "stop")
-        formal_row.addWidget(self.formal)
-        formal_row.addWidget(self.stop_button)
         f.addLayout(formal_row)
+        formal_power = QHBoxLayout()
+        self.inline_fields(formal_power, START, ("起始功率 (dBm)",))
+        formal_power.addStretch(1)
+        f.addLayout(formal_power)
+        f.addWidget(label(f"最多 {SAMPLES} 次 / {PASS_COUNT} PASS 或 {SAMPLES - PASS_COUNT + 1} FAIL 即结束", "muted", True))
         self.search_settings = QWidget()
         search = QHBoxLayout(self.search_settings)
         search.setContentsMargins(0, 0, 0, 0)
         search.setSpacing(10)
-        self.inline_fields(search, SEARCH, ("下限 (dBm)", "上限 (dBm)", "最大档数", "精度 (dB)"))
-        self.fields["search_precision"].setToolTip("正式搜索最终通过/失败区间的最大宽度；先扩展边界，再按精度二分，不是固定步长")
+        self.inline_fields(search, SEARCH, ("最大档数", "精度 (dB)"))
+        self.fields["start"].setToolTip("正式搜索从起始功率独立判定，自动沿用高级参数的已校准功率范围。")
+        self.fields["search_precision"].setToolTip("正式搜索先逐档1 dB试探，再按精度逐档细探；相邻失败档复测一次")
         search.addStretch(1)
         f.addWidget(self.search_settings)
         self.mode.currentIndexChanged.connect(lambda index: self.search_settings.setVisible(index == 1))
         self.search_settings.setVisible(self.mode.currentIndex() == 1)
         f.addStretch(1)
+        formal_actions = QHBoxLayout()
+        formal_actions.addWidget(self.formal)
+        formal_actions.addWidget(self.stop_button)
+        f.addLayout(formal_actions)
         self.test_stack.addWidget(formal)
 
         self.advanced, adv = card()
@@ -464,7 +558,7 @@ class Stage45Page(QWidget):
         r.setSpacing(3)
         self.status = self.compact_label("待开始")
         self.quick_status = self.formal_status = self.status
-        self.counts = label("", "muted")
+        self.counts = label("", "muted", True)
         self.elapsed = label("总用时 0 s", "muted")
         self.trial_elapsed = label("本次用时 —", "heading")
         self.trial_elapsed.setToolTip("本轮准备、冷启动等待、定位采集及结果核验的实际耗时，不是 TTFF")
@@ -472,13 +566,20 @@ class Stage45Page(QWidget):
         self.trial_started = None
         self.progress = QProgressBar()
         self.progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.progress.setTextVisible(False)
         self.progress.setRange(0, SAMPLES)
         self.progress.setValue(0)
         stats = QHBoxLayout()
-        for widget in (self.counts, self.elapsed, self.trial_elapsed, self.progress):
+        r.addWidget(self.counts)
+        for widget in (self.elapsed, self.trial_elapsed, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
-        self.attempts = table(("序号", "功率 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓", "本次用时 s"))
+        self.phase_line = label("等待任务", "muted", True)
+        self.phase_info = None
+        r.addWidget(self.phase_line)
+        result_actions = QHBoxLayout()
+        r.addLayout(result_actions)
+        self.attempts = table(("序号", "目标 dBm", "TTFF s", "误差 m", "可见", "解算", "判定", "原因", "北京时间", "C/N₀ (dB-Hz) ↓", "本次用时 s", "手机截图", "平均 C/N₀"))
         header = self.attempts.horizontalHeader()
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
@@ -494,10 +595,33 @@ class Stage45Page(QWidget):
             header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
             self.attempts.setColumnWidth(index, width)
         header.moveSection(header.visualIndex(10), 3)
+        header.setSectionResizeMode(11, QHeaderView.ResizeMode.Interactive)
+        self.attempts.setColumnWidth(11, 88)
+        header.moveSection(header.visualIndex(11), header.visualIndex(6) + 1)
         header.setStretchLastSection(True)
+        header.setSectionResizeMode(12, QHeaderView.ResizeMode.Interactive)
+        self.attempts.setColumnWidth(12, 92)
+        bind_screenshot_column(self.attempts, 11, lambda: self.output, self.open_path,
+                               self.set_action_status)
         self.result_widths_initialized = False
+        self.result_controls = ResultControls(self.attempts, result_actions, self.settings,
+                                              "v030/workbench_columns", 6, (7, 9, 11))
+        details = self.button("试验详情", self.show_attempt_detail)
+        result_actions.addWidget(details)
+        result_actions.addStretch(1)
         r.addWidget(self.attempts, 1)
-        body.addWidget(result, 1)
+        self.workspace_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.config_view = scroll(actions)
+        self.config_view.setMinimumHeight(100)
+        self.workspace_splitter.addWidget(self.config_view)
+        self.workspace_splitter.addWidget(result)
+        self.workspace_splitter.setStretchFactor(1, 1)
+        if saved := self.settings.value("v030/workbench_split"):
+            self.workspace_splitter.restoreState(saved)
+        self.workspace_splitter.splitterMoved.connect(lambda *_: self.settings.setValue(
+            "v030/workbench_split", self.workspace_splitter.saveState()))
+        body.addWidget(self.workspace_splitter, 1)
 
         reports, rep = card()
         rep.setContentsMargins(6, 3, 6, 3)
@@ -507,6 +631,7 @@ class Stage45Page(QWidget):
         self.open_folder = self.button("打开结果目录", lambda: self.open_path(self.output))
         files.addWidget(self.open_report)
         files.addWidget(self.open_folder)
+        files.addWidget(self.button("C/N₀ 趋势 / 历史结果", self.open_cn0_history))
         files.insertWidget(0, self.status, 1)
         rep.addLayout(files)
         logs = QWidget()
@@ -520,7 +645,6 @@ class Stage45Page(QWidget):
         log_layout.addWidget(self.log_filter)
         log_layout.addWidget(self.log_view)
         self.logs_dialog = self.settings_window("运行日志", logs, 850, 450)
-        files.addWidget(self.button("运行日志", self.logs_dialog.show))
         body.addWidget(reports)
         self.environment_status.setWordWrap(True)
         self.environment_status.setToolTip(self.environment_status.text())
@@ -575,6 +699,17 @@ class Stage45Page(QWidget):
             self.result_widths_initialized = True
             QTimer.singleShot(0, self.ensure_result_widths)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "workspace_splitter"):
+            return
+        orientation = Qt.Orientation.Horizontal if self.width() >= 820 else Qt.Orientation.Vertical
+        self.body_widget.setMinimumHeight(290 if orientation == Qt.Orientation.Horizontal else 410)
+        if self.workspace_splitter.orientation() != orientation:
+            self.workspace_splitter.setOrientation(orientation)
+            left = min(390, self.width() * 42 // 100)
+            self.workspace_splitter.setSizes([left, self.width() - left] if orientation == Qt.Orientation.Horizontal else [140, 210])
+
     def ensure_result_widths(self):
         # Qt may resolve the final Windows/DPI font only when the widget is shown.
         metrics = self.attempts.fontMetrics()
@@ -583,6 +718,8 @@ class Stage45Page(QWidget):
                    9: (280, "23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2"),
                    10: (85, "本次用时 s")}
         for column, (minimum, text) in samples.items():
+            if self.attempts.isColumnHidden(column):
+                continue
             self.attempts.setColumnWidth(column, max(self.attempts.columnWidth(column),
                                                      minimum, metrics.horizontalAdvance(text) + 24))
 
@@ -592,6 +729,19 @@ class Stage45Page(QWidget):
             self.elapsed.setText(f"总用时 {max(0, now - self.started):.0f} s")
         if self.trial_started is not None:
             self.trial_elapsed.setText(f"本次用时 {max(0, now - self.trial_started):.1f} s")
+        if self.phase_info is not None:
+            stage, detail, deadline = self.phase_info
+            suffix = f" · 预计还需 {max(0, deadline - now):.0f} s" if deadline is not None else ""
+            self.phase_line.setText(f"{stage} · {detail}{suffix}")
+
+    def show_attempt_detail(self):
+        cell = self.attempts.item(self.attempts.currentRow(), 0)
+        if cell is None:
+            self.set_action_status("请先选择一条试验记录")
+            return
+        data = cell.data(Qt.ItemDataRole.UserRole)
+        from .operator_views import attempt_detail
+        attempt_detail(self, data, self.output, self.open_path)
 
     def save_parameters(self):
         for key, field in self.fields.items():
@@ -637,8 +787,13 @@ class Stage45Page(QWidget):
         return (first is not None and second is not None
                 and (first.serial, first.transport_id) == (second.serial, second.transport_id))
 
-    def combo(self, key, options):
+    def combo(self, key, options, *, editable=False):
         widget = QComboBox()
+        widget.setEditable(editable)
+        if editable:
+            widget.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            widget.setMinimumWidth(64)
+            widget.setMaximumWidth(90)
         widget.addItems(options)
         widget.setCurrentText(str(self.settings.value(key, options[0])))
         widget.currentTextChanged.connect(lambda value: self.settings.setValue(key, value))
@@ -681,12 +836,33 @@ class Stage45Page(QWidget):
             self.settings.setValue("ephemeris_path", path)
 
     def ephemeris_summary(self, *_):
-        path = self.fields["ephemeris_path"].text()
+        path = self.fields["ephemeris_path"].text().strip()
         self.settings.setValue("ephemeris_path", path)
-        self.settings.sync()
-        data = inspect_ephemeris(path) if path else None
-        self.set_ephemeris_data(data)
-        return data
+        if not path:
+            self.set_ephemeris_data(None)
+            return
+        self.ephemeris_status.setText("星历：正在读取")
+        self.update_environment_header()
+        if self.ephemeris_reader is not None:
+            self.pending_ephemeris = True
+            return
+        reader = self.ephemeris_reader = EphemerisRead(path, self)
+        reader.completed.connect(self.install_ephemeris_preview)
+        reader.finished.connect(self.finish_ephemeris_preview)
+        reader.start()
+
+    def install_ephemeris_preview(self, path, data):
+        if path == self.fields["ephemeris_path"].text().strip() and not self.window.closing:
+            self.set_ephemeris_data(data)
+
+    def finish_ephemeris_preview(self):
+        reader, self.ephemeris_reader = self.ephemeris_reader, None
+        reader.deleteLater()
+        if self.window.closing:
+            self.window.close()
+        elif self.pending_ephemeris:
+            self.pending_ephemeris = False
+            self.ephemeris_summary()
 
     def set_ephemeris_data(self, data):
         old = self.ephemeris_data
@@ -708,10 +884,7 @@ class Stage45Page(QWidget):
             self.ephemeris_status.setText("星历：不可读")
         else:
             self.ephemeris_status.setText(f"星历：{state} · 有效期待核对")
-        def identity(value):
-            return tuple(value.get(k) for k in ("file", "size_bytes", "mtime_ns")) if value else None
-        changed = identity(old) != identity(data) or (
-            (old or {}).get("validity") != (data or {}).get("validity"))
+        changed = ephemeris_identity(old) != ephemeris_identity(data)
         readable = bool(data and data.get("status") == "GPS_EPOCHS_READ")
         if hasattr(self, "confirmed") and (changed or not readable):
             self.confirmed.setChecked(False)
@@ -723,20 +896,40 @@ class Stage45Page(QWidget):
         if hasattr(self, "established") and hasattr(self, "confirmed") and not self.window.mock_mode:
             if changed or not readable:
                 self.established = False
+                self.environment_checks = None
         self.update_environment_header()
 
     def update_environment_header(self):
         if not hasattr(self, "environment_toggle"):
             return
         detail = self.environment_status.text()
+        if hasattr(self, "environment_tiles"):
+            snapshot = self.phone_snapshot or {}
+            values = {"仪表": self.gss_status.text(), "手机": self.phone_status.text(),
+                      "LTE": "默认蜂窝网络 · 制式待确认" if snapshot.get("cellular_default_network") is True else "未核验或不可用",
+                      "星历": self.ephemeris_status.text() or "未核验"}
+            for name, value in values.items():
+                self.environment_tiles[name].setText(value)
+                self.environment_tiles[name].setToolTip(value)
         summary = detail.split(" · ", 1)[0]
         summary = summary.replace("环境检查：", "").replace("环境检查 ", "")
         if summary.startswith("待检查"):
             summary = "待检查"
         if hasattr(self, "environment_summary"):
+            checks = self.environment_checks
             self.environment_summary.setText("环境：" + summary + (" · 已确认" if self.confirmed.isChecked() else ""))
-            self.ephemeris_summary_label.setText(self.ephemeris_status.text())
-            self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
+            self.environment_summary.setToolTip(detail)
+            if checks:
+                compact = "　".join(f"{name}：{state}" for name, state, _ in checks)
+                failures = "；".join(f"{name}：{reason}" for name, state, reason in checks if state != "通过")
+                self.ephemeris_summary_label.setText(compact + (" · " + failures if failures else " · " + self.ephemeris_status.text()))
+                full = "\n".join(f"{name}：{state} — {reason}" for name, state, reason in checks)
+                self.ephemeris_summary_label.setToolTip(full + "\n" + self.ephemeris_status.toolTip())
+                self.environment_check_detail.setText(full)
+            else:
+                self.ephemeris_summary_label.setText(self.ephemeris_status.text())
+                self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
+                self.environment_check_detail.setText(detail)
             self.power_label.setToolTip(self.power_label.text()) if hasattr(self, "power_label") else None
         self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
@@ -760,7 +953,8 @@ class Stage45Page(QWidget):
         self.show_usb_pending()
         self.check_time.setText("连接检查时间 —")
         self.time_status.setText("场景时间：待对齐（STTIME 起始时间回读）")
-        self.environment_status.setText("环境检查：待检查（仪表 / 手机 / 星历）")
+        self.environment_checks = None
+        self.environment_status.setText("环境检查：待检查（仪表、手机、星历）")
         self.update_environment_header()
 
     def show_usb_pending(self):
@@ -778,7 +972,9 @@ class Stage45Page(QWidget):
     def set_action_status(self, message):
         self.status.setText(message)
         self.status.setToolTip(message)
-        self.status.setStyleSheet("color: #a22c2c; font-weight: 600;" if message.startswith("未启动") or message.startswith("已暂停") else "")
+        self.status.setProperty("role", "issue" if message.startswith(("未启动", "已暂停")) else "muted")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
 
     def reject_start(self, message):
         detail = "未启动： " + str(message)
@@ -802,9 +998,10 @@ class Stage45Page(QWidget):
         v = {key: field.text().strip() for key, field in self.fields.items()}
         v.update(version=self.version.currentText(), count=self.count.currentText(),
                  last="" if self.current_power is None else str(self.current_power),
+                 checked_ephemeris=self.ephemeris_data,
                  connection_check=self.gss_snapshot, phone_check=self.phone_snapshot,
                  auto_time_sync=self.auto_time_sync.isChecked(), quick_sweep=self.quick_sweep.isChecked(),
-                 step=self.step.currentText())
+                 quick_single=self.quick_single.isChecked(), step=self.step.currentText())
         mock, plan, usb = w.mock_mode, None, None
         try:
             if not mock:
@@ -815,7 +1012,9 @@ class Stage45Page(QWidget):
                     if not v["host"] or not 1 <= int(v["port"]) <= 65535:
                         raise ValueError("填写仪表地址和有效端口")
                 if action in MODES:
-                    data = self.ephemeris_summary()
+                    if self.ephemeris_reader is not None:
+                        raise DeviceError("正在读取星历，请等待读取完成")
+                    data = self.ephemeris_data
                     if not data or data.get("status") != "GPS_EPOCHS_READ":
                         raise DeviceError("星历文件不可读：" + ephemeris_description(data))
                     if data.get("validity") != "COVERED":
@@ -824,7 +1023,9 @@ class Stage45Page(QWidget):
                     raise ValueError("请先连接检查读取当前仪表场景；紧急情况在仪表本地停止 RF")
                 if action not in ("check", "rf_stop"):
                     if not self.established or not v["scenario"]:
-                        raise DeviceError("请点击主界面「环境检查」，核对仪表、手机和星历")
+                        failures = "；".join(f"{name}：{reason}" for name, status, reason in (self.environment_checks or [])
+                                             if status != "通过")
+                        raise DeviceError("请点击主界面「环境检查」" + (" · " + failures if failures else "，核对仪表、手机和星历"))
                     if not self.same_usb(self.checked_device, device):
                         raise DeviceError("USB 设备已变化，请重新环境检查")
                     if not self.confirmed.isChecked():
@@ -842,19 +1043,16 @@ class Stage45Page(QWidget):
                                                      v["calibration"], v["plane"], float(v["low"]), float(v["high"]))
                         if action != "read":
                             calibration.to_reference_db(float(v["start" if action in ("fixed", "search") else "target"]))
-                        if action == "search":
-                            calibration.to_reference_db(float(v["min"]))
-                            calibration.to_reference_db(float(v["max"]))
                     except (ValueError, DeviceError) as exc:
                         raise DeviceError("高级参数：功率校准参数无效：" + str(exc)) from exc
             if action in MODES:
-                if action == "quick" and v["quick_sweep"]:
-                    v["quick_floor"] = float(v["quick_min"]) if v["quick_min"] else (-140.0 if mock else float(v["low"]))
-                    v["quick_ceiling"] = max(-110.0, float(v["target"])) if mock else float(v["high"])
-                    if not mock:
-                        calibration.to_reference_db(v["quick_floor"])
-                        calibration.to_reference_db(v["quick_ceiling"])
                 plan = build_plan(action, v, mock)
+                if plan.quick_sweep and not mock:
+                    calibration.to_reference_db(plan.quick_minimum_dbm)
+                    calibration.to_reference_db(plan.quick_maximum_dbm)
+                if plan.mode == "search" and not mock:
+                    calibration.to_reference_db(plan.minimum_dbm)
+                    calibration.to_reference_db(plan.maximum_dbm)
             if action not in ("check", "rf_stop", "time_sync") and (
                     not 0 <= float(v["settle"]) <= 300 or not 0 <= float(v["tolerance"]) < 0.5):
                 raise ValueError("功率稳定等待或核验容差无效")
@@ -886,6 +1084,8 @@ class Stage45Page(QWidget):
                 self.quick_candidate = None
                 self.quick_candidate_label.setText("快速候选通过档 —")
             self.report, self.output = None, directory
+            self.current_power = None
+            self.power_label.setText(f"目标 {plan.power_dbm:g} dBm · 待设置与核验")
             self.attempts.setRowCount(0)
             self.progress.setRange(0, plan.quick_count if action == "quick" else SAMPLES)
             self.reset_counts()
@@ -914,7 +1114,12 @@ class Stage45Page(QWidget):
         if self.current_power is None:
             self.set_action_status("请先设置功率或读取支持的仪表功率")
             return
-        self.fields["target"].setText(f"{self.current_power + step * float(self.step.currentText()):g}")
+        try:
+            delta = quick_step_value(self.step.currentText())
+        except ValueError as exc:
+            self.reject_start(str(exc))
+            return
+        self.fields["target"].setText(f"{self.current_power + step * delta:g}")
         self.begin("set")
 
     def transfer(self):
@@ -944,6 +1149,7 @@ class Stage45Page(QWidget):
 
     def reset_counts(self):
         self.total = {"PASS": 0, "FAIL": 0, "INVALID": 0}
+        self.progress.setFormat("%v/%m")
         self.paint_counts()
 
     def paint_counts(self):
@@ -1023,6 +1229,15 @@ class Stage45Page(QWidget):
             self.set_action_status(f"{data['stage']}：蜂窝网络恢复超时，本轮无效")
         elif kind == "PHONE_LINK_ERROR":
             self.phone_power.setText("TCP 或任务收尾未确认 · " + str(data))
+        elif kind == "PHASE":
+            stage = {"POWER": "仪表与功率", "ALIGN": "场景时间", "CHECK": "设备检查", "LOCATION_OFF": "关闭定位",
+                     "LOCATION_ON": "恢复定位", "DELETE_AID": "辅助数据清理", "NETWORK": "LTE 检查",
+                     "ASSISTANCE": "等待辅助数据", "ACQUIRE": "定位采集", "RESULT": "结果判定", "SAVE": "保存结果",
+                     "ROUND_DONE": "本轮已保存", "ERROR": "发生异常", "STOPPED": "任务停止", "FINISHED": "任务收尾"}
+            wait = data.get("wait_s")
+            self.phase_info = (stage.get(data["stage"], data["stage"]), data.get("detail", ""),
+                               monotonic() + wait if wait is not None else None)
+            self.refresh_clock()
         elif kind == "LEVEL":
             self.reset_counts()
         elif kind == "TRIAL":
@@ -1031,13 +1246,23 @@ class Stage45Page(QWidget):
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
             self.set_action_status(trial)
             self.window.show_state("RUNNING", trial)
+        elif kind == "FORMAL_LEVEL":
+            text = (f"本档 {data['power_dbm']:g} dBm · {data['verdict']} · "
+                    f"实际有效 {data['valid']}/{SAMPLES} · PASS {data['passed']} · FAIL {data['failed']}"
+                    + (f" · 提前结束，免测 {data['skipped_valid']} 次" if data["skipped_valid"] else " · 判定完成"))
+            self.progress.setFormat(f"{data['verdict']} · 实测 {data['valid']}/{SAMPLES}")
+            self.set_action_status(text)
+            self.add_log("INFO", text)
         elif kind == "SEARCH_LEVEL":
             text = (f"正式搜索 · 通过档 {quantity(data['pass_dbm'], 'dBm')} · "
                     f"失败档 {quantity(data['fail_dbm'], 'dBm')}")
             if data["width_db"] is not None:
                 text += f" · 区间 {data['width_db']:g} dB / 目标 {data['precision_db']:g} dB"
             if data["next_power_dbm"] is not None:
-                text += f" · 下一档 {data['next_power_dbm']:g} dBm"
+                text += (f" · {'复测失败档' if data.get('boundary_recheck') else '下一档'} "
+                         f"{data['next_power_dbm']:g} dBm")
+            if data.get("unstable_powers_dbm"):
+                text += " · 存在复测波动"
             self.set_action_status(text)
             self.add_log("INFO", text)
         elif kind == "QUICK_LEVEL":
@@ -1072,15 +1297,20 @@ class Stage45Page(QWidget):
                     value = cn0_display(data.get("raw"))
                 else:
                     value = quantity(raw, digits={"ttff_s": 3, "horizontal_error_m": 2, "elapsed_s": 1}.get(key))
-                item = QTableWidgetItem(value)
+                item = NumericItem(value, raw if type(raw) in (int, float) else None)
                 item.setToolTip(cn0_display(data.get("raw"), detailed=True) if key == "cn0"
                                 else value if key == "reason" else quantity(raw))
                 if key not in {"reason", "utc", "cn0"}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if key == "status":
-                    item.setForeground(QColor({"PASS": "#12634c", "FAIL": "#9d3328", "INVALID": "#805500"}[value]))
+                    color_item(self.attempts, item, value)
+                if index == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, data)
                 self.attempts.setItem(row, index, item)
-            self.attempts.scrollToBottom()
+            self.attempts.setItem(row, 11, screenshot_cell(data))
+            cn0 = average_cn0((data.get("raw") or {}).get("cn0_satellites"))
+            self.attempts.setItem(row, 12, NumericItem(quantity(cn0, digits=1), cn0))
+            self.result_controls.row_added(self.attempts.item(row, 0))
             self.total[data["status"]] += 1
             self.paint_counts()
             if self.worker.action == "quick":
@@ -1090,21 +1320,27 @@ class Stage45Page(QWidget):
 
     def complete(self, result):
         state = result["status"]
+        if self.worker and self.worker.plan:
+            self.phase_info = None
+            self.phase_line.setText(f"{state_text(state)} · {result.get('failure_stage') + ' · ' if result.get('failure_stage') else ''}{reason_text(result.get('reason'))}")
         if state == "CHECKED":
             self.established = bool(result["ready"] or (result.get("gss_ready") and
                                     result.get("phone_ready") and result.get("ephemeris_readable")))
             self.checked_device = self.worker.usb.device if self.established and self.worker.usb else None
-            checks = [("仪表", result.get("gss_ready")), ("手机", result.get("phone_ready")),
-                      ("星历", result.get("ephemeris_ready"))]
-            count = sum(bool(ok) for _, ok in checks)
-            summary = "环境检查 " + ("通过" if result["ready"] else "有警告" if self.established else "未通过") + f"（{count}/3） · " + " / ".join(
-                name + ("正常" if ok else "异常或未验证") for name, ok in checks)
-            self.environment_status.setText("环境检查 正常（3/3）" if result["ready"] else summary.split(" · ", 1)[0])
-            if self.established and not result["ready"]:
-                summary += " · 本地星历覆盖待核对，请确认仪表场景时间及星历有效性"
-            self.set_action_status(self.environment_status.text() + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
-            self.add_log("INFO", summary)
-            self.environment_status.setToolTip(summary)
+            checks = check_display(result, self.gss_snapshot, self.phone_snapshot, self.ephemeris_data,
+                                   self.gss_status.text(), self.phone_status.text())
+            self.environment_checks = checks
+            count = sum(status == "通过" for _, status, _ in checks)
+            state_text_value = "正常" if result["ready"] else "有警告" if self.established else "未通过"
+            failed = "、".join(name for name, status, _ in checks if status != "通过")
+            summary = f"环境检查 {state_text_value}（{count}项通过）"
+            if failed:
+                summary += f"：{failed}"
+            details = "；".join(f"{name}：{status}（{reason}）" for name, status, reason in checks)
+            self.environment_status.setText(summary + " · " + details)
+            self.set_action_status(summary + (" · " + "；".join(reason for _, status, reason in checks if status != "通过") if failed else "")
+                                   + (" · 请确认现场条件" if self.established and not self.confirmed.isChecked() else ""))
+            self.add_log("INFO", self.environment_status.text())
             self.update_environment_header()
         elif state == "TIME_SYNCED":
             self.set_action_status("场景起始时间对齐完成，仪表运行中；不需要重新环境检查")
@@ -1128,6 +1364,8 @@ class Stage45Page(QWidget):
             self.report = result.get("report")
             threshold = result.get("confirmed_threshold_dbm")
             boundary = f" · 确认临界点 {threshold:g} dBm" if threshold is not None else ""
+            if result.get("reason") == "UNSTABLE_BOUNDARY":
+                boundary += f" · 候选通过档 {quantity(result.get('search_pass_dbm'), 'dBm')} · 复测结果不稳定，未确认"
             verdict = (" · " + result["verdict"]) if result.get("verdict") else ""
             cleanup = (" · " + " / ".join(result["shutdown_issues"])) if result.get("shutdown_issues") else ""
             qualification = (" · HAL 冷启动清理待实机验证"
@@ -1138,6 +1376,11 @@ class Stage45Page(QWidget):
                     outcome = " · PASS" if self.total["PASS"] == self.worker.plan.quick_count else " · FAIL" if self.total["FAIL"] else " · INVALID"
                 elif state == "PAUSED":
                     outcome = " · 快速测试已中止"
+            if (self.worker.plan and self.worker.plan.mode == "search"
+                    and result.get("reason") == "POWER_BOUND_REACHED"):
+                bounds = self.worker.plan
+                boundary += (f" · 允许范围 {bounds.minimum_dbm:g}～{bounds.maximum_dbm:g} dBm"
+                             " · 临界点未确认")
             self.set_action_status(f"{state_text(state)}{verdict}{outcome} · {reason_text(result.get('reason'))}{boundary}{cleanup}{qualification}")
             self.add_log("ERROR" if state == "PAUSED" else "INFO", self.status.text())
             if result.get("shutdown_issues"):
@@ -1157,6 +1400,13 @@ class Stage45Page(QWidget):
                     ("快速临界区间已找到" if found else "快速临界区间未确认")
                     + f" · 通过档 {quantity(self.quick_candidate, 'dBm')} · 失败档 {quantity(failed, 'dBm')}"
                     + (f" · 区间 {width:g} dB" if width is not None else "") + "（非正式验收）")
+                if not found and result.get("reason") in ("MIN_POWER_REACHED", "QUICK_NO_PASS"):
+                    bounds = self.worker.plan
+                    text = (f"已到达{'下限' if result['reason'] == 'MIN_POWER_REACHED' else '上限'}"
+                            f"（允许范围 {bounds.quick_minimum_dbm:g}～{bounds.quick_maximum_dbm:g} dBm），"
+                            "未形成通过/失败两侧边界；未确认灵敏度临界点。")
+                    self.quick_candidate_label.setText(self.quick_candidate_label.text() + " · " + text)
+                    self.add_log("INFO", text)
                 if found and self.quick_candidate is not None:
                     self.transfer()
             elif (self.worker.action == "quick" and state == "FINISHED" and self.worker.plan
@@ -1198,6 +1448,12 @@ class Stage45Page(QWidget):
         if self.window.closing:
             self.window.close()
 
+    def open_cn0_history(self):
+        from .cn0_history_gui import Cn0HistoryDialog
+        initial = Path(self.output) / "task.json" if self.output else None
+        dialog = Cn0HistoryDialog(self, initial)
+        dialog.exec()
+
     @staticmethod
     def open_path(path):
         if path is not None and Path(path).exists():
@@ -1212,7 +1468,7 @@ class Stage45Page(QWidget):
                 self.invalidate()
             if self.phone_snapshot is None and not self.phone_check_error:
                 self.show_usb_pending()
-        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.confirmed,
+        for widget in (*self.fields.values(), self.mode, self.version, self.step, self.count, self.quick_sweep, self.quick_single, self.confirmed,
                        self.ephemeris_browse, self.ephemeris_refresh,
                        self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal,
                        self.environment_toggle, self.advanced_toggle, self.test_tabs, *self.quick_actions):

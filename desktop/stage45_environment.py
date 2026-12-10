@@ -258,3 +258,51 @@ def ephemeris_description(data):
         minutes = data["remaining_s"] // 60
         text += f" · 剩余 {minutes // 60} 小时 {minutes % 60} 分钟"
     return text + "\n按电脑当前时间筛查；不代表仪表已加载或场景 8 星均有效。"
+
+
+def check_display(result, gss, phone, ephemeris, gss_message="", phone_message=""):
+    """Presentation only: never changes ready/established or the start gate."""
+    gss, phone, ephemeris = gss or {}, phone or {}, ephemeris or {}
+    if result.get("gss_ready"):
+        gss_detail = "连接正常，场景已加载"
+    elif gss:
+        problems = []
+        if not gss.get("identity"):
+            problems.append("身份读取失败")
+        if not gss.get("scenario"):
+            problems.append("场景未加载")
+        if not problems:
+            problems.append("场景状态未就绪（状态 " + str(gss.get("state", "未知")) + "）")
+        gss_detail = "、".join(problems)
+    else:
+        gss_detail = gss_message or "连接检查失败"
+    if result.get("phone_ready"):
+        phone_detail = "USB、采集服务及蜂窝网络正常"
+    elif phone:
+        problems = []
+        if phone.get("ready") is not True:
+            problems.append("采集服务未就绪")
+        if phone.get("active_attempt") is not None:
+            problems.append("已有活动试验")
+        cellular = phone.get("cellular_default_network")
+        if cellular is not True:
+            problems.append("蜂窝网络不是默认网络" if cellular is False else "蜂窝网络状态未验证")
+        wifi = phone.get("wifi_connected")
+        if wifi is not False:
+            problems.append("Wi-Fi 已连接" if wifi is True else "Wi-Fi 状态未验证")
+        phone_detail = "、".join(problems) or phone_message or "手机条件未通过"
+    else:
+        phone_detail = phone_message or "USB 或采集服务检查失败"
+    if result.get("ephemeris_ready"):
+        star_state, star_detail = "通过", "本地星历覆盖有效"
+    elif result.get("ephemeris_readable"):
+        star_state = "警告"
+        star_detail = {"EXPIRED": "星历已过期", "NOT_YET_VALID": "星历尚未生效",
+                       "INSUFFICIENT": "有效 GPS 卫星不足8颗",
+                       "NOT_VERIFIED": "星历有效期未验证"}.get(ephemeris.get("validity"), "本地星历覆盖待核对")
+    else:
+        star_state = "未通过"
+        star_detail = ephemeris.get("reason") or "星历未选择或不可读"
+    return [("仪表", "通过" if result.get("gss_ready") else "未通过", gss_detail),
+            ("手机", "通过" if result.get("phone_ready") else "未通过", phone_detail),
+            ("星历", star_state, star_detail)]

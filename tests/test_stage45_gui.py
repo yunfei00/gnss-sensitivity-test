@@ -42,8 +42,8 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert window.tabs.currentWidget() is page
         assert window.height() == 470
-        assert not page.findChildren(QSplitter)
-        assert all(not area.isVisible() for area in page.findChildren(QScrollArea))
+        assert page.findChildren(QSplitter) == [page.workspace_splitter]
+        assert page.config_view.isVisible() and page.page_view.isVisible()
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
         assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
         assert page.attempts.isVisible()
@@ -58,6 +58,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         page.test_tabs.setCurrentIndex(1)
         page.mode.setCurrentIndex(1)
         assert page.search_settings.isVisible()
+        assert "min" not in page.fields and "max" not in page.fields
         assert page.fields["search_precision"].text() == "0.5"
         page.fields["search_precision"].setText("0.25")
         page.fields["search_precision"].editingFinished.emit()
@@ -67,12 +68,17 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.quick_stop.isVisible()
         assert page.attempts.height() >= 65
+        assert page.attempts.isColumnHidden(7) and page.attempts.isColumnHidden(9)
+        for column in (7, 9):
+            page.attempts.setColumnHidden(column, False)
         assert page.attempts.columnWidth(7) >= 180
         assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
         assert page.attempts.columnWidth(9) >= 280
+        for column in (7, 9):
+            page.attempts.setColumnHidden(column, True)
         assert page.attempts.horizontalHeader().visualIndex(10) == 3
-        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().topLeft()))
-        assert page.rect().contains(page.quick_stop.mapTo(page, page.quick_stop.rect().bottomRight()))
+        page.config_view.ensureWidgetVisible(page.quick_stop, 0, 0)
+        assert page.config_view.viewport().rect().contains(page.quick_stop.mapTo(page.config_view.viewport(), page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
         quick_button = next(button for button in page.quick_actions if button.text() == "开始快速测试")
         page.fields["target"].setText("invalid")
@@ -82,11 +88,20 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.quick_status.isVisible()
         assert any(level == "ERROR" for level, _ in page.logs)
         page.fields["target"].setText("-121")
-        page.quick_sweep.setChecked(False)
+        assert page.step.isEditable() and page.count.isEditable()
+        page.quick_sweep.setChecked(True)
+        assert not page.quick_single.isChecked()
+        page.quick_single.setChecked(True)
+        assert not page.quick_sweep.isChecked()
+        page.quick_single.setChecked(False)
+        assert page.quick_sweep.isChecked()
+        page.quick_single.setChecked(True)
+        page.step.setEditText("1.5")
+        assert page.step.currentText() == "1.5"
         assert page.quick_stop.text() == "停止快速测试"
         assert not page.quick_stop.isEnabled()
         assert {page.step.itemText(i) for i in range(page.step.count())} == {"5", "2", "1", "0.5"}
-        page.count.setCurrentText("3")
+        page.count.setEditText("3")
         quick_button.click()
         assert page.worker is not None
         assert "已启动" in page.quick_status.text()
@@ -114,11 +129,11 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.current_power == -121
         page.start_formal()
         wait_for_worker()
-        assert page.attempts.rowCount() == 20 and page.progress.value() == 20
+        assert page.attempts.rowCount() == 19 and page.progress.value() == 19
         assert page.attempts.item(0, 3).text() == "9.00"
         assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
         assert float(page.attempts.item(0, 10).text()) >= 0
-        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(19, 10).text()} s（已结束）"
+        assert page.trial_elapsed.text() == f"本次用时 {page.attempts.item(18, 10).text()} s（已结束）"
         assert page.elapsed.text().startswith("总用时 ")
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
         assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
@@ -134,10 +149,11 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert "已完成" in window.state.text()
         assert report != page.report and report.is_file() and page.report.is_file()
         window.tabs.setCurrentWidget(window.history_page)
+        wait_for(app, lambda: window.history.rowCount() == 2)
         assert window.history.rowCount() == 2
         assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', page.report.parent.parent.name)
         assert 'GNSS 灵敏度测试' in window.report_preview.toPlainText()
-        assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.rowCount() == 19
         assert window.history_attempts.item(0, 8).text() == page.attempts.item(0, 10).text()
         assert window.history_attempts.item(0, 9).text() == page.attempts.item(0, 8).text()
         assert "卫星明细" in window.report_preview.toPlainText()
@@ -151,7 +167,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert '快速试验' in window.report_preview.toPlainText()
         window.history_mode.setCurrentIndex(window.history_mode.findData('fixed'))
         assert window.history.rowCount() == 1
-        assert window.history_attempts.rowCount() == 20
+        assert window.history_attempts.rowCount() == 19
         window.history_mode.setCurrentIndex(0)
         assert window.history.rowCount() == 2
         assert str((tmp_path / 'output').resolve()) in page.settings.value('report_roots')
@@ -264,8 +280,22 @@ def test_readable_ephemeris_warning_does_not_become_automatic_pass(tmp_path, mon
                        "phone_ready": True, "ephemeris_ready": False, "ephemeris_readable": True})
         assert page.established
         assert "有警告" in page.environment_status.text()
-        assert "2/3" in page.environment_status.text()
+        assert "2项通过" in page.environment_status.text()
+        assert "星历" in page.environment_summary.text()
+        assert "仪表：通过　手机：通过　星历：警告" in page.ephemeris_summary_label.text()
         assert not page.confirmed.isChecked()
+        page.phone_snapshot = {"ready": True, "cellular_default_network": False, "wifi_connected": True}
+        page.complete({"status": "CHECKED", "ready": False, "gss_ready": True,
+                       "phone_ready": False, "ephemeris_ready": True, "ephemeris_readable": True})
+        assert not page.established
+        assert "手机" in page.environment_summary.text()
+        assert "手机：未通过" in page.ephemeris_summary_label.text()
+        assert "/" not in page.ephemeris_summary_label.text()
+        assert "/" not in page.environment_status.text()
+        assert "蜂窝网络不是默认网络" in page.environment_check_detail.text()
+        assert "Wi-Fi 已连接" in page.status.text()
+        page.invalidate()
+        assert page.environment_checks is None
     finally:
         page.worker = None
         window.close()
@@ -345,6 +375,7 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
                            "calibration": "test", "plane": "test", "folder": str(tmp_path / "output")}.items():
             page.fields[key].setText(value)
         page.fields["scenario"].setText("GPS static")
+        wait_for(app, lambda: page.ephemeris_reader is None)
         page.established = True
         page.checked_device = device
         page.phone_checked_device = device
@@ -352,10 +383,12 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         page.quick_sweep.setChecked(True)
         quick = next(b for b in page.quick_actions if b.text() == "开始快速测试")
         assert page.confirmed.isVisible()
-        assert page.fields["target"].parentWidget() is not page.fields["quick_min"].parentWidget()
+        assert "quick_min" not in page.fields
         quick.click()
         wait_for(app, lambda: page.attempts.rowCount() == 1)
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
+        assert page.worker.plan.quick_minimum_dbm == -140
+        assert page.worker.plan.quick_maximum_dbm == -110
         release.set()
         wait_for(app, lambda: page.worker is None)
         assert quick.isEnabled() and not page.quick_stop.isEnabled()
@@ -417,3 +450,87 @@ def test_trial_timer_resets_and_freezes(tmp_path, monkeypatch, app):
     finally:
         window.close()
         wait_for(app, lambda: not window.adb_monitor.isRunning())
+
+
+def test_quick_plan_uses_calibration_not_legacy_manual_floor():
+    from desktop.stage45_gui import build_plan
+    values = {"target": "-145", "start": "-120", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test", "quick_sweep": True,
+              "low": "-180", "high": "-100", "step": "5", "count": "1",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8",
+              "quick_min": "-160", "quick_floor": "-160", "quick_ceiling": "-110"}
+    result = build_plan("quick", values)
+    assert result.power_dbm == -145
+    assert result.quick_minimum_dbm == -180
+    assert result.quick_maximum_dbm == -100
+    mock = build_plan("quick", values, mock=True)
+    assert mock.quick_minimum_dbm == -200
+    assert mock.quick_maximum_dbm == -110
+    values["target"] = "-181"
+    import pytest
+    with pytest.raises(ValueError):
+        build_plan("quick", values)
+
+
+def test_formal_plan_uses_calibration_not_legacy_search_limits():
+    from desktop.stage45_gui import build_plan
+    import pytest
+    values = {"target": "-145", "start": "-162", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test",
+              "low": "-180", "high": "-100", "step": "5", "count": "1",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8", "levels": "25",
+              "search_precision": "0.5", "min": "-160", "max": "-140"}
+    result = build_plan("search", values)
+    assert result.power_dbm == -162
+    assert (result.minimum_dbm, result.maximum_dbm) == (-180, -100)
+    assert result.maximum_levels == 25 and result.search_precision_db == 0.5
+    mock = build_plan("search", values, mock=True)
+    assert (mock.minimum_dbm, mock.maximum_dbm) == (-200, -110)
+    values["start"] = "-181"
+    with pytest.raises(ValueError):
+        build_plan("search", values)
+
+
+def test_observation_default_and_legacy_migration(tmp_path):
+    from desktop.stage45_gui import ADV, migrate_observation_setting
+    assert ADV["observation"][1] == "30"
+    fresh = QSettings(str(tmp_path / "fresh.ini"), QSettings.Format.IniFormat)
+    migrate_observation_setting(fresh)
+    assert not fresh.contains("observation")
+    assert fresh.value("observation", ADV["observation"][1]) == "30"
+    for value in ("180", "180.0", "30", "90", "60"):
+        settings = QSettings(str(tmp_path / (value + ".ini")), QSettings.Format.IniFormat)
+        settings.setValue("observation", value)
+        migrate_observation_setting(settings)
+        assert str(settings.value("observation")) == ("60" if float(value) == 180 else value)
+        # The operator can deliberately choose a longer observation afterward.
+        settings.setValue("observation", "180")
+        migrate_observation_setting(settings)
+        assert str(settings.value("observation")) == "180"
+
+
+def test_quick_single_overrides_search_and_accepts_custom_count_step():
+    from desktop.stage45_gui import build_plan
+    import pytest
+    values = {"target": "-147", "start": "-120", "lat": "0", "lon": "0",
+              "scenario": "GPS static", "calibration": "test", "quick_sweep": True,
+              "quick_single": True, "low": "-180", "high": "-100", "step": "1.5", "count": "7",
+              "observation": "30", "settle": "0", "timeout": "7200",
+              "consecutive": "3", "invalid": "8", "levels": "25"}
+    single = build_plan("quick", values)
+    assert not single.quick_sweep and single.maximum_levels == 1
+    assert single.power_dbm == -147 and single.quick_count == 7
+    values["quick_single"] = False
+    sweep = build_plan("quick", values)
+    assert sweep.quick_sweep and sweep.quick_step_db == 1.5
+    assert sweep.quick_count == 7 and sweep.maximum_levels == 200
+    for invalid in ("0", "-1", "1.5", "abc", "1001"):
+        with pytest.raises(ValueError):
+            build_plan("quick", dict(values, count=invalid))
+    for invalid in ("0", "-1", "nan", "inf", "abc", "0.00001"):
+        with pytest.raises(ValueError):
+            build_plan("quick", dict(values, step=invalid))
+    # Unused quick inputs cannot prevent a formal test.
+    assert build_plan("fixed", dict(values, count="bad", step="bad")).mode == "fixed"

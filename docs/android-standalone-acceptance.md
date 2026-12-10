@@ -17,7 +17,7 @@
 
 ```powershell
 adb devices -l
-adb -s SERIAL install -r .\gnss-android-v0.2.0-debug.apk
+adb -s SERIAL install -r .\gnss-android-v0.3.0-debug.apk
 adb shell am start -n org.gnss.sensitivity/.MainActivity
 adb shell dumpsys package org.gnss.sensitivity
 adb shell dumpsys location
@@ -44,7 +44,7 @@ gradle -p android --no-daemon connectedDebugAndroidTest
 | M02 | 拔 USB，关闭上位机；点击开始采集 | 进入独立采集中，不等待 USB |
 | M03 | M02 在有效卫星环境等待首次定位 | 显示卫星、C/N₀、首次 TTFF、经纬度、估计精度；不出现正式 PASS/FAIL |
 | M04 | 首次定位后继续采集 60 秒 | 新定位条数继续增加；首次 TTFF 保持不变；卫星实时刷新 |
-| M05 | 有超过 6 个卫星信号时查看列表 | 全部信号显示，按 C/N₀ 降序，参与解算标记及去重颗数合理 |
+| M05 | 有超过 6 个卫星信号时查看列表 | 仅显示有限且大于 0 的 C/N₀ 信号，按 C/N₀ 降序，参与解算标记及去重颗数合理；零信号仍保留在原始日志 |
 | M06 | 点击停止采集，检查 dumpsys location | 独立会话结束，本应用 GPS 请求释放；不再写入该会话遥测 |
 | M07 | 连续开始/停止 10 次 | 无崩溃、重复会话或残留请求；每次新 UUID 和新 TTFF |
 | M08 | 停止后重新开始 | 不使用上一轮经纬度或 TTFF 作为新定位 |
