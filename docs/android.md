@@ -13,6 +13,8 @@ Kotlin + Android SDK；前台 GNSS 测试 Service；LocationManager.GPS_PROVIDER
 ## 权限与平台
 检查定位权限、前台服务类型、后台限制、定位开关、开发者选项、USB 调试授权。Android API 版本差异要有兼容层和实机验收。
 
+**灭屏通信故障优先排查：** 手机应用管理中关闭自动管理，切换手动管理并开启「允许后台活动／允许后台运行」。此方法已在现场问题手机上验证有效，详细步骤见 [灭屏故障排查](android-screen-off-test.md#常见故障灭屏后上位机提示-tcp-断开或响应超时现场已解决)。
+
 ## TTFF/卫星数
 单调时钟 t0 到首次真实新鲜 fix；保存原始事件与关联置信度。GnssStatus 的状态不一定与 fix 同步，无法证明 usedInFix 对应本次首次 fix 时标记 INVALID。
 
