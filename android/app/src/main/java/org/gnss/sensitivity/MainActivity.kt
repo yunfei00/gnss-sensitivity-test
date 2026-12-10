@@ -291,14 +291,16 @@ class MainActivity : Activity() {
             running && !display.listening -> "USB 服务未就绪"
             else -> display.phase()
         })
-        connection.show(when {
+        val connectionText = when {
             !fine -> "请授予精确定位权限"
             !gps -> "请打开系统定位"
-            manualMode -> "独立模式无需 USB 或上位机"
+            manualMode -> ""
             display.connected -> "USB ADB 已连接 · TCP 18765"
             display.listening -> "等待 Windows 上位机连接 · TCP 18765"
             else -> "打开系统定位后启动 USB 采集"
-        })
+        }
+        connection.show(connectionText)
+        connection.visibility = if (connectionText.isEmpty()) View.GONE else View.VISIBLE
         start.show(if (manualMode) "开始采集" else "启动 USB 通信")
         stop.show(if (manualMode) "停止采集" else "结束自动化测试")
         start.isEnabled = !requestingService && !logAccess.isMaintaining() &&
