@@ -5,6 +5,8 @@ import android.content.Intent
 import android.location.LocationManager
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
+import android.os.Build
+import android.widget.Button
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
@@ -42,12 +44,48 @@ class CollectorLifecycleTest {
             awaitState("Starting manual collection") { CollectorService.uiSnapshot.manualActive }
             assertTrue(CollectorService.uiSnapshot.wakeLockHeld)
             assertFalse(CollectorService.uiSnapshot.connected)
+            assertFalse("Standalone collection must not start a USB listener", CollectorService.uiSnapshot.listening)
             assertNull(CollectorService.uiSnapshot.activeAttempt)
             instrumentation.runOnMainSync {
                 activity.startService(Intent(context, CollectorService::class.java).setAction("STOP_MANUAL"))
             }
             awaitState("Stopping manual collection") {
                 !CollectorService.uiSnapshot.manualActive && !CollectorService.uiSnapshot.wakeLockHeld
+            }
+            assertFalse(CollectorService.uiSnapshot.listening)
+            if (Build.VERSION.SDK_INT >= 33) {
+                instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+            }
+            fun button(tag: String) = activity.window.decorView.findViewWithTag<Button>(tag)
+            awaitState("Automatic mode available after manual stop") {
+                var enabled = false
+                instrumentation.runOnMainSync { enabled = button("auto_mode").isEnabled }
+                enabled
+            }
+            instrumentation.runOnMainSync {
+                assertTrue(button("auto_mode").performClick())
+                assertTrue("USB start should be available after manual stop", button("collector_start").isEnabled)
+                assertEquals("启动 USB 通信", button("collector_start").text.toString())
+                assertTrue(button("collector_start").performClick())
+            }
+            awaitState("Starting USB from automatic mode") { CollectorService.uiSnapshot.listening }
+            awaitState("Showing USB started state") {
+                var ready = false
+                instrumentation.runOnMainSync {
+                    ready = !button("collector_start").isEnabled &&
+                        button("collector_start").text.toString() == "USB 通信已启动"
+                }
+                ready
+            }
+            Socket("127.0.0.1", 18765).use { socket ->
+                socket.soTimeout = 5000
+                val request = envelope("HELLO", UUID.randomUUID().toString())
+                socket.getOutputStream().bufferedWriter().apply {
+                    write(request.toString() + "\n"); flush()
+                }
+                val response = JSONObject(socket.getInputStream().bufferedReader().readLine())
+                assertEquals("DEVICE_STATUS", response.getString("type"))
+                assertTrue(response.getJSONObject("payload").getBoolean("ready"))
             }
         } finally {
             instrumentation.runOnMainSync {

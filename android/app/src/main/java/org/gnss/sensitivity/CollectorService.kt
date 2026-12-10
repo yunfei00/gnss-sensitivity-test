@@ -81,6 +81,8 @@ class CollectorService : Service() {
             }
         }
     }
+    // Only the event worker may start the USB listener; independent collection does not need it.
+    private var usbWorkerRunning = false
     @Volatile private var server: ServerSocket? = null
     @Volatile private var client: Socket? = null
     @Volatile private var closed = false
@@ -135,7 +137,6 @@ class CollectorService : Service() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(powerReceiver, filter, null, handler)
         running = true
-        Thread(::serve, "gnss-loopback").start()
         handler.post { refresh() }
     }
 
@@ -154,6 +155,7 @@ class CollectorService : Service() {
                 }
             }
         }
+        if (intent?.action == "START_USB") handler.post { startUsb() }
         if (intent?.action == "START_MANUAL") handler.post { startManual() }
         if (intent?.action == "STOP_MANUAL") handler.post { stopManual(); refresh() }
         if (intent?.action == "STOP_RUN_LOCAL") handler.post {
@@ -197,6 +199,15 @@ class CollectorService : Service() {
         super.onDestroy()
     }
 
+    private fun startUsb() {
+        if (closed || usbWorkerRunning) return
+        if (manual != null || run != null || active != null || prepared != null) return
+        lastError = null
+        usbWorkerRunning = true
+        Thread(::serve, "gnss-loopback").start()
+        refresh()
+    }
+
     private fun serve() {
         val router = CommandRouter(journal, ::observeCommand, ::control)
         try {
@@ -238,6 +249,13 @@ class CollectorService : Service() {
             if (!closed) handler.post {
                 lastError = "TCP: ${error.message}"
                 endRun("TRANSPORT_ERROR")
+                refresh()
+            }
+        } finally {
+            server = null
+            client = null
+            handler.post {
+                usbWorkerRunning = false
                 refresh()
             }
         }

@@ -170,13 +170,13 @@ class MainActivity : Activity() {
         setBackgroundColor(Color.WHITE)
         setPadding(dp(8), dp(2), dp(8), dp(2))
         val modes = LinearLayout(this@MainActivity)
-        manualModeButton = action("独立采集") { manualMode = true; render() }
-        autoModeButton = action("自动化测试") { manualMode = false; render() }
+        manualModeButton = action("独立采集") { manualMode = true; render() }.apply { tag = "manual_mode" }
+        autoModeButton = action("自动化测试") { manualMode = false; render() }.apply { tag = "auto_mode" }
         modes.addView(manualModeButton, weighted())
         modes.addView(autoModeButton, weighted())
         addView(modes)
         val controls = LinearLayout(this@MainActivity)
-        start = action("开始采集") { requestCollector() }
+        start = action("开始采集") { requestCollector() }.apply { tag = "collector_start" }
         stop = action("停止当前试验") {
             if (CollectorService.running) {
                 startService(Intent(this@MainActivity, CollectorService::class.java)
@@ -288,7 +288,7 @@ class MainActivity : Activity() {
         phase.show(when {
             requestingService -> "正在启动采集服务"
             manualMode -> if (display.manualActive) "独立采集中" else "独立采集未启动"
-            running && !display.listening -> "USB 服务未就绪"
+            !display.listening -> if (snapshot.lastError?.startsWith("TCP:") == true) "USB 通信启动失败，可重试" else "USB 通信未启动"
             else -> display.phase()
         })
         val connectionText = when {
@@ -301,7 +301,12 @@ class MainActivity : Activity() {
         }
         connection.show(connectionText)
         connection.visibility = if (connectionText.isEmpty()) View.GONE else View.VISIBLE
-        start.show(if (manualMode) "开始采集" else "启动 USB 通信")
+        start.show(when {
+            manualMode -> "开始采集"
+            display.listening -> "USB 通信已启动"
+            requestingService -> "正在启动 USB"
+            else -> "启动 USB 通信"
+        })
         stop.show(if (manualMode) "停止采集" else "结束自动化测试")
         start.isEnabled = !requestingService && !logAccess.isMaintaining() &&
             (if (manualMode) !display.manualActive && display.activeRun == null else !display.listening)
