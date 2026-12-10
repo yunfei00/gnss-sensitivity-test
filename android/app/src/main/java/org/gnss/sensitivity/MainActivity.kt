@@ -17,6 +17,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.text.TextUtils
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
@@ -45,8 +46,14 @@ class MainActivity : Activity() {
     private lateinit var ttff: TextView
     private lateinit var error: TextView
     private lateinit var used: TextView
-    private lateinit var records: TextView
+    private lateinit var autoLogCount: TextView
+    private lateinit var manualLogCount: TextView
+    private lateinit var pendingLogCount: TextView
+    private lateinit var logBytes: TextView
+    private lateinit var logStatus: TextView
     private lateinit var logError: TextView
+    private lateinit var diagnosticPermission: TextView
+    private lateinit var diagnosticGps: TextView
     private lateinit var exportLogsButton: Button
     private lateinit var clearLogsButton: Button
     private lateinit var stopIdleButton: Button
@@ -115,7 +122,9 @@ class MainActivity : Activity() {
         monitorView = buildMonitor()
         diagnosticsView = buildDiagnostics()
         diagnosticsScroll = ScrollView(this).apply {
-            isFillViewport = true
+            tag = "diagnostics_scroll"
+            // Only a fallback for unusually short windows or large accessibility fonts.
+            isFillViewport = false
             addView(diagnosticsView)
         }
         content.addView(monitorView, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -198,61 +207,130 @@ class MainActivity : Activity() {
     }
 
     private fun buildDiagnostics() = page().apply {
-        addView(card("后台运行").apply {
-            backgroundStatus = text("", 13, muted)
+        tag = "diagnostics_dashboard"
+        addView(card("后台运行", compact = true).apply {
+            backgroundStatus = text("", 12, ink)
             addView(backgroundStatus)
-            addView(text("如灭屏后采集卡住，请在应用管理中检查「允许后台活动」。电池优化豁免不等同于厂商后台活动授权。", 13, muted))
-            addView(action("打开应用启动管理") {
-                val destination = openStartupManagement(this@MainActivity)
-                if (destination != StartupDestination.DIRECT) {
-                    Toast.makeText(this@MainActivity,
-                        if (destination == StartupDestination.APP_DETAILS)
-                            "系统不允许直接跳转，请在应用管理中关闭自动管理，开启允许后台活动"
-                        else "请在系统设置中搜索应用启动管理，关闭自动管理，开启允许后台活动",
-                        Toast.LENGTH_LONG).show()
+            addView(diagnosticRow(
+                diagnosticAction("应用启动管理", "diag_startup") {
+                    val destination = openStartupManagement(this@MainActivity)
+                    if (destination != StartupDestination.DIRECT) {
+                        Toast.makeText(this@MainActivity,
+                            if (destination == StartupDestination.APP_DETAILS)
+                                "请在应用管理中关闭自动管理，开启允许后台活动"
+                            else "请在系统设置中搜索应用启动管理，关闭自动管理，开启允许后台活动",
+                            Toast.LENGTH_LONG).show()
+                    }
+                },
+                diagnosticAction("本应用管理", "diag_app") {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", packageName, null)))
+                    }.onFailure { Toast.makeText(this@MainActivity, "请手动打开系统应用管理", Toast.LENGTH_LONG).show() }
                 }
-            })
-            addView(action("打开本应用管理") {
-                runCatching {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        android.net.Uri.fromParts("package", packageName, null)))
-                }.onFailure { Toast.makeText(this@MainActivity, "请手动打开系统应用管理", Toast.LENGTH_LONG).show() }
-            })
-            batterySettings = action("查看系统电池优化设置") {
+            ))
+            batterySettings = diagnosticAction("电池优化", "diag_battery") {
                 runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                     .onFailure { Toast.makeText(this@MainActivity, "请在系统设置中检查此 APP 的电池策略", Toast.LENGTH_LONG).show() }
             }
-            addView(batterySettings)
+            addView(diagnosticRow(batterySettings, diagnosticAction("灭屏设置说明", "diag_background_help") {
+                showDiagnosticText("灭屏故障排查",
+                    "若灭屏后 TCP 超时或断开：\n1. 打开应用启动管理。\n2. 关闭自动管理，切换手动管理。\n3. 开启允许后台活动（或允许后台运行）。\n\n电池优化豁免不能替代厂商后台活动授权。该方案已在现场问题手机上验证，其他机型需实际确认。")
+            }))
         })
-        addView(card("设备与权限").apply {
-            systemChecks = text("", 14, ink)
+        addView(card("设备与权限", compact = true).apply {
+            systemChecks = text("", 12, muted)
             addView(systemChecks)
-            addView(action("打开系统定位设置") {
-                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-            })
+            val statuses = LinearLayout(this@MainActivity)
+            diagnosticPermission = text("", 13, ink, true)
+            diagnosticGps = text("", 13, ink, true)
+            statuses.addView(diagnosticPermission, weighted())
+            statuses.addView(diagnosticGps, weighted())
+            addView(statuses)
+            addView(diagnosticRow(
+                diagnosticAction("定位权限", "diag_permission") {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", packageName, null)))
+                    }.onFailure { Toast.makeText(this@MainActivity, "请在应用管理中检查定位权限", Toast.LENGTH_LONG).show() }
+                },
+                diagnosticAction("系统定位", "diag_location") {
+                    runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                        .onFailure { Toast.makeText(this@MainActivity, "请在系统设置中开启定位", Toast.LENGTH_LONG).show() }
+                }
+            ))
         })
-        addView(card("本地日志管理").apply {
-            records = text("点击刷新统计", 14, ink)
-            addView(records)
-            logError = text("", 13, muted)
+        addView(card("本地日志管理", compact = true).apply {
+            val first = LinearLayout(this@MainActivity)
+            autoLogCount = diagnosticMetric(first, "自动化事件")
+            manualLogCount = diagnosticMetric(first, "独立采集事件")
+            addView(first)
+            val second = LinearLayout(this@MainActivity)
+            pendingLogCount = diagnosticMetric(second, "尚未确认传输")
+            logBytes = diagnosticMetric(second, "存储空间")
+            addView(second)
+            logStatus = text("", 12, muted)
+            addView(logStatus)
+            logError = text("", 12, muted).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setOnClickListener { showLogDetails() }
+            }
             addView(logError)
-            refreshLogsButton = action("刷新统计") { refreshLogStats() }
-            addView(refreshLogsButton)
-            stopIdleButton = action("停止空闲采集服务") {
+            refreshLogsButton = diagnosticAction("刷新统计", "diag_refresh") { refreshLogStats() }
+            stopIdleButton = diagnosticAction("停止空闲服务", "diag_stop_idle") {
                 if (CollectorService.running) startService(Intent(this@MainActivity, CollectorService::class.java)
                     .setAction("STOP_IDLE_FOR_LOGS"))
             }
-            addView(stopIdleButton)
-            val actions = LinearLayout(this@MainActivity)
-            exportLogsButton = action("导出日志") { chooseLogDestination() }
-            clearLogsButton = action("清理历史日志") { confirmClearLogs() }
+            addView(diagnosticRow(refreshLogsButton, stopIdleButton))
+            exportLogsButton = diagnosticAction("导出日志", "diag_export") { chooseLogDestination() }
+            clearLogsButton = diagnosticAction("清理历史日志", "diag_clear") { confirmClearLogs() }
             styleButton(clearLogsButton, 0xfffbeeea.toInt(), danger)
-            actions.addView(exportLogsButton, weighted())
-            actions.addView(clearLogsButton, weighted())
-            addView(actions)
-            addView(text("刷新统计、导出和清理需先结束任务、断开上位机并停止空闲服务。未全部确认传输的自动化任务完整保留；独立采集日志可选清理。", 12, muted))
+            addView(diagnosticRow(exportLogsButton, clearLogsButton))
+            logError.contentDescription = "最近异常与日志说明，点击查看完整信息"
+            logError.isFocusable = true
         })
+    }
 
+    private fun diagnosticRow(vararg buttons: Button) = LinearLayout(this).apply {
+        for (button in buttons) addView(button, weighted())
+    }
+
+    private fun diagnosticAction(label: String, key: String, run: () -> Unit) = action(label, run).apply {
+        tag = key
+        textSize = 13f
+        // Preserve 48dp touch targets, remove excess platform button padding.
+        minimumHeight = dp(48)
+        setPadding(dp(4), 0, dp(4), 0)
+    }
+
+    private fun diagnosticMetric(parent: LinearLayout, label: String): TextView {
+        val block = column()
+        block.addView(text(label, 12, muted))
+        val value = text("—", 15, ink, true)
+        block.addView(value)
+        parent.addView(block, weighted())
+        return value
+    }
+
+    private fun showDiagnosticText(title: String, body: String) {
+        val detail = text(body, 14, ink).apply {
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            setTextIsSelectable(true)
+        }
+        AlertDialog.Builder(this).setTitle(title)
+            .setView(ScrollView(this).apply { addView(detail) })
+            .setPositiveButton("关闭", null).show()
+    }
+
+    private fun showLogDetails() {
+        val reason = readableReason(CollectorService.uiSnapshot.lastError)
+        showDiagnosticText("日志说明与最近异常",
+            "最近异常：$reason\n" +
+                (if (logMessage.isEmpty()) "" else "操作结果：$logMessage\n") +
+                "\n刷新、导出与清理前请结束任务、断开上位机并停止空闲服务。" +
+                "\n未全部 ACK 的自动化任务完整保留。独立采集历史默认保留，清理时可选删除。" +
+                "\n导出日志包含真实坐标和通信审计，请妥善保管。")
     }
 
     private fun openPage(diagnostics: Boolean) {
@@ -273,14 +351,13 @@ class MainActivity : Activity() {
         val running = CollectorService.running
         val exempt = getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
         val wake = if (snapshot.wakeLockHeld) "WakeLock 已持有" else "WakeLock 未持有"
-        val state = when {
-            !running -> "请在此启动采集服务"
-            snapshot.wakeLockHeld -> "任务正在持有 CPU 唤醒锁，可以灭屏"
-            snapshot.activeRun != null || snapshot.manualActive -> "任务的灭屏保障不可用"
-            else -> "等待采集任务，允许灭屏"
+        val serviceLabel = when {
+            !running -> "服务未启动"
+            snapshot.manualActive || snapshot.activeRun != null -> "任务运行中"
+            else -> "服务空闲"
         }
-        backgroundStatus.show("$state\n$wake · ${if (exempt) "已豁免电池优化" else "按系统电池优化策略运行"}")
-        batterySettings.visibility = if (exempt) View.GONE else View.VISIBLE
+        backgroundStatus.show("$serviceLabel · $wake\n电池优化：${if (exempt) "已豁免" else "系统管理"}")
+        batterySettings.visibility = View.VISIBLE
         if (snapshot.manualActive || snapshot.activeRun != null || (!manualMode && snapshot.listening)) requestingService = false
         if (snapshot.manualActive) manualMode = true
         if (snapshot.activeRun != null) manualMode = false
@@ -342,13 +419,24 @@ class MainActivity : Activity() {
             else -> "等待试验"
         })
         satellites.render(display.satellites)
-        systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
-            "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
+        systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}")
+        diagnosticPermission.show("精确定位  ${if (fine) "已授权" else "未授权"}")
+        diagnosticPermission.setTextColor(if (fine) 0xff12634c.toInt() else danger)
+        diagnosticGps.show("系统定位  ${if (gps) "已开启" else "已关闭"}")
+        diagnosticGps.setTextColor(if (gps) 0xff12634c.toInt() else danger)
         val stats = logStats
-        records.show(if (stats == null) "自动化测试日志：—\n独立采集日志：—\n存储空间：—\n停止采集服务后可刷新统计"
-            else "自动化测试日志：${stats.automatic} 条\n独立采集日志：${stats.manual} 条\n" +
-                "尚未确认传输：${stats.unacknowledged} 条\n存储空间：${format(stats.bytes / 1048576.0, 2, " MB")}\n（最近一次刷新）")
-        logError.show("最近异常：${readableReason(snapshot.lastError)}" + if (logMessage.isEmpty()) "" else "\n$logMessage")
+        autoLogCount.show(stats?.let { "${it.automatic} 条" } ?: "—")
+        manualLogCount.show(stats?.let { "${it.manual} 条" } ?: "—")
+        pendingLogCount.show(stats?.let { "${it.unacknowledged} 条" } ?: "—")
+        logBytes.show(stats?.let { format(it.bytes / 1048576.0, 2, " MB") } ?: "—")
+        logStatus.show(when {
+            logOperation -> "日志操作中"
+            running -> "停止空闲服务后可维护日志"
+            stats != null -> "最近一次刷新"
+            else -> "点击刷新统计"
+        })
+        logError.show("最近异常：${readableReason(snapshot.lastError)}" +
+            if (logMessage.isEmpty()) "" else " · $logMessage")
         val idle = snapshot.activeRun == null && snapshot.activeAttempt == null && snapshot.preparedAttempt == null && !snapshot.manualActive
         val available = !logOperation && !requestingService && logAccess.canMaintain()
         exportLogsButton.isEnabled = available
