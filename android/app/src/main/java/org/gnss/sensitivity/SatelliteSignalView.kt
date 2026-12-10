@@ -63,11 +63,14 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     fun render(satellites: List<DisplaySatellite>) {
         if (previous == satellites) return
         previous = satellites.toList()
-        val signals = satellites.sortedByDescending { it.cn0 }
+        // Filter presentation only; keep the original receiver frames and used-in-fix evidence intact.
+        val signals = satellites.filter { it.cn0.isFinite() && it.cn0 > 0.0 }.sortedByDescending { it.cn0 }
         val unique = signals.groupBy { it.constellation to it.svid }.values
-        summary.text = "可见 ${unique.size} 颗  ·  解算 ${unique.count { group -> group.any { it.used } }} 颗" +
+        val usedCount = satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size
+        summary.text = "有信号 ${unique.size} 颗  ·  解算 ${usedCount} 颗" +
             "\n星历 ${unique.count { group -> group.any { it.ephemeris == true } }} 颗  ·  历书 ${unique.count { group -> group.any { it.almanac == true } }} 颗"
         headings.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
+        empty.text = if (satellites.isEmpty()) "等待卫星遥测" else "等待有效卫星信号"
         empty.visibility = if (signals.isEmpty()) View.VISIBLE else View.GONE
         table.visibility = if (signals.isEmpty()) View.GONE else View.VISIBLE
         // Reuse rows across 500 ms refreshes; no scroll jumps or rebuilding unchanged frames.

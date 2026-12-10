@@ -54,6 +54,46 @@ class SatelliteMonitorLayoutTest {
         assertEquals("其他 10", satelliteId(0, 10))
     }
 
+    @Test fun hidesZeroAndInvalidSignalsWithoutChangingActualUsedCount() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val view = SatelliteSignalView(instrumentation.targetContext)
+            val weak = DisplaySatellite(1, 3, 0.1, false, true, false)
+            val strong = DisplaySatellite(1, 7, 22.0, true, true, true)
+            val zero = DisplaySatellite(5, 12, 0.0, true, true, true)
+            val invalid = listOf(
+                DisplaySatellite(3, 6, -1.0, false, true, true),
+                DisplaySatellite(6, 4, Double.NaN, false),
+                DisplaySatellite(4, 193, Double.POSITIVE_INFINITY, false)
+            )
+            val original = listOf(weak, strong, zero) + invalid
+            view.render(original)
+            val table = view.getChildAt(3) as LinearLayout
+            val summary = view.getChildAt(0) as TextView
+            val empty = view.getChildAt(2) as TextView
+            assertEquals(2, table.childCount)
+            assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 7，"))
+            assertTrue(table.getChildAt(1).contentDescription.startsWith("GPS 3，"))
+            assertTrue(summary.text.contains("有信号 2 颗"))
+            assertTrue(summary.text.contains("解算 2 颗"))
+            assertTrue(summary.text.contains("星历 2 颗"))
+            assertTrue(summary.text.contains("历书 1 颗"))
+            assertEquals(6, original.size)
+            view.render(listOf(zero) + invalid)
+            assertEquals(0, table.childCount)
+            assertEquals(View.GONE, table.visibility)
+            assertEquals(View.VISIBLE, empty.visibility)
+            assertEquals("等待有效卫星信号", empty.text.toString())
+            assertTrue(summary.text.contains("有信号 0 颗"))
+            assertTrue(summary.text.contains("解算 1 颗"))
+            view.render(listOf(zero.copy(cn0 = 0.2)))
+            assertEquals(1, table.childCount)
+            assertEquals(View.VISIBLE, table.visibility)
+            view.render(emptyList())
+            assertEquals("等待卫星遥测", empty.text.toString())
+        }
+    }
+
     @Test fun eightGpsSignalsFitCompactTableAndRefreshWithoutDroppingRows() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
@@ -70,7 +110,7 @@ class SatelliteMonitorLayoutTest {
             val summary = view.getChildAt(0) as TextView
             val table = view.getChildAt(3) as LinearLayout
             assertEquals(8, table.childCount)
-            assertTrue(summary.text.contains("可见 8 颗"))
+            assertTrue(summary.text.contains("有信号 8 颗"))
             assertTrue(summary.text.contains("解算 4 颗"))
             assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 8，"))
             assertTrue(table.getChildAt(0).contentDescription.contains("26.0 dB-Hz"))
@@ -79,7 +119,7 @@ class SatelliteMonitorLayoutTest {
             // Multiple signals from the same satellite remain visible; summary counts unique satellites.
             view.render(signals + DisplaySatellite(1, 8, 31.0, true, true, false))
             assertEquals(9, table.childCount)
-            assertTrue(summary.text.contains("可见 8 颗"))
+            assertTrue(summary.text.contains("有信号 8 颗"))
             assertSame(firstRow, table.getChildAt(0))
             view.render(emptyList())
             assertEquals(0, table.childCount)
