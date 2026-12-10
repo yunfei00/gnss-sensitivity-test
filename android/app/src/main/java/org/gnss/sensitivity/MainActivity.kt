@@ -2,6 +2,7 @@ package org.gnss.sensitivity
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.pm.PackageManager
@@ -45,6 +46,14 @@ class MainActivity : Activity() {
     private lateinit var error: TextView
     private lateinit var used: TextView
     private lateinit var records: TextView
+    private lateinit var logError: TextView
+    private lateinit var exportLogsButton: Button
+    private lateinit var clearLogsButton: Button
+    private lateinit var stopIdleButton: Button
+    private lateinit var refreshLogsButton: Button
+    private var logOperation = false
+    private var logStats: LogStatistics? = null
+    private var logMessage = ""
     private lateinit var coordinates: TextView
     private lateinit var result: TextView
     private lateinit var livePosition: TextView
@@ -214,9 +223,26 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
             })
         })
-        addView(card("本机记录").apply {
-            records = text("", 14, ink)
+        addView(card("本地日志管理").apply {
+            records = text("点击刷新统计", 14, ink)
             addView(records)
+            logError = text("", 13, muted)
+            addView(logError)
+            refreshLogsButton = action("刷新统计") { refreshLogStats() }
+            addView(refreshLogsButton)
+            stopIdleButton = action("停止空闲采集服务") {
+                if (CollectorService.running) startService(Intent(this@MainActivity, CollectorService::class.java)
+                    .setAction("STOP_IDLE_FOR_LOGS"))
+            }
+            addView(stopIdleButton)
+            val actions = LinearLayout(this@MainActivity)
+            exportLogsButton = action("导出日志") { chooseLogDestination() }
+            clearLogsButton = action("清理历史日志") { confirmClearLogs() }
+            styleButton(clearLogsButton, 0xfffbeeea.toInt(), danger)
+            actions.addView(exportLogsButton, weighted())
+            actions.addView(clearLogsButton, weighted())
+            addView(actions)
+            addView(text("导出与清理需先结束任务、断开上位机并停止空闲服务。未全部确认传输的自动化任务完整保留；独立采集日志可选清理。", 12, muted))
         })
 
     }
@@ -231,6 +257,7 @@ class MainActivity : Activity() {
             styleButton(tab, if (selected) 0xffdbeafe.toInt() else 0xffe3ebf5.toInt(), if (selected) accent else muted)
         }
         scroll.scrollTo(0, 0)
+        if (diagnostics) refreshLogStats()
     }
 
     private fun render() {
@@ -273,7 +300,8 @@ class MainActivity : Activity() {
         })
         start.show(if (manualMode) "开始采集" else "启动 USB 通信")
         stop.show(if (manualMode) "停止采集" else "结束自动化测试")
-        start.isEnabled = !requestingService && if (manualMode) !display.manualActive && display.activeRun == null else !display.listening
+        start.isEnabled = !requestingService && !logAccess.isMaintaining() &&
+            (if (manualMode) !display.manualActive && display.activeRun == null else !display.listening)
         stop.isEnabled = running && if (manualMode) display.manualActive else display.activeRun != null
         val trial = display.activeAttempt ?: display.preparedAttempt ?: display.latestAttempt
         identifiers.visibility = if (manualMode) View.GONE else View.VISIBLE
@@ -299,7 +327,17 @@ class MainActivity : Activity() {
         satellites.render(display.satellites)
         systemChecks.show("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n" +
             "精确定位  ${if (fine) "已授权" else "未授权"}\n系统定位  ${if (gps) "已开启" else "已关闭"}")
-        records.show("已写入 ${display.recordCount} 条事件\n最近异常  ${readableReason(display.lastError)}")
+        val stats = logStats
+        records.show(if (stats == null) "自动化测试日志：—\n独立采集日志：—\n存储空间：—"
+            else "自动化测试日志：${stats.automatic} 条\n独立采集日志：${stats.manual} 条\n" +
+                "尚未确认传输：${stats.unacknowledged} 条\n存储空间：${format(stats.bytes / 1048576.0, 2, " MB")}")
+        logError.show("最近异常：${readableReason(snapshot.lastError)}" + if (logMessage.isEmpty()) "" else "\n$logMessage")
+        val idle = snapshot.activeRun == null && snapshot.activeAttempt == null && snapshot.preparedAttempt == null && !snapshot.manualActive
+        val available = !logOperation && !requestingService && logAccess.canMaintain()
+        exportLogsButton.isEnabled = available
+        clearLogsButton.isEnabled = available
+        refreshLogsButton.isEnabled = !logOperation && idle && !snapshot.connected
+        stopIdleButton.isEnabled = !logOperation && running && idle && !snapshot.connected
 
     }
 
@@ -327,6 +365,10 @@ class MainActivity : Activity() {
     }
 
     private fun startCollector() {
+        if (logAccess.isMaintaining()) {
+            Toast.makeText(this, "日志维护中，请完成后再开始采集", Toast.LENGTH_LONG).show()
+            return
+        }
         try {
             startForegroundService(Intent(this, CollectorService::class.java).setAction(if (manualMode) "START_MANUAL" else "START_USB"))
             requestingService = true
@@ -343,6 +385,102 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
+    }
+
+    private fun refreshLogStats() {
+        val snapshot = CollectorService.uiSnapshot
+        if (logOperation || snapshot.activeRun != null || snapshot.manualActive || snapshot.connected) return
+        logOperation = true
+        val context = applicationContext
+        Thread({
+            val result = runCatching {
+                if (!context.getDatabasePath(LOG_DATABASE).exists()) LogStatistics(0, 0, 0, 0)
+                else SQLiteJournal(context).use { it.statistics() }.copy(bytes = logFileBytes(context))
+            }
+            ui.post {
+                logOperation = false
+                if (!isFinishing && !isDestroyed) {
+                    result.onSuccess { logStats = it }.onFailure { logMessage = "统计失败：${it.message}" }
+                    render()
+                }
+            }
+        }, "gnss-log-stats").start()
+    }
+
+    private fun chooseLogDestination() {
+        if (!logAccess.canMaintain() || logOperation || requestingService) return
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(java.util.Date())
+        runCatching {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/x-ndjson"
+                putExtra(Intent.EXTRA_TITLE, "gnss-logs-$stamp.jsonl")
+            }, 43)
+        }.onFailure { Toast.makeText(this, "无法打开文件保存页面：${it.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    @Deprecated("Legacy Activity result API is used to support API 26 without additional dependencies.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 43 || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        maintainLogs("正在导出日志…") { context, journal ->
+            val stream = context.contentResolver.openOutputStream(uri, "wt")
+                ?: error("无法打开导出文件")
+            val count = stream.bufferedWriter(Charsets.UTF_8).use { journal.exportLogs(it) }
+            "已导出 $count 条事件（含通信审计）；文件保存在你选择的位置"
+        }
+    }
+
+    private fun confirmClearLogs() {
+        if (!logAccess.canMaintain() || logOperation || requestingService) return
+        val clearManual = booleanArrayOf(false)
+        AlertDialog.Builder(this)
+            .setTitle("清理历史日志")
+            .setMessage("仅删除全部事件已被上位机确认的自动化任务。未确认的任务完整保留；建议先导出。操作不可撤销。")
+            .setMultiChoiceItems(arrayOf("同时删除所有独立采集历史日志（请先导出）"), clearManual) { _, _, checked ->
+                clearManual[0] = checked
+            }
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认清理") { _, _ ->
+                maintainLogs("正在清理日志…") { _, journal ->
+                    val result = journal.clearHistory(clearManual[0])
+                    "已删除自动化 ${result.automatic} 条、独立采集 ${result.manual} 条。" +
+                        (result.compactWarning?.let { "数据已删除，但空间整理失败：$it" } ?: "已整理数据库空间。")
+                }
+            }
+            .show()
+    }
+
+    private fun maintainLogs(message: String, operation: (android.content.Context, SQLiteJournal) -> String) {
+        if (logOperation || requestingService || !logAccess.beginMaintenance()) {
+            Toast.makeText(this, "请先结束任务、断开上位机并停止采集服务", Toast.LENGTH_LONG).show()
+            return
+        }
+        logOperation = true
+        logMessage = message
+        render()
+        val context = applicationContext
+        Thread({
+            val result = try {
+                runCatching {
+                    SQLiteJournal(context).use { journal ->
+                        val info = operation(context, journal)
+                        info to journal.statistics()
+                    }.let { (info, stats) -> info to stats.copy(bytes = logFileBytes(context)) }
+                }
+            } finally {
+                logAccess.endMaintenance()
+            }
+            ui.post {
+                logOperation = false
+                if (!isFinishing && !isDestroyed) {
+                    result.onSuccess { (info, stats) -> logMessage = info; logStats = stats }
+                        .onFailure { logMessage = "日志操作失败：${it.message}（若导出失败，目标文件可能不完整）" }
+                    render()
+                }
+            }
+        }, "gnss-log-maintenance").start()
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()

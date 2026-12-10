@@ -41,6 +41,7 @@ class CollectorService : Service() {
             private set
     }
 
+    private var logServiceLease = false
     private lateinit var worker: HandlerThread
     private lateinit var handler: Handler
     private lateinit var journal: SQLiteJournal
@@ -107,6 +108,12 @@ class CollectorService : Service() {
             .setContentText("USB GNSS 采集服务").setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "停止当前试验", stop).build())
             .setSmallIcon(android.R.drawable.ic_menu_mylocation).build())
+        // Foreground notification has already been posted; refuse collection during offline log maintenance.
+        if (!logAccess.beginService()) {
+            stopSelf()
+            return
+        }
+        logServiceLease = true
         location = checkNotNull(getSystemService(LocationManager::class.java))
         val preferences = getSharedPreferences("installation", MODE_PRIVATE)
         deviceId = preferences.getString("id", null) ?: UUID.randomUUID().toString().also {
@@ -133,6 +140,20 @@ class CollectorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!logServiceLease || closed) return START_NOT_STICKY
+        if (intent?.action == "STOP_IDLE_FOR_LOGS") handler.post {
+            // Recheck on the same event thread that owns run/manual state; never stop a live task.
+            if (!closed && run == null && manual == null && active == null && prepared == null && client == null) {
+                closed = true
+                runCatching { server?.close() }
+                runCatching { client?.close() }
+                stopSelf()
+            } else {
+                Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(this, "请先结束采集并断开上位机连接，再停止服务", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         if (intent?.action == "START_MANUAL") handler.post { startManual() }
         if (intent?.action == "STOP_MANUAL") handler.post { stopManual(); refresh() }
         if (intent?.action == "STOP_RUN_LOCAL") handler.post {
@@ -152,6 +173,10 @@ class CollectorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (!logServiceLease) {
+            super.onDestroy()
+            return
+        }
         running = false
         closed = true
         lease.stop()
@@ -161,9 +186,12 @@ class CollectorService : Service() {
         runCatching { server?.close() }
         runCatching { client?.close() }
         handler.post {
-            stopManual("SERVICE_STOP")
-            endRun("SERVICE_STOP")
-            journal.close()
+            try {
+                stopManual("SERVICE_STOP")
+                endRun("SERVICE_STOP")
+            } finally {
+                try { journal.close() } finally { logAccess.endService() }
+            }
         }
         worker.quitSafely()
         super.onDestroy()
