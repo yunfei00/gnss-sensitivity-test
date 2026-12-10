@@ -103,6 +103,36 @@ class SatelliteMonitorLayoutTest {
         }
     }
 
+    @Test fun qualityAndTrendAdaptToAvailableSpaceAndHeadersStayOnOneLine() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context = instrumentation.targetContext
+            val view = SatelliteSignalView(context)
+            val dp = context.resources.displayMetrics.density
+            val width = (320 * dp).toInt()
+            val height = (360 * dp).toInt()
+            fun layout() {
+                view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                view.layout(0, 0, width, height)
+            }
+            view.render((1..5).map { DisplaySatellite(1, it, 20.0 + it, it <= 4) })
+            layout()
+            val trend = view.findViewWithTag<View>("signal_trend")
+            assertTrue("Five rows leave trend space", trend.height >= (55 * dp).toInt())
+            for (label in listOf("星历", "历书", "解算")) {
+                val header = view.findViewWithTag<TextView>("satellite_header_$label")
+                assertEquals(label, header.text.toString())
+                assertEquals(1, header.lineCount)
+            }
+            assertEquals("23.0", view.findViewWithTag<TextView>("quality_value_0").text.toString())
+            view.render((1..60).map { DisplaySatellite(1, it, 22.0, false) })
+            layout()
+            assertEquals(0, trend.height)
+            assertTrue(view.findViewWithTag<ScrollView>("satellite_scroll").canScrollVertically(1))
+        }
+    }
+
     @Test fun constellationNamesAreReadableAndKeepOriginalSvid() {
         assertEquals("GPS 3", satelliteId(1, 3))
         assertEquals("SBAS 120", satelliteId(2, 120))
@@ -129,24 +159,24 @@ class SatelliteMonitorLayoutTest {
             val original = listOf(weak, strong, zero) + invalid
             view.render(original)
             val table = view.findViewWithTag<LinearLayout>("satellite_rows")
-            val summary = view.getChildAt(0) as TextView
+            val summary = view.findViewWithTag<View>("satellite_summary")
             val empty = view.findViewWithTag<View>("satellite_empty")
             val emptyTitle = view.findViewWithTag<TextView>("satellite_empty_title")
             assertEquals(2, table.childCount)
             assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 7，"))
             assertTrue(table.getChildAt(1).contentDescription.startsWith("GPS 3，"))
-            assertTrue(summary.text.contains("有信号 2 颗"))
-            assertTrue(summary.text.contains("解算 2 颗"))
-            assertTrue(summary.text.contains("星历 2 颗"))
-            assertTrue(summary.text.contains("历书 1 颗"))
+            assertTrue(summary.contentDescription.contains("有信号 2 颗"))
+            assertTrue(summary.contentDescription.contains("解算 2 颗"))
+            assertTrue(summary.contentDescription.contains("星历 2 颗"))
+            assertTrue(summary.contentDescription.contains("历书 1 颗"))
             assertEquals(6, original.size)
             view.render(listOf(zero) + invalid)
             assertEquals(0, table.childCount)
             assertEquals(View.GONE, table.visibility)
             assertEquals(View.VISIBLE, empty.visibility)
             assertEquals("等待有效卫星信号", emptyTitle.text.toString())
-            assertTrue(summary.text.contains("有信号 0 颗"))
-            assertTrue(summary.text.contains("解算 1 颗"))
+            assertTrue(summary.contentDescription.contains("有信号 0 颗"))
+            assertTrue(summary.contentDescription.contains("解算 1 颗"))
             view.render(listOf(zero.copy(cn0 = 0.2)))
             assertEquals(1, table.childCount)
             assertEquals(View.VISIBLE, table.visibility)
@@ -168,11 +198,11 @@ class SatelliteMonitorLayoutTest {
             view.measure(View.MeasureSpec.makeMeasureSpec((320 * dp).toInt(), View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
             assertTrue("Compact eight-satellite table height: ${view.measuredHeight}", view.measuredHeight <= 320 * dp)
-            val summary = view.getChildAt(0) as TextView
+            val summary = view.findViewWithTag<View>("satellite_summary")
             val table = view.findViewWithTag<LinearLayout>("satellite_rows")
             assertEquals(8, table.childCount)
-            assertTrue(summary.text.contains("有信号 8 颗"))
-            assertTrue(summary.text.contains("解算 4 颗"))
+            assertTrue(summary.contentDescription.contains("有信号 8 颗"))
+            assertTrue(summary.contentDescription.contains("解算 4 颗"))
             assertTrue(table.getChildAt(0).contentDescription.startsWith("GPS 8，"))
             assertTrue(table.getChildAt(0).contentDescription.contains("26.0 dB-Hz"))
             assertTrue(table.getChildAt(0).contentDescription.contains("历书 未知"))
@@ -180,7 +210,7 @@ class SatelliteMonitorLayoutTest {
             // Multiple signals from the same satellite remain visible; summary counts unique satellites.
             view.render(signals + DisplaySatellite(1, 8, 31.0, true, true, false))
             assertEquals(9, table.childCount)
-            assertTrue(summary.text.contains("有信号 8 颗"))
+            assertTrue(summary.contentDescription.contains("有信号 8 颗"))
             assertSame(firstRow, table.getChildAt(0))
             view.render(emptyList())
             assertEquals(0, table.childCount)

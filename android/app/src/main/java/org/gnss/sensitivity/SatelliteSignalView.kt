@@ -3,6 +3,9 @@ package org.gnss.sensitivity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.util.TypedValue
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -15,10 +18,31 @@ import java.util.Locale
 internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private val ink = 0xff17283e.toInt()
     private val muted = 0xff50647b.toInt()
-    private val good = 0xff12634c.toInt()
+    private val good = 0xff008a69.toInt()
     // Keep constellation names readable; reserve enough room for GLONASS + SVID.
     private val satelliteColumnWidth = 92
-    private val summary = cell(12, muted)
+    private val summaryValues = ArrayList<TextView>()
+    private val summary = LinearLayout(context).apply {
+        tag = "satellite_summary"
+        orientation = HORIZONTAL
+        background = rounded(0xffe6effc.toInt(), 8)
+        for (label in listOf("有信号", "解算", "星历", "历书")) {
+            val block = LinearLayout(context).apply {
+                orientation = VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            val value = cell(18, ink).apply { gravity = Gravity.CENTER; setTypeface(typeface, Typeface.BOLD) }
+            summaryValues.add(value)
+            block.addView(value, LayoutParams(-1, -2))
+            block.addView(cell(11, muted).apply { text = label; gravity = Gravity.CENTER }, LayoutParams(-1, -2))
+            addView(block, LayoutParams(0, -2, 1f))
+        }
+    }
+    private val quality = SignalQualityView(context)
+    private val trend = SignalTrendView(context)
+    private val history = SignalTrendHistory()
+    private var trendEndNs = 0L
     private val emptyTitle = cell(16, ink).apply {
         gravity = Gravity.CENTER
         setTypeface(typeface, Typeface.BOLD)
@@ -47,7 +71,12 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
     private val headings = line().apply {
         addView(fixedCell("卫星", satelliteColumnWidth, muted))
         addView(cell(11, muted).apply { text = "C/N₀ (dB-Hz)" }, LayoutParams(0, -2, 1f))
-        for (label in listOf("星历", "历书", "解算")) addView(fixedCell(label, 37, muted))
+        for (label in listOf("星历", "历书", "解算")) addView(fixedCell(label, 37, muted).apply {
+            tag = "satellite_header_$label"
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setAutoSizeTextTypeUniformWithConfiguration(9, 11, 1, TypedValue.COMPLEX_UNIT_SP)
+        })
     }
     private val rows = mutableListOf<SignalRow>()
     private var previous: List<DisplaySatellite>? = null
@@ -61,7 +90,37 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         addView(headings, LayoutParams(-1, -2))
         addView(empty, LayoutParams(-1, 0, 1f))
         addView(tableScroll, LayoutParams(-1, 0, 1f))
+        addView(quality, LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        addView(trend, LayoutParams(-1, 0).apply { topMargin = dp(3) })
         render(emptyList())
+    }
+
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    // Reserve statistics first, give rows their natural height, then give the trend only spare space.
+    // Re-measure with explicit heights to prevent a long list from pushing the fixed lower cards away.
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val tableParams = tableScroll.layoutParams as LayoutParams
+        val trendParams = trend.layoutParams as LayoutParams
+        tableParams.height = 0
+        tableParams.weight = 1f
+        trendParams.height = 0
+        trendParams.topMargin = 0
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        if (tableScroll.visibility != View.VISIBLE || MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) return
+        val available = tableScroll.measuredHeight
+        val natural = table.measuredHeight
+        val spare = (available - natural - dp(4)).coerceAtLeast(0)
+        if (spare >= dp(55)) {
+            tableParams.height = natural
+            tableParams.weight = 0f
+            trendParams.height = spare
+            trendParams.topMargin = dp(4)
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
@@ -96,7 +155,10 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         title: String = if (satellites.isEmpty()) "等待卫星遥测" else "等待有效卫星信号",
         subtitle: String = "",
         readyText: String = "",
-        frozen: Boolean = false
+        frozen: Boolean = false,
+        sessionId: String? = null,
+        frameNs: Long? = null,
+        observeTrend: Boolean = true
     ) {
         stage = state
         // Filter presentation only; keep the original receiver frames and used-in-fix evidence intact.
@@ -114,13 +176,31 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
         table.visibility = tableScroll.visibility
         illustration.setStage(state)
         setAnimationAllowed(animationAllowed)
+        val metrics = signalQuality(satellites)
+        quality.visibility = if (showRows) View.VISIBLE else View.GONE
+        trend.visibility = if (showRows) View.VISIBLE else View.GONE
+        quality.render(metrics, frozen)
+        if (sessionId == null) {
+            history.reset()
+            trendEndNs = 0L
+        } else {
+            history.selectSession(sessionId)
+            if (frameNs != null && observeTrend) {
+                history.add(frameNs, metrics.average)
+                trendEndNs = frameNs
+            }
+        }
+        trend.render(history.points(), trendEndNs, frozen)
         if (previous == satellites && previousFrozen == frozen) return
         previous = satellites.toList()
         previousFrozen = frozen
         val unique = signals.groupBy { it.constellation to it.svid }.values
         val usedCount = satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size
-        summary.text = "有信号 ${unique.size} 颗  ·  解算 ${usedCount} 颗" +
-            "\n星历 ${unique.count { group -> group.any { it.ephemeris == true } }} 颗  ·  历书 ${unique.count { group -> group.any { it.almanac == true } }} 颗"
+        val counts = listOf(unique.size, usedCount,
+            unique.count { group -> group.any { it.ephemeris == true } },
+            unique.count { group -> group.any { it.almanac == true } })
+        summaryValues.forEachIndexed { index, value -> value.text = counts[index].toString() }
+        summary.contentDescription = "有信号 ${counts[0]} 颗 · 解算 ${counts[1]} 颗 · 星历 ${counts[2]} 颗 · 历书 ${counts[3]} 颗"
         // Reuse rows across 500 ms refreshes; no scroll jumps or rebuilding unchanged frames.
         while (rows.size < signals.size) {
             val row = SignalRow()
@@ -155,7 +235,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             view.addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(2), 0, dp(3), 0)
-                addView(bar, LayoutParams(0, dp(8), 1f))
+                addView(bar, LayoutParams(0, dp(10), 1f))
                 addView(value, LayoutParams(-2, -2))
             }, LayoutParams(0, -2, 1f))
             view.addView(ephemeris)
@@ -170,7 +250,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
             bar.level = if (s.cn0.isFinite()) s.cn0.coerceIn(0.0, 50.0) else 0.0
             prn.setTextColor(if (frozen) muted else ink)
             value.setTextColor(if (frozen) muted else ink)
-            bar.tint = if (frozen) 0xff9aaabc.toInt() else if (s.used) good else 0xff397cb7.toInt()
+            bar.tint = if (frozen) 0xff9aaabc.toInt() else if (s.used) good else 0xff3278d1.toInt()
             bar.invalidate()
             flag(ephemeris, s.ephemeris)
             flag(almanac, s.almanac)
@@ -180,7 +260,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
                 ephemeris.setTextColor(muted)
                 almanac.setTextColor(muted)
             }
-            view.setBackgroundColor(if (index % 2 == 0) 0xfff2f6fb.toInt() else 0xffffffff.toInt())
+            view.setBackgroundColor(if (index % 2 == 0) 0xffedf4fd.toInt() else 0xffffffff.toInt())
             view.contentDescription = "$id，C/N₀ ${value.text} dB-Hz，星历 ${ephemeris.text}，历书 ${almanac.text}，参与解算 ${used.text}"
         }
 
@@ -192,7 +272,7 @@ internal class SatelliteSignalView(context: Context) : LinearLayout(context) {
 
     private class SignalBar(context: Context) : View(context) {
         var level = 0.0
-        var tint = 0xff397cb7.toInt()
+        var tint = 0xff3278d1.toInt()
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)

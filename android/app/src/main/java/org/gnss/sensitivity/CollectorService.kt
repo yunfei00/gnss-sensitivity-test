@@ -58,6 +58,7 @@ class CollectorService : Service() {
     private lateinit var lease: CollectionLease
     private var lastPower: PowerSnapshot? = null
     private var lastGnssCallback: Long? = null
+    private var automaticFrameNs: Long? = null
     private var lastRunContact: Long? = null
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) = Unit
@@ -399,7 +400,8 @@ class CollectorService : Service() {
             usedInFix = session.satellites.filter { it.used }.distinctBy { it.constellation to it.svid }.size,
             satellites = session.satellites, liveLatitude = fix?.latitude, liveLongitude = fix?.longitude,
             liveFixCount = session.fixCount, lastError = lastError, recordCount = journal.manualCount(),
-            wakeLockHeld = lease.held
+            wakeLockHeld = lease.held, monitorId = manualId?.let { "manual:$it" },
+            satelliteFrameNs = lastGnssCallback
         )
     }
 
@@ -436,7 +438,9 @@ class CollectorService : Service() {
             liveErrorM = live.optDouble("horizontal_error_m").takeIf { it.isFinite() },
             liveAgeMs = live.optLong("age_ms", -1).takeIf { it >= 0 },
             liveFixCount = live.optLong("fix_count", 0), result = text("status"), reason = text("reason"),
-            lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held
+            lastError = lastError, recordCount = journal.count(), wakeLockHeld = lease.held,
+            monitorId = (active?.id ?: text("attempt_id"))?.let { "automatic:$it" },
+            satelliteFrameNs = automaticFrameNs
         )
         if (active == null && prepared == null && uiSnapshot.latestAttempt != null && uiSnapshot.result != null) {
             lastAutomaticMonitor = uiSnapshot
@@ -461,6 +465,7 @@ class CollectorService : Service() {
                     lastAutomaticMonitor = null
                     latest = JSONObject()
                     live = JSONObject()
+                    automaticFrameNs = null
                 }
                 run = target
                 prepared = null
@@ -487,6 +492,7 @@ class CollectorService : Service() {
                         lastAutomaticMonitor = null
                         latest = JSONObject()
                         live = JSONObject()
+                    automaticFrameNs = null
                     }
                     "START_ATTEMPT" -> {
                         check(ready() && !localStop && active == null && id == prepared && id !in started)
@@ -503,6 +509,7 @@ class CollectorService : Service() {
                         prepared = null
                         latest = JSONObject()
                         live = JSONObject()
+                    automaticFrameNs = null
                         active = attempt
                         try {
                             lastGnssCallback = null
@@ -567,6 +574,7 @@ class CollectorService : Service() {
                 receiverStarted = true
                 val now = SystemClock.elapsedRealtimeNanos()
                 lastGnssCallback = now
+                automaticFrameNs = now
                 val used = mutableSetOf<Pair<Int, Int>>()
                 val satellites = JSONArray()
                 for (i in 0 until status.satelliteCount) {

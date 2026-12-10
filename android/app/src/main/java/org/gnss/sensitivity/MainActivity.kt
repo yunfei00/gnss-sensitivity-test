@@ -28,11 +28,11 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
-    private val backgroundColor = 0xffeef2f7.toInt()
+    private val backgroundColor = 0xffedf3fb.toInt()
     private val ink = 0xff17283e.toInt()
     private val muted = 0xff50647b.toInt()
-    private val accent = 0xff1956a5.toInt()
-    private val navy = 0xff142941.toInt()
+    private val accent = 0xff2468c9.toInt()
+    private val navy = 0xff153c79.toInt()
     private val danger = 0xff9d3328.toInt()
     private lateinit var monitorView: LinearLayout
     private lateinit var diagnosticsView: LinearLayout
@@ -106,7 +106,8 @@ class MainActivity : Activity() {
         }
         val header = LinearLayout(this).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
-            setBackgroundColor(navy)
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(navy, 0xff245da5.toInt()))
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         header.addView(text(getString(R.string.app_name), 17, Color.WHITE, true),
@@ -433,7 +434,9 @@ class MainActivity : Activity() {
         })
         val readyText = if (fine && gps) "定位已开启 · 权限就绪" else ""
         satellites.render(display.satellites, viewState.stage, viewState.title, viewState.subtitle,
-            if (viewState.stage == MonitorStage.IDLE) readyText else "", viewState.frozen)
+            if (viewState.stage == MonitorStage.IDLE) readyText else "", viewState.frozen,
+            display.monitorId, display.satelliteFrameNs,
+            monitorVisible && !showDiagnostics && isResumedForMonitor())
         satellites.setAnimationAllowed(monitorVisible && !showDiagnostics && isResumedForMonitor() &&
             getSystemService(PowerManager::class.java)?.isInteractive == true)
         val valueColor = if (viewState.frozen) muted else ink
@@ -745,6 +748,8 @@ class MainActivity : Activity() {
         text = value
         isAllCaps = false
         minHeight = dp(48)
+        minimumHeight = dp(48)
+        setPadding(dp(5), 0, dp(5), 0)
         setOnClickListener { run() }
         styleButton(this, 0xffe3ebf5.toInt(), accent)
     }
@@ -758,11 +763,17 @@ class MainActivity : Activity() {
     private fun weighted() = LinearLayout.LayoutParams(0, -2, 1f)
 
     private fun metric(parent: LinearLayout, title: String): TextView {
-        val block = column(1)
+        val block = column(1).apply {
+            background = GradientDrawable().apply {
+                setColor(0xffeef4fc.toInt())
+                cornerRadius = dp(8).toFloat()
+            }
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+        }
         block.addView(text(title, 12, muted))
         val value = text("—", 18, ink, true)
         block.addView(value)
-        parent.addView(block, weighted())
+        parent.addView(block, weighted().apply { if (parent.childCount > 0) leftMargin = dp(4) })
         return value
     }
 
