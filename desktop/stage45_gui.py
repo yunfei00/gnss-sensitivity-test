@@ -583,29 +583,29 @@ class Stage45Page(QWidget):
         header = self.attempts.horizontalHeader()
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
-        header.setMinimumSectionSize(32)
+        header.setMinimumSectionSize(56)
+        # Keep compact metric columns independent of the viewport's spare width.
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.attempts.ensurePolished()
-        metrics = self.attempts.fontMetrics()
-        reason_width = max(180, metrics.horizontalAdvance("观察窗口内未定位 · 卫星不足") + 24)
-        time_width = max(165, metrics.horizontalAdvance("2026-12-08 09:30:15") + 24)
-        cn0_width = max(280, metrics.horizontalAdvance("23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2") + 24)
-        for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42),
-                             (6, 65), (7, reason_width), (8, time_width), (9, cn0_width),
-                             (10, max(85, metrics.horizontalAdvance("本次用时 s") + 20))):
-            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
-            self.attempts.setColumnWidth(index, width)
+        self.ensure_result_widths()
         header.moveSection(header.visualIndex(10), 3)
-        header.setSectionResizeMode(11, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(11, 88)
         header.moveSection(header.visualIndex(11), header.visualIndex(6) + 1)
-        header.setStretchLastSection(True)
-        header.setSectionResizeMode(12, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(12, 92)
         bind_screenshot_column(self.attempts, 11, lambda: self.output, self.open_path,
                                self.set_action_status)
         self.result_widths_initialized = False
+        # v0.3 saved header geometry can put the error column first or
+        # stretch the average C/N₀ column. Start v0.4 with a clean layout.
+        key = "v040/workbench_columns"
+        if not self.settings.contains(key + "/follow"):
+            self.settings.setValue(key + "/follow",
+                                   self.settings.value("v030/workbench_columns/follow", True, type=bool))
         self.result_controls = ResultControls(self.attempts, result_actions, self.settings,
-                                              "v030/workbench_columns", 6, (7, 9, 11))
+                                              key, 6, (7, 9, 11))
+        header.setStretchLastSection(False)
+        header.setFirstSectionMovable(False)
+        if header.visualIndex(0) != 0:
+            header.moveSection(header.visualIndex(0), 0)
         details = self.button("试验详情", self.show_attempt_detail)
         result_actions.addWidget(details)
         result_actions.addStretch(1)
@@ -711,17 +711,29 @@ class Stage45Page(QWidget):
             self.workspace_splitter.setSizes([left, self.width() - left] if orientation == Qt.Orientation.Horizontal else [140, 210])
 
     def ensure_result_widths(self):
-        # Qt may resolve the final Windows/DPI font only when the widget is shown.
+        # The final Windows/DPI font may only be resolved after showing the widget.
+        # Account for header padding and the sort indicator as well as cell text.
+        header = self.attempts.horizontalHeader()
+        header.setMinimumHeight(header.fontMetrics().height() + 16)
         metrics = self.attempts.fontMetrics()
-        samples = {7: (180, "观察窗口内未定位 · 卫星不足"),
+        samples = {0: (64, "9999"), 1: (88, "-160.0"),
+                   2: (72, "20.300"), 3: (76, "101.30"),
+                   4: (56, "8"), 5: (56, "8"), 6: (72, "INVALID"),
+                   7: (180, "观察窗口内未定位 · 卫星不足"),
                    8: (165, "2026-12-08 09:30:15"),
                    9: (280, "23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2"),
-                   10: (85, "本次用时 s")}
+                   10: (100, "本次用时 s"), 11: (92, "查看截图"),
+                   12: (100, "22.5")}
         for column, (minimum, text) in samples.items():
             if self.attempts.isColumnHidden(column):
                 continue
-            self.attempts.setColumnWidth(column, max(self.attempts.columnWidth(column),
-                                                     minimum, metrics.horizontalAdvance(text) + 24))
+            title = self.attempts.horizontalHeaderItem(column).text()
+            required = max(minimum, metrics.horizontalAdvance(text) + 24,
+                           header.fontMetrics().horizontalAdvance(title) + 32,
+                           header.sectionSizeHint(column) + 8)
+            self.attempts.setColumnWidth(column, required if not getattr(
+                self, "result_widths_initialized", False) else max(
+                    self.attempts.columnWidth(column), required))
 
     def refresh_clock(self):
         now = monotonic()
