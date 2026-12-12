@@ -31,7 +31,10 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
     legacy.setColumnWidth(0, 42)
     legacy_header.setStretchLastSection(True)
     settings.setValue("v030/workbench_columns", legacy_header.saveState())
-    settings.remove("v040/workbench_columns")
+    legacy.setColumnHidden(9, True)
+    legacy_header.moveSection(legacy_header.visualIndex(10), 3)
+    settings.setValue("v040/workbench_columns", legacy_header.saveState())
+    settings.remove("v040/workbench_columns_cn0")
     settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
@@ -98,31 +101,35 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.quick_stop.isVisible()
         assert page.attempts.height() >= 65
-        assert page.attempts.isColumnHidden(7) and page.attempts.isColumnHidden(9)
-        for column in (7, 9):
-            page.attempts.setColumnHidden(column, False)
+        assert page.attempts.isColumnHidden(7)
+        assert not page.attempts.isColumnHidden(9)
+        assert page.attempts.isColumnHidden(12)
+        page.attempts.setColumnHidden(7, False)
         assert page.attempts.columnWidth(7) >= 180
         assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
         assert page.attempts.columnWidth(9) >= 280
-        for column in (7, 9):
-            page.attempts.setColumnHidden(column, True)
+        page.attempts.setColumnHidden(7, True)
         header = page.attempts.horizontalHeader()
         assert header.visualIndex(0) == 0
         assert header.logicalIndex(0) == 0
         assert page.attempts.horizontalHeaderItem(0).text() == "序号"
         assert not page.attempts.isColumnHidden(0)
         assert not header.isFirstSectionMovable()
-        assert header.visualIndex(10) == 3
-        for column in (0, 1, 2, 3, 4, 5, 6, 10, 12):
+        assert header.visualIndex(10) == header.visualIndex(5) + 1
+        assert page.elapsed.x() < page.trial_elapsed.x() < page.power_label.x()
+        assert page.power_label.objectName() == "currentTestPower"
+        assert page.power_label.fontMetrics().height() > page.trial_elapsed.fontMetrics().height()
+        for column in (0, 1, 2, 3, 4, 5, 6, 9, 10):
             title = page.attempts.horizontalHeaderItem(column).text()
             assert page.attempts.columnWidth(column) >= header.fontMetrics().horizontalAdvance(title) + 32
         assert page.attempts.columnWidth(0) >= 64
         assert not header.stretchLastSection()
         assert header.sectionResizeMode(12) == QHeaderView.ResizeMode.Interactive
-        average_width = page.attempts.columnWidth(12)
+        cn0_width = page.attempts.columnWidth(9)
         window.resize(1500, 700)
         app.processEvents()
-        assert page.attempts.columnWidth(12) == average_width
+        assert page.attempts.columnWidth(9) == cn0_width
+        assert page.attempts.isColumnHidden(12)
         assert header.visualIndex(0) == 0
         assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
         assert page.config_view.width() == page.workspace_splitter.widget(1).width()
@@ -197,9 +204,12 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.elapsed.text().startswith("总用时 ")
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
         assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
+        assert not page.attempts.isColumnHidden(9)
+        assert "-121" in page.power_label.text() and "dBm" in page.power_label.text()
         cn0 = page.attempts.item(0, 9)
         values = [float(v) for v in cn0.text().split(" / ")]
         assert len(values) == 8 and values == sorted(values, reverse=True)
+        assert page.attempts.columnWidth(9) >= page.attempts.fontMetrics().horizontalAdvance(cn0.text()) + 24
         assert "G01" in cn0.toolTip() and "MOCK" in cn0.toolTip()
         timestamp = page.attempts.item(0, 8)
         assert timestamp.toolTip().endswith("+00:00")
@@ -446,6 +456,9 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         assert "quick_min" not in page.fields
         quick.click()
         wait_for(app, lambda: page.attempts.rowCount() == 1)
+        assert "dBm" in page.power_label.text()
+        assert "第 1 轮" not in page.status.text()
+        assert "第 1 轮" not in window.state.text()
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
         assert page.worker.plan.quick_minimum_dbm == -140
         assert page.worker.plan.quick_maximum_dbm == -110
