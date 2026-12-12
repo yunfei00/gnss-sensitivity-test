@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QScrollArea, QSplitter
+from PySide6.QtWidgets import QHeaderView, QScrollArea, QSplitter, QTableWidget
 
 from desktop.adb import AdbDevice, AdbSnapshot
 from desktop.app import MainWindow
@@ -23,6 +23,15 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
     settings.setValue("folder", str(tmp_path / "output"))
     settings.setValue("report_roots", [])
     settings.setValue("search_precision", "0.5")
+    # Reproduce the v0.3 persisted layout: error first, narrow sequence,
+    # and the average column consuming the remaining width.
+    legacy = QTableWidget(0, 13)
+    legacy_header = legacy.horizontalHeader()
+    legacy_header.moveSection(3, 0)
+    legacy.setColumnWidth(0, 42)
+    legacy_header.setStretchLastSection(True)
+    settings.setValue("v030/workbench_columns", legacy_header.saveState())
+    settings.remove("v040/workbench_columns")
     settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
@@ -76,7 +85,26 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.attempts.columnWidth(9) >= 280
         for column in (7, 9):
             page.attempts.setColumnHidden(column, True)
-        assert page.attempts.horizontalHeader().visualIndex(10) == 3
+        header = page.attempts.horizontalHeader()
+        assert header.visualIndex(0) == 0
+        assert header.logicalIndex(0) == 0
+        assert page.attempts.horizontalHeaderItem(0).text() == "序号"
+        assert not page.attempts.isColumnHidden(0)
+        assert not header.isFirstSectionMovable()
+        assert header.visualIndex(10) == 3
+        for column in (0, 1, 2, 3, 4, 5, 6, 10, 12):
+            title = page.attempts.horizontalHeaderItem(column).text()
+            assert page.attempts.columnWidth(column) >= header.fontMetrics().horizontalAdvance(title) + 32
+        assert page.attempts.columnWidth(0) >= 64
+        assert not header.stretchLastSection()
+        assert header.sectionResizeMode(12) == QHeaderView.ResizeMode.Interactive
+        average_width = page.attempts.columnWidth(12)
+        window.resize(1500, 700)
+        app.processEvents()
+        assert page.attempts.columnWidth(12) == average_width
+        assert header.visualIndex(0) == 0
+        window.resize(900, 470)
+        app.processEvents()
         page.config_view.ensureWidgetVisible(page.quick_stop, 0, 0)
         assert page.config_view.viewport().rect().contains(page.quick_stop.mapTo(page.config_view.viewport(), page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
@@ -130,6 +158,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         page.start_formal()
         wait_for_worker()
         assert page.attempts.rowCount() == 19 and page.progress.value() == 19
+        assert page.attempts.item(0, 0).text() == "1"
         assert page.attempts.item(0, 3).text() == "9.00"
         assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
         assert float(page.attempts.item(0, 10).text()) >= 0
