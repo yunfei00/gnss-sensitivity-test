@@ -77,7 +77,8 @@ def apply_theme(window, key, base_style):
         QFrame#topbar {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {theme.header},stop:1 {theme.header_end}); }}
         QFrame#topbar QLabel {{ color:#FFFFFF; }}
         QFrame#topbar QLabel#modeBadge {{ color:#FFFFFF; background:{theme.header}; padding:4px 8px; }}
-        QFrame#topbar QLabel#modeBadge[simulated="true"] {{ color:{theme.on_accent}; background:{theme.accent}; }}
+        QLabel#modeBadge[simulated="true"] {{ color:{theme.on_accent}; background:{theme.accent}; padding:3px 7px; border-radius:5px; }}
+        QFrame#statusShelf QPushButton {{ padding:3px 7px; min-height:18px; }}
         QFrame#navigation, QFrame#statusShelf {{ background:{theme.layer}; border:1px solid {theme.border}; }}
         QToolButton {{ background:{theme.surface}; color:{theme.text}; border:1px solid {theme.border}; padding:4px 7px; border-radius:5px; }}
         QFrame#navigation QToolButton {{ text-align:left; padding:8px 6px; border-radius:5px; }}
