@@ -79,6 +79,7 @@ def apply_theme(window, key, base_style):
         QFrame#topbar QLabel#modeBadge {{ color:#FFFFFF; background:{theme.header}; padding:4px 8px; }}
         QLabel#modeBadge[simulated="true"] {{ color:{theme.on_accent}; background:{theme.accent}; padding:3px 7px; border-radius:5px; }}
         QFrame#statusShelf QPushButton {{ padding:3px 7px; min-height:18px; }}
+        QLabel#currentTestPower {{ color:{theme.signal}; font-size:22px; font-weight:700; }}
         QFrame#navigation, QFrame#statusShelf {{ background:{theme.layer}; border:1px solid {theme.border}; }}
         QToolButton {{ background:{theme.surface}; color:{theme.text}; border:1px solid {theme.border}; padding:4px 7px; border-radius:5px; }}
         QFrame#navigation QToolButton {{ text-align:left; padding:8px 6px; border-radius:5px; }}
