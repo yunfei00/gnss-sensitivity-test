@@ -103,6 +103,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.attempts.height() >= 65
         assert page.attempts.isColumnHidden(7)
         assert not page.attempts.isColumnHidden(9)
+        assert not page.attempts.isColumnHidden(11)
         assert page.attempts.isColumnHidden(12)
         page.attempts.setColumnHidden(7, False)
         assert page.attempts.columnWidth(7) >= 180
@@ -616,3 +617,55 @@ def test_quick_single_overrides_search_and_accepts_custom_count_step():
             build_plan("quick", dict(values, step=invalid))
     # Unused quick inputs cannot prevent a formal test.
     assert build_plan("fixed", dict(values, count="bad", step="bad")).mode == "fixed"
+
+
+def test_saved_workbench_screenshot_visibility_migrates_and_opens(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    key = "v040/workbench_columns_cn0"
+    settings.remove(key)
+    legacy = QTableWidget(0, 13)
+    header = legacy.horizontalHeader()
+    header.moveSection(10, 6)
+    header.moveSection(11, 8)
+    for column in (7, 11, 12):
+        legacy.setColumnHidden(column, True)
+    legacy.setColumnWidth(1, 145)
+    settings.setValue(key, header.saveState())
+    settings.setValue(key + "/follow", False)
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert not page.attempts.isColumnHidden(11)
+        assert not page.attempts.isColumnHidden(9)
+        assert page.attempts.isColumnHidden(12)
+        assert page.attempts.columnWidth(1) >= 145
+        assert not page.result_controls.follow.isChecked()
+        assert page.settings.value(key + "/screenshot_visible_migrated", False, type=bool)
+        page.output = tmp_path / "task"
+        relative = "screenshots/20261212_B001_T001_-148dBm_FAIL.png"
+        image = page.output / relative
+        image.parent.mkdir(parents=True)
+        # Local attachment fixture, not a real phone screenshot.
+        image.write_bytes(b"test fixture")
+        opened = []
+        monkeypatch.setattr(page, "open_path", opened.append)
+        page.worker = SimpleNamespace(action="fixed", plan=None)
+        page.on_update("ATTEMPT", {"number": 1, "power_dbm": -148, "status": "FAIL",
+                                  "reason": "TTFF", "failure_screenshot": {
+                                      "status": "SAVED", "path": relative}})
+        page.on_update("ATTEMPT", {"number": 2, "power_dbm": -148, "status": "INVALID",
+                                  "failure_screenshot": {"status": "ERROR", "reason": "ADB timeout"}})
+        assert page.attempts.item(0, 11).text() == "查看截图"
+        assert page.attempts.item(1, 11).text() == "截图失败"
+        assert page.attempts.item(1, 11).toolTip() == "ADB timeout"
+        page.attempts.cellClicked.emit(0, 11)
+        assert opened == [image.resolve()]
+    finally:
+        page.worker = None
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())
