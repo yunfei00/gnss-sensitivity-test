@@ -8,7 +8,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFrame
 from desktop.adb import AdbDevice, AdbSnapshot
 from desktop.app import MainWindow
 from desktop.core import RunConfig
@@ -64,8 +64,24 @@ def test_real_only_and_manual_refresh(console):
     assert window.tabs.currentWidget() is window.stage45_page
     assert not window.mock_mode
     assert not window.start.isEnabled()
+    assert window.findChild(QFrame, "topbar") is None
+    assert window.stage45_page.environment_dialog.isAncestorOf(window.mode)
+    assert window.navigation.isAncestorOf(window.theme_button)
+    assert window.stop.isVisible()
+    assert not window.serial.isVisible() and not window.manual_usb.isVisible()
+    window.usb_indicator.click()
+    assert window.tabs.currentWidget() is window.device_page
+    assert window.serial.isVisible() and window.manual_usb.isVisible()
+    assert window.search_usb.isVisible() and window.usb_status.isVisible()
+    assert window.stop.isVisible()
     window.search_usb.click()
     assert window.adb_monitor.stop.refresh.is_set()
+    window.tabs.setCurrentWidget(window.stage45_page)
+    assert not window.serial.isVisible()
+    window.mode.setCurrentIndex(1)
+    assert window.banner.isVisible() and "MOCK" in window.banner.text()
+    window.mode.setCurrentIndex(0)
+    assert not window.banner.isVisible()
 
 
 def test_usb_discovery_selection_and_hotplug(app, console):
@@ -87,6 +103,7 @@ def test_usb_discovery_selection_and_hotplug(app, console):
     assert window.serial.currentIndex() == -1 and not window.start.isEnabled()
     window.serial.setCurrentIndex(1)
     assert window.serial.currentData() == b and window.start.isEnabled()
+    assert window.usb_indicator.text() == "USB：已连接"
     publish(AdbSnapshot((b, a)))
     wait_for(app, lambda: window.serial.itemData(0) == b)
     assert window.serial.currentData() == b
@@ -95,6 +112,7 @@ def test_usb_discovery_selection_and_hotplug(app, console):
     wait_for(app, lambda: window.serial.count() == 1)
     assert window.serial.currentData() == a and window.start.isEnabled()
     assert window.serial.currentText() == "A · Model A"
+    assert window.usb_indicator.text() == "USB：Model A"
 
     publish(AdbSnapshot(error="ADB USB 扫描失败：命令超时"))
     wait_for(app, lambda: "超时" in window.usb_status.text())
