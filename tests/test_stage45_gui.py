@@ -2,7 +2,7 @@ from time import monotonic, sleep
 from datetime import datetime, timedelta, timezone
 import re
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QHeaderView, QScrollArea, QSplitter, QTableWidget
 
 from desktop.adb import AdbDevice, AdbSnapshot
@@ -52,7 +52,28 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert window.tabs.currentWidget() is page
         assert window.height() == 470
         assert page.findChildren(QSplitter) == [page.workspace_splitter]
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
         assert page.config_view.isVisible() and page.page_view.isVisible()
+        assert page.workspace_splitter.widget(0) is page.config_view
+        assert page.config_view.width() == page.workspace_splitter.widget(1).width()
+        assert page.environment_dialog.isAncestorOf(window.mode)
+        assert window.stop.isVisible() and not window.stop.isEnabled()
+        page.parameters_toggle.click()
+        app.processEvents()
+        assert not page.config_view.isVisible() and page.run_kind.isVisible()
+        assert page.attempts.isVisible() and window.stop.isVisible()
+        page.parameters_toggle.click()
+        app.processEvents()
+        assert page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert not page.environment_card.isVisible()
+        assert not page.config_view.isVisible() and not page.report_bar.isVisible()
+        assert page.attempts.isVisible() and window.stop.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.environment_card.isVisible() and page.config_view.isVisible()
+        assert page.report_bar.isVisible()
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
         assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
         assert page.attempts.isVisible()
@@ -103,6 +124,8 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.attempts.columnWidth(12) == average_width
         assert header.visualIndex(0) == 0
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
+        assert page.config_view.width() == page.workspace_splitter.widget(1).width()
         window.resize(900, 470)
         app.processEvents()
         page.config_view.ensureWidgetVisible(page.quick_stop, 0, 0)
@@ -138,11 +161,19 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         original = page.worker
         assert not page.formal.isEnabled()
         assert page.quick_stop.isEnabled()
+        assert not page.config_view.isVisible()
+        assert page.run_stop.isVisible() and page.run_stop.isEnabled()
+        assert window.stop.isVisible() and window.stop.isEnabled()
+        page.parameters_toggle.click()
+        assert not quick_button.isEnabled()
+        page.parameters_toggle.click()
+        assert not page.config_view.isVisible()
         page.begin("fixed")
         assert page.worker is original
         assert "已有操作正在运行" in page.quick_status.text()
         wait_for_worker()
         assert not page.quick_stop.isEnabled()
+        assert page.config_view.isVisible() and not page.run_stop.isVisible()
         assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
         assert page.quick_status.text() == page.status.text()
         assert page.fields["start"].text() == "-121"
@@ -427,8 +458,17 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         quick.click()
         wait_for(app, lambda: len(calls) == 2 and page.attempts.rowCount() == 1)
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
-        page.quick_stop.click()
+        assert not page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.run_stop.isVisible() and window.stop.isEnabled()
+        page.run_stop.click()
+        assert not page.run_stop.isEnabled() and not window.stop.isEnabled()
         wait_for(app, lambda: page.worker is None)
+        assert page.results_focused and not page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.config_view.isVisible()
         assert quick.isEnabled() and not page.quick_stop.isEnabled()
         assert page.established and page.confirmed.isChecked()
         # Model metadata refresh is not a new USB transport.
