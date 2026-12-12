@@ -442,7 +442,10 @@ class Stage45Page(QWidget):
         self.test_tabs.addTab("正式测试")
         self.test_tabs.setExpanding(False)
         mode_row.addWidget(self.test_tabs)
-        self.power_label = self.compact_label("功率未确认")
+        self.power_label = label("当前功率 — dBm")
+        self.power_label.setObjectName("currentTestPower")
+        self.power_label.setAccessibleName("当前测试功率")
+        self.power_label.setToolTip("功率未确认")
         mode_row.addStretch(1)
         self.advanced_toggle = self.button("高级参数", self.show_advanced)
         mode_row.addWidget(self.advanced_toggle)
@@ -579,7 +582,8 @@ class Stage45Page(QWidget):
         self.progress.setValue(0)
         stats = QHBoxLayout()
         r.addWidget(self.counts)
-        for widget in (self.elapsed, self.trial_elapsed, self.progress):
+        stats.setSpacing(12)
+        for widget in (self.elapsed, self.trial_elapsed, self.power_label, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
         self.phase_line = label("等待任务", "muted", True)
@@ -597,19 +601,21 @@ class Stage45Page(QWidget):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.attempts.ensurePolished()
         self.ensure_result_widths()
-        header.moveSection(header.visualIndex(10), 3)
+        header.moveSection(header.visualIndex(10), header.visualIndex(5) + 1)
         header.moveSection(header.visualIndex(11), header.visualIndex(6) + 1)
         bind_screenshot_column(self.attempts, 11, lambda: self.output, self.open_path,
                                self.set_action_status)
         self.result_widths_initialized = False
         # v0.3 saved header geometry can put the error column first or
         # stretch the average C/N₀ column. Start v0.4 with a clean layout.
-        key = "v040/workbench_columns"
+        # Restore per-satellite C/N₀ as the default; reset only the old live table layout.
+        key = "v040/workbench_columns_cn0"
         if not self.settings.contains(key + "/follow"):
-            self.settings.setValue(key + "/follow",
-                                   self.settings.value("v030/workbench_columns/follow", True, type=bool))
+            self.settings.setValue(key + "/follow", self.settings.value(
+                "v040/workbench_columns/follow",
+                self.settings.value("v030/workbench_columns/follow", True, type=bool), type=bool))
         self.result_controls = ResultControls(self.attempts, result_actions, self.settings,
-                                              key, 6, (7, 9, 11))
+                                              key, 6, (7, 11, 12))
         header.setStretchLastSection(False)
         header.setFirstSectionMovable(False)
         if header.visualIndex(0) != 0:
@@ -630,7 +636,7 @@ class Stage45Page(QWidget):
         self.run_kind = label("快速测试", "heading")
         self.run_kind.hide()
         strip_row.addWidget(self.run_kind)
-        strip_row.addWidget(self.power_label, 1)
+        strip_row.addStretch(1)
         self.parameters_toggle = self.button("收起参数", self.toggle_parameters)
         strip_row.addWidget(self.parameters_toggle)
         self.run_stop = self.button("停止当前操作", self.stop)
@@ -1013,7 +1019,6 @@ class Stage45Page(QWidget):
                 self.ephemeris_summary_label.setText(self.ephemeris_status.text())
                 self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
                 self.environment_check_detail.setText(detail)
-            self.power_label.setToolTip(self.power_label.text()) if hasattr(self, "power_label") else None
         self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
                                                      "场景：" + (self.fields["scenario"].text() or "未读取"),
@@ -1022,7 +1027,7 @@ class Stage45Page(QWidget):
     def invalidate_confirmation(self, *_):
         self.current_power = None
         self.confirmed.setChecked(False)
-        self.power_label.setText("功率未确认")
+        self.show_test_power(None, "功率未确认")
 
     def invalidate(self, *_):
         self.established = False
@@ -1052,7 +1057,12 @@ class Stage45Page(QWidget):
     def start_formal(self):
         self.begin(("fixed", "search")[self.mode.currentIndex()])
 
+    def show_test_power(self, value, evidence, caption="当前功率"):
+        self.power_label.setText(f"{caption} {quantity(value, 'dBm')}" if value is not None else f"{caption} — dBm")
+        self.power_label.setToolTip(evidence)
+
     def set_action_status(self, message):
+        self.status.setVisible(bool(message))
         self.status.setText(message)
         self.status.setToolTip(message)
         self.status.setProperty("role", "issue" if message.startswith(("未启动", "已暂停")) else "muted")
@@ -1168,7 +1178,7 @@ class Stage45Page(QWidget):
                 self.quick_candidate_label.setText("快速候选通过档 —")
             self.report, self.output = None, directory
             self.current_power = None
-            self.power_label.setText(f"目标 {plan.power_dbm:g} dBm · 待设置与核验")
+            self.show_test_power(plan.power_dbm, "目标功率，待设置与核验", "目标功率")
             self.attempts.setRowCount(0)
             self.progress.setRange(0, plan.quick_count if action == "quick" else SAMPLES)
             self.reset_counts()
@@ -1258,7 +1268,7 @@ class Stage45Page(QWidget):
             self.add_log("INFO", self.gss_status.text() + " · 场景：" + self.fields["scenario"].text())
         elif kind == "TIME_SYNC":
             self.current_power = None
-            self.power_label.setText("场景时间已对齐 · 功率待重新设置")
+            self.show_test_power(None, "场景时间已对齐 · 功率待重新设置")
             self.time_status.setText("场景起始时间回读：" + data["readback_beijing"] +
                                      " · " + ("MOCK" if data["source"] == "MOCK" else "STTIME 已核验（北京时间）"))
         elif kind == "GSS_ERROR":
@@ -1329,8 +1339,13 @@ class Stage45Page(QWidget):
             self.trial_started = data.get("started_monotonic", monotonic())
             self.refresh_clock()
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
-            self.set_action_status(trial)
-            self.window.show_state("RUNNING", trial)
+            # The table already shows the trial number and the timer row shows power.
+            # Retain the full context in logs without repeating it above the table.
+            self.add_log("INFO", trial)
+            if self.current_power is None:
+                self.show_test_power(data["power_dbm"], "本轮目标功率，尚未核验", "目标功率")
+            self.set_action_status("")
+            self.window.show_state("RUNNING", MODES[self.worker.action])
         elif kind == "FORMAL_LEVEL":
             text = (f"本档 {data['power_dbm']:g} dBm · {data['verdict']} · "
                     f"实际有效 {data['valid']}/{SAMPLES} · PASS {data['passed']} · FAIL {data['failed']}"
@@ -1361,9 +1376,9 @@ class Stage45Page(QWidget):
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
             if (data.get("evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK":
-                self.power_label.setText(f"本档设定 {self.current_power:g} dBm · 指令已接受，未实测")
+                self.show_test_power(self.current_power, "本档指令已接受，未实测", "当前设定")
             else:
-                self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
+                self.show_test_power(self.current_power, "本档功率已核验")
         elif kind == "ATTEMPT":
             self.trial_started = None
             elapsed = data.get("elapsed_s")
@@ -1392,6 +1407,10 @@ class Stage45Page(QWidget):
                 if index == 0:
                     item.setData(Qt.ItemDataRole.UserRole, data)
                 self.attempts.setItem(row, index, item)
+                if key == "cn0" and not self.attempts.isColumnHidden(index):
+                    width = self.attempts.fontMetrics().horizontalAdvance(value) + 24
+                    if width > self.attempts.columnWidth(index):
+                        self.attempts.setColumnWidth(index, width)
             self.attempts.setItem(row, 11, screenshot_cell(data))
             cn0 = average_cn0((data.get("raw") or {}).get("cn0_satellites"))
             self.attempts.setItem(row, 12, NumericItem(quantity(cn0, digits=1), cn0))
@@ -1433,14 +1452,14 @@ class Stage45Page(QWidget):
             reading = result["reading"]
             if reading.get("source") == "COMMAND_ACCEPTED_NO_READBACK":
                 self.current_power = reading["target_dbm"]
-                self.power_label.setText(f"最近设定 {self.current_power:g} dBm · 指令已接受，未实测")
+                self.show_test_power(self.current_power, "最近指令已接受，未实测", "当前设定")
             else:
                 self.current_power = reading["actual_dbm"]
-                self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {reading['source']}")
+                self.show_test_power(self.current_power, f"最近功率已核验 · {reading['source']}")
             self.set_action_status("功率操作完成 · 查看仪表当前 RF 状态")
         elif state == "RF_STOPPED":
             self.current_power = None
-            self.power_label.setText("RF 已停止")
+            self.show_test_power(None, "RF 已停止")
             self.time_status.setText("场景时间：RF 已停止，下次启动重新对齐")
             self.set_action_status("GSS7000 场景已停止并复位")
         else:
@@ -1498,7 +1517,10 @@ class Stage45Page(QWidget):
                   and self.total["PASS"] == self.worker.plan.quick_count):
                 self.transfer()
             if self.worker.plan:
-                self.power_label.setText(f"最近档位 {quantity(self.current_power, 'dBm')} · 任务已结束")
+                if threshold is not None:
+                    self.show_test_power(threshold, "正式测试已确认灵敏度临界点", "确认临界点")
+                else:
+                    self.show_test_power(self.current_power, "任务已结束 · 最近测试档位，不代表确认临界点", "最近档位")
 
     def stop_quick(self):
         if self.worker and self.worker.action == "quick":
