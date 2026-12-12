@@ -349,6 +349,11 @@ class Stage45Page(QWidget):
         self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
         self.phone_status = label("手机：USB 待检测", "muted", True)
         self.phone_status.setToolTip("USB 设备发现与手机采集服务 HELLO 检查是两个独立状态；APP 端口 18765 由程序自动转发。")
+        connection_row = QHBoxLayout()
+        connection_row.addWidget(label("测试模式"))
+        connection_row.addWidget(window.mode, 1)
+        connection_row.addWidget(self.button("设备管理", window.show_devices))
+        content.addLayout(connection_row)
         self.add_fields(content, {"host": CONNECTION["host"]}, compact=True)
         self.fields["scenario"] = QLineEdit(panel)
         self.fields["scenario"].setReadOnly(True)
@@ -399,6 +404,7 @@ class Stage45Page(QWidget):
         self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 400, scrollable=True)
         self.environment_toggle = self.button("环境设置", self.show_environment)
         env_card, env_body = card()
+        self.environment_card = env_card
         env_body.setContentsMargins(7, 4, 7, 4)
         env_body.setSpacing(2)
         env_row = QHBoxLayout()
@@ -436,8 +442,11 @@ class Stage45Page(QWidget):
         self.test_tabs.addTab("正式测试")
         self.test_tabs.setExpanding(False)
         mode_row.addWidget(self.test_tabs)
-        self.power_label = self.compact_label("功率未确认")
-        mode_row.addWidget(self.power_label, 1)
+        self.power_label = label("当前功率 — dBm")
+        self.power_label.setObjectName("currentTestPower")
+        self.power_label.setAccessibleName("当前测试功率")
+        self.power_label.setToolTip("功率未确认")
+        mode_row.addStretch(1)
         self.advanced_toggle = self.button("高级参数", self.show_advanced)
         mode_row.addWidget(self.advanced_toggle)
         actions_layout.addLayout(mode_row)
@@ -467,13 +476,10 @@ class Stage45Page(QWidget):
         fields_row.setSpacing(12)
         self.inline_fields(fields_row, QUICK, ("起始功率 (dBm)",))
         self.fields["target"].setToolTip("自动搜索不另设上下限，使用高级参数中的已校准功率范围。")
+        self.field_group(fields_row, "步长", self.step)
+        self.field_group(fields_row, "次数", self.count)
         fields_row.addStretch(1)
         q.addLayout(fields_row)
-        sampling = QHBoxLayout()
-        self.field_group(sampling, "步长", self.step)
-        self.field_group(sampling, "次数", self.count)
-        sampling.addStretch(1)
-        q.addLayout(sampling)
         options = QHBoxLayout()
         options.addWidget(self.quick_sweep)
         options.addWidget(self.quick_single)
@@ -491,11 +497,11 @@ class Stage45Page(QWidget):
             if title == "开始快速测试":
                 button.setProperty("role", "primary")
             index = len(self.quick_actions) - 1
-            buttons.addWidget(button, index // 3, index % 3)
+            buttons.addWidget(button, index // 4, index % 4)
         self.quick_stop = self.button("停止快速测试", self.stop_quick)
         self.quick_stop.setProperty("role", "stop")
         self.quick_stop.setEnabled(False)
-        buttons.addWidget(self.quick_stop, 2, 0, 1, 3)
+        buttons.addWidget(self.quick_stop, 1, 2, 1, 2)
         q.addLayout(buttons)
         self.quick_candidate = None
         self.quick_candidate_label = self.compact_label("快速候选通过档 —")
@@ -512,16 +518,13 @@ class Stage45Page(QWidget):
         formal_row = QHBoxLayout()
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
         formal_row.addWidget(self.mode)
+        self.inline_fields(formal_row, START, ("起始功率 (dBm)",))
         formal_row.addStretch(1)
         self.formal = self.button("开始正式测试", self.start_formal)
         self.formal.setProperty("role", "primary")
         self.stop_button = self.button("停止当前操作", self.stop)
         self.stop_button.setProperty("role", "stop")
         f.addLayout(formal_row)
-        formal_power = QHBoxLayout()
-        self.inline_fields(formal_power, START, ("起始功率 (dBm)",))
-        formal_power.addStretch(1)
-        f.addLayout(formal_power)
         f.addWidget(label(f"最多 {SAMPLES} 次 / {PASS_COUNT} PASS 或 {SAMPLES - PASS_COUNT + 1} FAIL 即结束", "muted", True))
         self.search_settings = QWidget()
         search = QHBoxLayout(self.search_settings)
@@ -553,11 +556,19 @@ class Stage45Page(QWidget):
         self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
         self.advanced_dialog = self.settings_window("高级参数", self.advanced, 740, 440, scrollable=True)
 
-        result, r = card("实时试验结果")
+        result, r = card()
         r.setContentsMargins(8, 5, 8, 5)
         r.setSpacing(3)
+        result_title = QHBoxLayout()
+        result_title.addWidget(label("实时试验结果", "heading"))
+        result_title.addStretch(1)
+        self.result_focus = self.button("最大化结果", self.toggle_result_focus)
+        self.result_focus.setCheckable(True)
+        result_title.addWidget(self.result_focus)
+        r.addLayout(result_title)
         self.status = self.compact_label("待开始")
         self.quick_status = self.formal_status = self.status
+        r.addWidget(self.status)
         self.counts = label("", "muted", True)
         self.elapsed = label("总用时 0 s", "muted")
         self.trial_elapsed = label("本次用时 —", "heading")
@@ -571,7 +582,8 @@ class Stage45Page(QWidget):
         self.progress.setValue(0)
         stats = QHBoxLayout()
         r.addWidget(self.counts)
-        for widget in (self.elapsed, self.trial_elapsed, self.progress):
+        stats.setSpacing(12)
+        for widget in (self.elapsed, self.trial_elapsed, self.power_label, self.progress):
             stats.addWidget(widget)
         r.addLayout(stats)
         self.phase_line = label("等待任务", "muted", True)
@@ -583,47 +595,79 @@ class Stage45Page(QWidget):
         header = self.attempts.horizontalHeader()
         self.attempts.setMinimumHeight(65)
         self.attempts.verticalHeader().setDefaultSectionSize(24)
-        header.setMinimumSectionSize(32)
+        header.setMinimumSectionSize(56)
+        # Keep compact metric columns independent of the viewport's spare width.
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.attempts.ensurePolished()
-        metrics = self.attempts.fontMetrics()
-        reason_width = max(180, metrics.horizontalAdvance("观察窗口内未定位 · 卫星不足") + 24)
-        time_width = max(165, metrics.horizontalAdvance("2026-12-08 09:30:15") + 24)
-        cn0_width = max(280, metrics.horizontalAdvance("23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2") + 24)
-        for index, width in ((0, 42), (1, 78), (2, 58), (3, 58), (4, 42), (5, 42),
-                             (6, 65), (7, reason_width), (8, time_width), (9, cn0_width),
-                             (10, max(85, metrics.horizontalAdvance("本次用时 s") + 20))):
-            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Interactive)
-            self.attempts.setColumnWidth(index, width)
-        header.moveSection(header.visualIndex(10), 3)
-        header.setSectionResizeMode(11, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(11, 88)
+        self.ensure_result_widths()
+        header.moveSection(header.visualIndex(10), header.visualIndex(5) + 1)
         header.moveSection(header.visualIndex(11), header.visualIndex(6) + 1)
-        header.setStretchLastSection(True)
-        header.setSectionResizeMode(12, QHeaderView.ResizeMode.Interactive)
-        self.attempts.setColumnWidth(12, 92)
         bind_screenshot_column(self.attempts, 11, lambda: self.output, self.open_path,
                                self.set_action_status)
         self.result_widths_initialized = False
+        # v0.3 saved header geometry can put the error column first or
+        # stretch the average C/N₀ column. Start v0.4 with a clean layout.
+        # Restore per-satellite C/N₀ as the default; reset only the old live table layout.
+        key = "v040/workbench_columns_cn0"
+        if not self.settings.contains(key + "/follow"):
+            self.settings.setValue(key + "/follow", self.settings.value(
+                "v040/workbench_columns/follow",
+                self.settings.value("v030/workbench_columns/follow", True, type=bool), type=bool))
+        # Existing v0.4 layouts saved the screenshot column as hidden.
+        # Restore that column once without resetting other column preferences.
+        if not self.settings.value(key + "/screenshot_visible_migrated", False, type=bool):
+            if saved := self.settings.value(key):
+                if header.restoreState(saved):
+                    self.attempts.setColumnHidden(11, False)
+                    self.settings.setValue(key, header.saveState())
+            self.settings.setValue(key + "/screenshot_visible_migrated", True)
         self.result_controls = ResultControls(self.attempts, result_actions, self.settings,
-                                              "v030/workbench_columns", 6, (7, 9, 11))
+                                              key, 6, (7, 12))
+        header.setStretchLastSection(False)
+        header.setFirstSectionMovable(False)
+        if header.visualIndex(0) != 0:
+            header.moveSection(header.visualIndex(0), 0)
         details = self.button("试验详情", self.show_attempt_detail)
         result_actions.addWidget(details)
         result_actions.addStretch(1)
         r.addWidget(self.attempts, 1)
+        # One full-width parameter area above a full-width result table.
+        # Do not restore the v0.3 horizontal splitter orientation.
+        self.parameters_expanded = True
+        self.results_focused = False
+        self.pre_run_expanded = True
+        self.saved_config_height = self.settings.value("v040/config_height", 205, type=int)
+        control_strip, strip_body = card()
+        strip_body.setContentsMargins(7, 2, 7, 2)
+        strip_row = QHBoxLayout()
+        self.run_kind = label("快速测试", "heading")
+        self.run_kind.hide()
+        strip_row.addWidget(self.run_kind)
+        strip_row.addStretch(1)
+        self.parameters_toggle = self.button("收起参数", self.toggle_parameters)
+        strip_row.addWidget(self.parameters_toggle)
+        self.run_stop = self.button("停止当前操作", self.stop)
+        self.run_stop.setProperty("role", "stop")
+        self.run_stop.hide()
+        strip_row.addWidget(self.run_stop)
+        strip_body.addLayout(strip_row)
+        body.addWidget(control_strip)
+        self.test_tabs.currentChanged.connect(self.update_run_kind)
         self.workspace_splitter = QSplitter(Qt.Orientation.Vertical)
         self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setHandleWidth(6)
         self.config_view = scroll(actions)
         self.config_view.setMinimumHeight(100)
         self.workspace_splitter.addWidget(self.config_view)
         self.workspace_splitter.addWidget(result)
+        self.workspace_splitter.setStretchFactor(0, 0)
         self.workspace_splitter.setStretchFactor(1, 1)
-        if saved := self.settings.value("v030/workbench_split"):
-            self.workspace_splitter.restoreState(saved)
-        self.workspace_splitter.splitterMoved.connect(lambda *_: self.settings.setValue(
-            "v030/workbench_split", self.workspace_splitter.saveState()))
+        self.workspace_splitter.splitterMoved.connect(self.remember_config_height)
         body.addWidget(self.workspace_splitter, 1)
 
         reports, rep = card()
+        self.report_bar = reports
         rep.setContentsMargins(6, 3, 6, 3)
         rep.setSpacing(3)
         files = QHBoxLayout()
@@ -632,7 +676,7 @@ class Stage45Page(QWidget):
         files.addWidget(self.open_report)
         files.addWidget(self.open_folder)
         files.addWidget(self.button("C/N₀ 趋势 / 历史结果", self.open_cn0_history))
-        files.insertWidget(0, self.status, 1)
+        files.insertStretch(0, 1)
         rep.addLayout(files)
         logs = QWidget()
         log_layout = QVBoxLayout(logs)
@@ -698,30 +742,79 @@ class Stage45Page(QWidget):
         if not self.result_widths_initialized:
             self.result_widths_initialized = True
             QTimer.singleShot(0, self.ensure_result_widths)
+            QTimer.singleShot(0, self.restore_config_height)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if not hasattr(self, "workspace_splitter"):
-            return
-        orientation = Qt.Orientation.Horizontal if self.width() >= 820 else Qt.Orientation.Vertical
-        self.body_widget.setMinimumHeight(290 if orientation == Qt.Orientation.Horizontal else 410)
-        if self.workspace_splitter.orientation() != orientation:
-            self.workspace_splitter.setOrientation(orientation)
-            left = min(390, self.width() * 42 // 100)
-            self.workspace_splitter.setSizes([left, self.width() - left] if orientation == Qt.Orientation.Horizontal else [140, 210])
+    def remember_config_height(self, *_):
+        if self.parameters_expanded and not self.results_focused:
+            sizes = self.workspace_splitter.sizes()
+            if sizes and sizes[0] > 0:
+                self.saved_config_height = sizes[0]
+                self.settings.setValue("v040/config_height", sizes[0])
+
+    def restore_config_height(self):
+        if self.parameters_expanded and not self.results_focused:
+            available = self.workspace_splitter.height()
+            height = min(max(100, self.saved_config_height), max(100, available - 175))
+            self.workspace_splitter.setSizes([height, max(175, available - height)])
+
+    def update_run_kind(self, *_):
+        running = self.worker is not None and self.worker.plan is not None
+        title = MODES.get(self.worker.action) if running else self.test_tabs.tabText(self.test_tabs.currentIndex())
+        self.run_kind.setText(title or "测试")
+        self.run_kind.setVisible(not self.parameters_expanded or self.results_focused)
+
+    def apply_workspace_layout(self):
+        expanded = self.parameters_expanded and not self.results_focused
+        self.config_view.setVisible(expanded)
+        self.parameters_toggle.setText("收起参数" if expanded else "展开参数")
+        self.parameters_toggle.setEnabled(not self.results_focused)
+        self.environment_card.setVisible(not self.results_focused)
+        self.report_bar.setVisible(not self.results_focused)
+        self.result_focus.setText("还原工作台" if self.results_focused else "最大化结果")
+        self.result_focus.setChecked(self.results_focused)
+        self.update_run_kind()
+        if expanded:
+            QTimer.singleShot(0, self.restore_config_height)
+
+    def set_parameters_expanded(self, expanded):
+        if not expanded:
+            self.remember_config_height()
+        self.parameters_expanded = expanded
+        self.apply_workspace_layout()
+
+    def toggle_parameters(self):
+        self.set_parameters_expanded(not self.parameters_expanded)
+
+    def toggle_result_focus(self):
+        if not self.results_focused:
+            self.remember_config_height()
+        self.results_focused = not self.results_focused
+        self.apply_workspace_layout()
 
     def ensure_result_widths(self):
-        # Qt may resolve the final Windows/DPI font only when the widget is shown.
+        # The final Windows/DPI font may only be resolved after showing the widget.
+        # Account for header padding and the sort indicator as well as cell text.
+        header = self.attempts.horizontalHeader()
+        header.setMinimumHeight(header.fontMetrics().height() + 16)
         metrics = self.attempts.fontMetrics()
-        samples = {7: (180, "观察窗口内未定位 · 卫星不足"),
+        samples = {0: (64, "9999"), 1: (88, "-160.0"),
+                   2: (72, "20.300"), 3: (76, "101.30"),
+                   4: (56, "8"), 5: (56, "8"), 6: (72, "INVALID"),
+                   7: (180, "观察窗口内未定位 · 卫星不足"),
                    8: (165, "2026-12-08 09:30:15"),
                    9: (280, "23.5 / 22.8 / 21.6 / 20.9 / 20.1 / 19.5 / 18.7 / 17.2"),
-                   10: (85, "本次用时 s")}
+                   10: (100, "本次用时 s"), 11: (92, "查看截图"),
+                   12: (100, "22.5")}
         for column, (minimum, text) in samples.items():
             if self.attempts.isColumnHidden(column):
                 continue
-            self.attempts.setColumnWidth(column, max(self.attempts.columnWidth(column),
-                                                     minimum, metrics.horizontalAdvance(text) + 24))
+            title = self.attempts.horizontalHeaderItem(column).text()
+            required = max(minimum, metrics.horizontalAdvance(text) + 24,
+                           header.fontMetrics().horizontalAdvance(title) + 32,
+                           header.sectionSizeHint(column) + 8)
+            self.attempts.setColumnWidth(column, required if not getattr(
+                self, "result_widths_initialized", False) else max(
+                    self.attempts.columnWidth(column), required))
 
     def refresh_clock(self):
         now = monotonic()
@@ -911,6 +1004,10 @@ class Stage45Page(QWidget):
             for name, value in values.items():
                 self.environment_tiles[name].setText(value)
                 self.environment_tiles[name].setToolTip(value)
+        if hasattr(self.window, "instrument_indicator"):
+            gss_verified = bool(self.gss_snapshot and self.fields["scenario"].text())
+            self.window.instrument_indicator.setText("仪表：已读取" if gss_verified else "仪表：待核验")
+            self.window.instrument_indicator.setToolTip(self.gss_status.text())
         summary = detail.split(" · ", 1)[0]
         summary = summary.replace("环境检查：", "").replace("环境检查 ", "")
         if summary.startswith("待检查"):
@@ -930,7 +1027,6 @@ class Stage45Page(QWidget):
                 self.ephemeris_summary_label.setText(self.ephemeris_status.text())
                 self.ephemeris_summary_label.setToolTip(self.ephemeris_status.toolTip())
                 self.environment_check_detail.setText(detail)
-            self.power_label.setToolTip(self.power_label.text()) if hasattr(self, "power_label") else None
         self.environment_status.setToolTip(detail)
         self.environment_toggle.setToolTip("\n".join([*(w.text() for w in (self.environment_status, self.gss_status, self.phone_status, self.phone_power, self.check_time, self.time_status)),
                                                      "场景：" + (self.fields["scenario"].text() or "未读取"),
@@ -939,7 +1035,7 @@ class Stage45Page(QWidget):
     def invalidate_confirmation(self, *_):
         self.current_power = None
         self.confirmed.setChecked(False)
-        self.power_label.setText("功率未确认")
+        self.show_test_power(None, "功率未确认")
 
     def invalidate(self, *_):
         self.established = False
@@ -969,7 +1065,12 @@ class Stage45Page(QWidget):
     def start_formal(self):
         self.begin(("fixed", "search")[self.mode.currentIndex()])
 
+    def show_test_power(self, value, evidence, caption="当前功率"):
+        self.power_label.setText(f"{caption} {quantity(value, 'dBm')}" if value is not None else f"{caption} — dBm")
+        self.power_label.setToolTip(evidence)
+
     def set_action_status(self, message):
+        self.status.setVisible(bool(message))
         self.status.setText(message)
         self.status.setToolTip(message)
         self.status.setProperty("role", "issue" if message.startswith(("未启动", "已暂停")) else "muted")
@@ -1085,7 +1186,7 @@ class Stage45Page(QWidget):
                 self.quick_candidate_label.setText("快速候选通过档 —")
             self.report, self.output = None, directory
             self.current_power = None
-            self.power_label.setText(f"目标 {plan.power_dbm:g} dBm · 待设置与核验")
+            self.show_test_power(plan.power_dbm, "目标功率，待设置与核验", "目标功率")
             self.attempts.setRowCount(0)
             self.progress.setRange(0, plan.quick_count if action == "quick" else SAMPLES)
             self.reset_counts()
@@ -1100,6 +1201,8 @@ class Stage45Page(QWidget):
         self.advanced_dialog.hide()
         if plan:
             self.test_tabs.setCurrentIndex(0 if action == "quick" else 1)
+            self.pre_run_expanded = self.parameters_expanded
+            self.set_parameters_expanded(False)
             w.show_state("PRECHECK", MODES[action])
         if plan:
             self.started = monotonic()
@@ -1173,7 +1276,7 @@ class Stage45Page(QWidget):
             self.add_log("INFO", self.gss_status.text() + " · 场景：" + self.fields["scenario"].text())
         elif kind == "TIME_SYNC":
             self.current_power = None
-            self.power_label.setText("场景时间已对齐 · 功率待重新设置")
+            self.show_test_power(None, "场景时间已对齐 · 功率待重新设置")
             self.time_status.setText("场景起始时间回读：" + data["readback_beijing"] +
                                      " · " + ("MOCK" if data["source"] == "MOCK" else "STTIME 已核验（北京时间）"))
         elif kind == "GSS_ERROR":
@@ -1244,8 +1347,13 @@ class Stage45Page(QWidget):
             self.trial_started = data.get("started_monotonic", monotonic())
             self.refresh_clock()
             trial = f"{MODES[self.worker.action]} · {data['power_dbm']:g} dBm · 第 {data['number']} 轮"
-            self.set_action_status(trial)
-            self.window.show_state("RUNNING", trial)
+            # The table already shows the trial number and the timer row shows power.
+            # Retain the full context in logs without repeating it above the table.
+            self.add_log("INFO", trial)
+            if self.current_power is None:
+                self.show_test_power(data["power_dbm"], "本轮目标功率，尚未核验", "目标功率")
+            self.set_action_status("")
+            self.window.show_state("RUNNING", MODES[self.worker.action])
         elif kind == "FORMAL_LEVEL":
             text = (f"本档 {data['power_dbm']:g} dBm · {data['verdict']} · "
                     f"实际有效 {data['valid']}/{SAMPLES} · PASS {data['passed']} · FAIL {data['failed']}"
@@ -1276,9 +1384,9 @@ class Stage45Page(QWidget):
         elif kind == "POWER":
             self.current_power = data["power_dbm"]
             if (data.get("evidence") or {}).get("source") == "COMMAND_ACCEPTED_NO_READBACK":
-                self.power_label.setText(f"本档设定 {self.current_power:g} dBm · 指令已接受，未实测")
+                self.show_test_power(self.current_power, "本档指令已接受，未实测", "当前设定")
             else:
-                self.power_label.setText(f"本档已核验 {self.current_power:g} dBm")
+                self.show_test_power(self.current_power, "本档功率已核验")
         elif kind == "ATTEMPT":
             self.trial_started = None
             elapsed = data.get("elapsed_s")
@@ -1307,6 +1415,10 @@ class Stage45Page(QWidget):
                 if index == 0:
                     item.setData(Qt.ItemDataRole.UserRole, data)
                 self.attempts.setItem(row, index, item)
+                if key == "cn0" and not self.attempts.isColumnHidden(index):
+                    width = self.attempts.fontMetrics().horizontalAdvance(value) + 24
+                    if width > self.attempts.columnWidth(index):
+                        self.attempts.setColumnWidth(index, width)
             self.attempts.setItem(row, 11, screenshot_cell(data))
             cn0 = average_cn0((data.get("raw") or {}).get("cn0_satellites"))
             self.attempts.setItem(row, 12, NumericItem(quantity(cn0, digits=1), cn0))
@@ -1348,14 +1460,14 @@ class Stage45Page(QWidget):
             reading = result["reading"]
             if reading.get("source") == "COMMAND_ACCEPTED_NO_READBACK":
                 self.current_power = reading["target_dbm"]
-                self.power_label.setText(f"最近设定 {self.current_power:g} dBm · 指令已接受，未实测")
+                self.show_test_power(self.current_power, "最近指令已接受，未实测", "当前设定")
             else:
                 self.current_power = reading["actual_dbm"]
-                self.power_label.setText(f"最近核验 {self.current_power:g} dBm · {reading['source']}")
+                self.show_test_power(self.current_power, f"最近功率已核验 · {reading['source']}")
             self.set_action_status("功率操作完成 · 查看仪表当前 RF 状态")
         elif state == "RF_STOPPED":
             self.current_power = None
-            self.power_label.setText("RF 已停止")
+            self.show_test_power(None, "RF 已停止")
             self.time_status.setText("场景时间：RF 已停止，下次启动重新对齐")
             self.set_action_status("GSS7000 场景已停止并复位")
         else:
@@ -1413,7 +1525,10 @@ class Stage45Page(QWidget):
                   and self.total["PASS"] == self.worker.plan.quick_count):
                 self.transfer()
             if self.worker.plan:
-                self.power_label.setText(f"最近档位 {quantity(self.current_power, 'dBm')} · 任务已结束")
+                if threshold is not None:
+                    self.show_test_power(threshold, "正式测试已确认灵敏度临界点", "确认临界点")
+                else:
+                    self.show_test_power(self.current_power, "任务已结束 · 最近测试档位，不代表确认临界点", "最近档位")
 
     def stop_quick(self):
         if self.worker and self.worker.action == "quick":
@@ -1424,6 +1539,8 @@ class Stage45Page(QWidget):
             self.worker.cancel.set()
             self.quick_stop.setEnabled(False)
             self.stop_button.setEnabled(False)
+            self.run_stop.setEnabled(False)
+            self.window.stop.setEnabled(False)
             self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
@@ -1432,6 +1549,7 @@ class Stage45Page(QWidget):
         worker, self.worker = self.worker, None
         worker.deleteLater()
         if worker.plan:
+            self.set_parameters_expanded(self.pre_run_expanded)
             self.refresh_clock()
             if self.trial_started is not None:
                 self.trial_elapsed.setText("本次用时 —（未完成）")
@@ -1473,6 +1591,8 @@ class Stage45Page(QWidget):
                        self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal,
                        self.environment_toggle, self.advanced_toggle, self.test_tabs, *self.quick_actions):
             widget.setEnabled(ready)
+        self.run_stop.setVisible(self.worker is not None)
+        self.run_stop.setEnabled(bool(self.worker and not self.worker.cancel.is_set()))
         self.stop_button.setEnabled(bool(self.worker and not self.worker.cancel.is_set()))
         self.quick_stop.setEnabled(bool(self.worker and self.worker.action == "quick" and not self.worker.cancel.is_set()))
         self.open_report.setEnabled(self.report is not None)

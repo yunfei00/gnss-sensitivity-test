@@ -2,8 +2,8 @@ from time import monotonic, sleep
 from datetime import datetime, timedelta, timezone
 import re
 
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QScrollArea, QSplitter
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QHeaderView, QScrollArea, QSplitter, QTableWidget
 
 from desktop.adb import AdbDevice, AdbSnapshot
 from desktop.app import MainWindow
@@ -23,6 +23,18 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
     settings.setValue("folder", str(tmp_path / "output"))
     settings.setValue("report_roots", [])
     settings.setValue("search_precision", "0.5")
+    # Reproduce the v0.3 persisted layout: error first, narrow sequence,
+    # and the average column consuming the remaining width.
+    legacy = QTableWidget(0, 13)
+    legacy_header = legacy.horizontalHeader()
+    legacy_header.moveSection(3, 0)
+    legacy.setColumnWidth(0, 42)
+    legacy_header.setStretchLastSection(True)
+    settings.setValue("v030/workbench_columns", legacy_header.saveState())
+    legacy.setColumnHidden(9, True)
+    legacy_header.moveSection(legacy_header.visualIndex(10), 3)
+    settings.setValue("v040/workbench_columns", legacy_header.saveState())
+    settings.remove("v040/workbench_columns_cn0")
     settings.sync()
     window = MainWindow(tmp_path / "runs")
     window.mode.setCurrentIndex(1)
@@ -43,7 +55,28 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert window.tabs.currentWidget() is page
         assert window.height() == 470
         assert page.findChildren(QSplitter) == [page.workspace_splitter]
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
         assert page.config_view.isVisible() and page.page_view.isVisible()
+        assert page.workspace_splitter.widget(0) is page.config_view
+        assert page.config_view.width() == page.workspace_splitter.widget(1).width()
+        assert page.environment_dialog.isAncestorOf(window.mode)
+        assert window.stop.isVisible() and not window.stop.isEnabled()
+        page.parameters_toggle.click()
+        app.processEvents()
+        assert not page.config_view.isVisible() and page.run_kind.isVisible()
+        assert page.attempts.isVisible() and window.stop.isVisible()
+        page.parameters_toggle.click()
+        app.processEvents()
+        assert page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert not page.environment_card.isVisible()
+        assert not page.config_view.isVisible() and not page.report_bar.isVisible()
+        assert page.attempts.isVisible() and window.stop.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.environment_card.isVisible() and page.config_view.isVisible()
+        assert page.report_bar.isVisible()
         assert all("CMW" not in window.tabs.tabText(i) for i in range(window.tabs.count()))
         assert not page.environment_dialog.isVisible() and not page.advanced_dialog.isVisible()
         assert page.attempts.isVisible()
@@ -68,15 +101,41 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         app.processEvents()
         assert page.quick_stop.isVisible()
         assert page.attempts.height() >= 65
-        assert page.attempts.isColumnHidden(7) and page.attempts.isColumnHidden(9)
-        for column in (7, 9):
-            page.attempts.setColumnHidden(column, False)
+        assert page.attempts.isColumnHidden(7)
+        assert not page.attempts.isColumnHidden(9)
+        assert not page.attempts.isColumnHidden(11)
+        assert page.attempts.isColumnHidden(12)
+        page.attempts.setColumnHidden(7, False)
         assert page.attempts.columnWidth(7) >= 180
         assert page.attempts.columnWidth(8) >= max(165, page.attempts.fontMetrics().horizontalAdvance("2026-12-08 09:30:15") + 24)
         assert page.attempts.columnWidth(9) >= 280
-        for column in (7, 9):
-            page.attempts.setColumnHidden(column, True)
-        assert page.attempts.horizontalHeader().visualIndex(10) == 3
+        page.attempts.setColumnHidden(7, True)
+        header = page.attempts.horizontalHeader()
+        assert header.visualIndex(0) == 0
+        assert header.logicalIndex(0) == 0
+        assert page.attempts.horizontalHeaderItem(0).text() == "序号"
+        assert not page.attempts.isColumnHidden(0)
+        assert not header.isFirstSectionMovable()
+        assert header.visualIndex(10) == header.visualIndex(5) + 1
+        assert page.elapsed.x() < page.trial_elapsed.x() < page.power_label.x()
+        assert page.power_label.objectName() == "currentTestPower"
+        assert page.power_label.fontMetrics().height() > page.trial_elapsed.fontMetrics().height()
+        for column in (0, 1, 2, 3, 4, 5, 6, 9, 10):
+            title = page.attempts.horizontalHeaderItem(column).text()
+            assert page.attempts.columnWidth(column) >= header.fontMetrics().horizontalAdvance(title) + 32
+        assert page.attempts.columnWidth(0) >= 64
+        assert not header.stretchLastSection()
+        assert header.sectionResizeMode(12) == QHeaderView.ResizeMode.Interactive
+        cn0_width = page.attempts.columnWidth(9)
+        window.resize(1500, 700)
+        app.processEvents()
+        assert page.attempts.columnWidth(9) == cn0_width
+        assert page.attempts.isColumnHidden(12)
+        assert header.visualIndex(0) == 0
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
+        assert page.config_view.width() == page.workspace_splitter.widget(1).width()
+        window.resize(900, 470)
+        app.processEvents()
         page.config_view.ensureWidgetVisible(page.quick_stop, 0, 0)
         assert page.config_view.viewport().rect().contains(page.quick_stop.mapTo(page.config_view.viewport(), page.quick_stop.rect().bottomRight()))
         page.fields["folder"].setText(str(tmp_path / "output"))
@@ -110,11 +169,19 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         original = page.worker
         assert not page.formal.isEnabled()
         assert page.quick_stop.isEnabled()
+        assert not page.config_view.isVisible()
+        assert page.run_stop.isVisible() and page.run_stop.isEnabled()
+        assert window.stop.isVisible() and window.stop.isEnabled()
+        page.parameters_toggle.click()
+        assert not quick_button.isEnabled()
+        page.parameters_toggle.click()
+        assert not page.config_view.isVisible()
         page.begin("fixed")
         assert page.worker is original
         assert "已有操作正在运行" in page.quick_status.text()
         wait_for_worker()
         assert not page.quick_stop.isEnabled()
+        assert page.config_view.isVisible() and not page.run_stop.isVisible()
         assert page.attempts.rowCount() == 3 and "PASS 3" in page.counts.text()
         assert page.quick_status.text() == page.status.text()
         assert page.fields["start"].text() == "-121"
@@ -130,6 +197,7 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         page.start_formal()
         wait_for_worker()
         assert page.attempts.rowCount() == 19 and page.progress.value() == 19
+        assert page.attempts.item(0, 0).text() == "1"
         assert page.attempts.item(0, 3).text() == "9.00"
         assert page.attempts.horizontalHeaderItem(10).text() == "本次用时 s"
         assert float(page.attempts.item(0, 10).text()) >= 0
@@ -137,9 +205,12 @@ def test_workbench_runs_quick_then_fixed_and_persists_parameters(tmp_path, monke
         assert page.elapsed.text().startswith("总用时 ")
         assert page.attempts.horizontalHeaderItem(8).text() == "北京时间"
         assert page.attempts.horizontalHeaderItem(9).text() == "C/N₀ (dB-Hz) ↓"
+        assert not page.attempts.isColumnHidden(9)
+        assert "-121" in page.power_label.text() and "dBm" in page.power_label.text()
         cn0 = page.attempts.item(0, 9)
         values = [float(v) for v in cn0.text().split(" / ")]
         assert len(values) == 8 and values == sorted(values, reverse=True)
+        assert page.attempts.columnWidth(9) >= page.attempts.fontMetrics().horizontalAdvance(cn0.text()) + 24
         assert "G01" in cn0.toolTip() and "MOCK" in cn0.toolTip()
         timestamp = page.attempts.item(0, 8)
         assert timestamp.toolTip().endswith("+00:00")
@@ -386,6 +457,9 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         assert "quick_min" not in page.fields
         quick.click()
         wait_for(app, lambda: page.attempts.rowCount() == 1)
+        assert "dBm" in page.power_label.text()
+        assert "第 1 轮" not in page.status.text()
+        assert "第 1 轮" not in window.state.text()
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
         assert page.worker.plan.quick_minimum_dbm == -140
         assert page.worker.plan.quick_maximum_dbm == -110
@@ -398,8 +472,17 @@ def test_real_quick_failure_stop_and_restart_without_configuration_popup(tmp_pat
         quick.click()
         wait_for(app, lambda: len(calls) == 2 and page.attempts.rowCount() == 1)
         assert page.quick_stop.isEnabled() and not quick.isEnabled()
-        page.quick_stop.click()
+        assert not page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.run_stop.isVisible() and window.stop.isEnabled()
+        page.run_stop.click()
+        assert not page.run_stop.isEnabled() and not window.stop.isEnabled()
         wait_for(app, lambda: page.worker is None)
+        assert page.results_focused and not page.config_view.isVisible()
+        page.result_focus.click()
+        app.processEvents()
+        assert page.config_view.isVisible()
         assert quick.isEnabled() and not page.quick_stop.isEnabled()
         assert page.established and page.confirmed.isChecked()
         # Model metadata refresh is not a new USB transport.
@@ -534,3 +617,55 @@ def test_quick_single_overrides_search_and_accepts_custom_count_step():
             build_plan("quick", dict(values, step=invalid))
     # Unused quick inputs cannot prevent a formal test.
     assert build_plan("fixed", dict(values, count="bad", step="bad")).mode == "fixed"
+
+
+def test_saved_workbench_screenshot_visibility_migrates_and_opens(tmp_path, monkeypatch, app):
+    from types import SimpleNamespace
+    monkeypatch.setattr("desktop.app.monitor_devices", lambda publish, stop, *_: stop.wait())
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "GNSS-Sensitivity", "Workflow-v0.2")
+    key = "v040/workbench_columns_cn0"
+    settings.remove(key)
+    legacy = QTableWidget(0, 13)
+    header = legacy.horizontalHeader()
+    header.moveSection(10, 6)
+    header.moveSection(11, 8)
+    for column in (7, 11, 12):
+        legacy.setColumnHidden(column, True)
+    legacy.setColumnWidth(1, 145)
+    settings.setValue(key, header.saveState())
+    settings.setValue(key + "/follow", False)
+    settings.sync()
+    window = MainWindow(tmp_path / "runs")
+    page = window.stage45_page
+    try:
+        assert not page.attempts.isColumnHidden(11)
+        assert not page.attempts.isColumnHidden(9)
+        assert page.attempts.isColumnHidden(12)
+        assert page.attempts.columnWidth(1) >= 145
+        assert not page.result_controls.follow.isChecked()
+        assert page.settings.value(key + "/screenshot_visible_migrated", False, type=bool)
+        page.output = tmp_path / "task"
+        relative = "screenshots/20261212_B001_T001_-148dBm_FAIL.png"
+        image = page.output / relative
+        image.parent.mkdir(parents=True)
+        # Local attachment fixture, not a real phone screenshot.
+        image.write_bytes(b"test fixture")
+        opened = []
+        monkeypatch.setattr(page, "open_path", opened.append)
+        page.worker = SimpleNamespace(action="fixed", plan=None)
+        page.on_update("ATTEMPT", {"number": 1, "power_dbm": -148, "status": "FAIL",
+                                  "reason": "TTFF", "failure_screenshot": {
+                                      "status": "SAVED", "path": relative}})
+        page.on_update("ATTEMPT", {"number": 2, "power_dbm": -148, "status": "INVALID",
+                                  "failure_screenshot": {"status": "ERROR", "reason": "ADB timeout"}})
+        assert page.attempts.item(0, 11).text() == "查看截图"
+        assert page.attempts.item(1, 11).text() == "截图失败"
+        assert page.attempts.item(1, 11).toolTip() == "ADB timeout"
+        page.attempts.cellClicked.emit(0, 11)
+        assert opened == [image.resolve()]
+    finally:
+        page.worker = None
+        window.close()
+        wait_for(app, lambda: not window.adb_monitor.isRunning())

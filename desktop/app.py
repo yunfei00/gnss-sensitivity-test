@@ -96,55 +96,44 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        header = QFrame()
-        header.setObjectName("topbar")
-        bar = QHBoxLayout(header)
-        bar.setContentsMargins(10, 5, 10, 5)
-        title = label(f"GNSS 灵敏度测试 · v{__version__}", "heading")
-        bar.addWidget(title)
-        bar.addStretch(1)
+        # Keep the native Windows title bar; move controls into their own contexts.
         self.banner = label("")
         self.banner.setObjectName("modeBadge")
-        bar.addWidget(self.banner)
         self.theme_button = QToolButton()
-        self.theme_button.setText("◉  外观")
+        self.theme_button.setText("外观")
+        self.theme_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DesktopIcon))
+        self.theme_button.setToolTip("切换外观主题")
         self.theme_button.setAccessibleName("选择外观主题")
         self.theme_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         theme_menu = QMenu(self.theme_button)
         for key, theme in THEMES.items():
             theme_menu.addAction(theme.name, lambda checked=False, name=key: self.change_theme(name))
         self.theme_button.setMenu(theme_menu)
-        bar.addWidget(self.theme_button)
-        layout.addWidget(header)
 
         body = QVBoxLayout()
         body.setContentsMargins(6, 4, 6, 5)
         body.setSpacing(4)
         layout.addLayout(body, 1)
-        toolbar = QHBoxLayout()
         self.mode = QComboBox()
         self.mode.addItem("现场 · USB ADB")
         self.mode.addItem("MOCK · 合成环境")
         self.mode.setAccessibleName("测试模式")
-        toolbar.addWidget(self.mode)
         self.serial = QComboBox()
         self.serial.setPlaceholderText("正在扫描 USB 设备…")
         self.serial.setAccessibleName("ADB USB 设备")
         self.serial.setMinimumWidth(110)
-        toolbar.addWidget(self.serial, 1)
         self.search_usb = self.button("搜索 USB 设备", self.refresh_usb)
         self.manual_usb = self.button("输入序列号", self.choose_usb)
-        toolbar.addWidget(self.search_usb)
-        toolbar.addWidget(self.manual_usb)
         self.requested_serial = None
         self.start = self.button("开始测试", self.start_run, "primary")
         self.stop = self.button("安全停止", self.stop_run, "stop")
-        toolbar.addWidget(self.start)
-        bar.addWidget(self.stop)
-        body.addLayout(toolbar)
-        self.usb_status = label("正在扫描 USB 设备…", "muted")
-        self.usb_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        body.addWidget(self.usb_status)
+        self.start.setParent(container)
+        self.start.hide()
+        self.usb_status = label("正在扫描 USB 设备…", "muted", True)
+        self.usb_indicator = self.button("USB：待检测", self.show_devices)
+        self.usb_indicator.setMaximumWidth(210)
+        self.instrument_indicator = label("仪表：待核验", "muted")
+        self.instrument_indicator.setToolTip("环境检查状态，不代表持续连接探测")
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
         workspace = QHBoxLayout()
@@ -173,10 +162,22 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.gss_page, "GSS7000 调试")
         self.device_page = QWidget()
         device_layout = QVBoxLayout(self.device_page)
-        device_layout.addWidget(label("设备状态", "heading"))
+        device_layout.addWidget(label("设备管理 · USB ADB", "heading"))
+        device_card, device_body = card("选择测试手机")
+        device_body.addWidget(label("单台已授权设备自动选中；多台设备请手动选择。测试运行时锁定设备。", "muted", True))
+        device_row = QHBoxLayout()
+        device_row.addWidget(self.serial, 1)
+        device_row.addWidget(self.search_usb)
+        device_body.addLayout(device_row)
+        device_body.addWidget(self.usb_status)
         self.device_summary = label("等待 USB 扫描", "muted", True)
-        device_layout.addWidget(self.device_summary)
-        device_layout.addWidget(self.button("重新扫描 USB", self.refresh_usb))
+        self.device_summary.hide()  # Keep the existing diagnostic API without repeating the status.
+        device_body.addWidget(self.device_summary)
+        device_layout.addWidget(device_card)
+        advanced_card, advanced_body = card("高级操作")
+        advanced_body.addWidget(label("仅在自动发现不能确定目标时指定 ADB 序列号。", "muted", True))
+        advanced_body.addWidget(self.manual_usb, alignment=Qt.AlignmentFlag.AlignLeft)
+        device_layout.addWidget(advanced_card)
         device_layout.addStretch(1)
         self.tabs.addTab(self.device_page, "设备状态")
         self.nav_buttons = []
@@ -197,6 +198,7 @@ class MainWindow(QMainWindow):
             self.nav_layout.addWidget(button)
             self.nav_buttons.append((page, button))
         self.nav_layout.addStretch(1)
+        self.nav_layout.addWidget(self.theme_button)
         self.tabs.setCurrentWidget(self.stage45_page)
         self.start.hide()
         shelf = QFrame()
@@ -206,9 +208,13 @@ class MainWindow(QMainWindow):
         self.state = label("待开始", "muted")
         self.state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         shelf_layout.addWidget(self.state, 1)
+        shelf_layout.addWidget(self.banner)
+        shelf_layout.addWidget(self.usb_indicator)
+        shelf_layout.addWidget(self.instrument_indicator)
         shelf_layout.addWidget(self.button("运行日志", self.stage45_page.logs_dialog.show))
+        shelf_layout.addWidget(self.stop)
         body.addWidget(shelf)
-        self.nav_toggle.setChecked(self.appearance.value("navigation", True, type=bool))
+        self.nav_toggle.setChecked(self.appearance.value("v040/navigation", False, type=bool))
         self.update_navigation(self.nav_toggle.isChecked())
         self.change_theme(self.appearance.value("theme", "blue"))
         if geometry := self.appearance.value("geometry"):
@@ -216,6 +222,7 @@ class MainWindow(QMainWindow):
 
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.serial.currentIndexChanged.connect(lambda: self.set_busy(self.worker is not None))
+        self.serial.currentIndexChanged.connect(lambda: self.update_usb_indicator())
         self.change_mode()
         self.reload_history()
         self.set_busy(False)
@@ -376,8 +383,7 @@ class MainWindow(QMainWindow):
             button.setChecked(self.tabs.currentWidget() is page)
         if self.tabs.currentWidget() is self.history_page:
             self.reload_history()
-        else:
-            self.set_busy(False)
+        self.set_busy(False)
 
     def change_theme(self, key):
         key = key if key in THEMES else "blue"
@@ -387,8 +393,9 @@ class MainWindow(QMainWindow):
             self.render_history_preview(*selection, keep_position=True)
 
     def update_navigation(self, expanded):
-        self.appearance.setValue("navigation", expanded)
+        self.appearance.setValue("v040/navigation", expanded)
         mode = Qt.ToolButtonStyle.ToolButtonTextBesideIcon if expanded else Qt.ToolButtonStyle.ToolButtonIconOnly
+        self.theme_button.setToolButtonStyle(mode)
         for page, button in self.nav_buttons:
             button.setToolButtonStyle(mode)
             button.setChecked(self.tabs.currentWidget() is page)
@@ -399,7 +406,8 @@ class MainWindow(QMainWindow):
         self.state.setToolTip(f"{state}: {reason}" if reason else state)
 
     def show_mode(self, mock):
-        self.banner.setText("MOCK · 合成数据" if mock else "现场 · USB ADB")
+        self.banner.setText("MOCK · 合成数据" if mock else "")
+        self.banner.setVisible(mock)
         self.banner.setProperty("simulated", mock)
         self.banner.style().unpolish(self.banner)
         self.banner.style().polish(self.banner)
@@ -411,8 +419,13 @@ class MainWindow(QMainWindow):
         self.show_mode(mock)
         self.set_busy(self.worker is not None)
 
+    def show_devices(self):
+        self.stage45_page.environment_dialog.hide()
+        self.tabs.setCurrentWidget(self.device_page)
+
     def refresh_usb(self):
         self.usb_status.setText("正在搜索 USB 设备…")
+        self.usb_indicator.setText("USB：搜索中")
         self.adb_monitor.stop.refresh.set()
 
     def choose_usb(self):
@@ -424,13 +437,19 @@ class MainWindow(QMainWindow):
     def update_usb(self, snapshot):
         self.device_summary.setText(snapshot.description)
         self.usb_status.setToolTip(f"ADB: {shutil.which(self.adb) or self.adb}\n{snapshot.diagnostic}")
+        self.usb_indicator.setToolTip(snapshot.description + "\n" + self.usb_status.toolTip())
         if hasattr(self, 'debug_page') and self.debug_page.worker is not None:
             self.usb_status.setText(snapshot.description)
+            self.update_usb_indicator(snapshot)
             return
         if self.stage45_page.worker is not None:
             usb = self.stage45_page.worker.usb
             if usb is not None and usb.lost.is_set():
                 self.usb_status.setText(usb.reason)
+                self.usb_indicator.setText("USB：连接异常")
+                self.usb_indicator.setToolTip(usb.reason)
+            elif usb is not None:
+                self.update_usb_indicator(snapshot)
             return
 
         selected = self.serial.currentData()
@@ -454,15 +473,31 @@ class MainWindow(QMainWindow):
         self.usb_status.show()
         if self.requested_serial:
             self.usb_status.setText(f"未确认指定 USB 设备 {self.requested_serial}；{snapshot.description}")
+        self.update_usb_indicator(snapshot)
         self.set_busy(False)
+
+    def update_usb_indicator(self, snapshot=None):
+        device = self.serial.currentData()
+        if snapshot is not None and snapshot.error:
+            self.usb_indicator.setText("USB：扫描异常")
+        elif snapshot is not None and device is not None and not any(
+                (d.serial, d.transport_id) == (device.serial, device.transport_id) for d in snapshot.selectable):
+            self.usb_indicator.setText("USB：连接异常")
+        elif device is not None:
+            self.usb_indicator.setText("USB：" + (device.model or "已连接"))
+        elif self.serial.count() > 0:
+            self.usb_indicator.setText("USB：请选择手机")
+        else:
+            self.usb_indicator.setText("USB：未连接")
+        self.usb_indicator.setToolTip(self.usb_status.text() + "\n" + self.usb_status.toolTip()
+                                      + ("\n当前：" + device.label if device else ""))
 
     def set_busy(self, busy):
         debugging = hasattr(self, "debug_page") and self.debug_page.worker is not None
         gss_busy = hasattr(self, "gss_page") and self.gss_page.worker is not None
         stage45_busy = hasattr(self, "stage45_page") and self.stage45_page.worker is not None
         busy = busy or debugging or gss_busy or stage45_busy
-        self.serial.setEnabled(not busy and (not self.mock_mode or self.tabs.currentWidget() is self.debug_page)
-                               and self.serial.count() > 0)
+        self.serial.setEnabled(not busy and self.serial.count() > 0)
         self.debug_page.refresh(gss_busy or stage45_busy)
         self.gss_page.refresh(debugging or stage45_busy)
         self.stage45_page.refresh(debugging or gss_busy)
