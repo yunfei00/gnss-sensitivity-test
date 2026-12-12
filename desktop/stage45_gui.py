@@ -614,8 +614,16 @@ class Stage45Page(QWidget):
             self.settings.setValue(key + "/follow", self.settings.value(
                 "v040/workbench_columns/follow",
                 self.settings.value("v030/workbench_columns/follow", True, type=bool), type=bool))
+        # Existing v0.4 layouts saved the screenshot column as hidden.
+        # Restore that column once without resetting other column preferences.
+        if not self.settings.value(key + "/screenshot_visible_migrated", False, type=bool):
+            if saved := self.settings.value(key):
+                if header.restoreState(saved):
+                    self.attempts.setColumnHidden(11, False)
+                    self.settings.setValue(key, header.saveState())
+            self.settings.setValue(key + "/screenshot_visible_migrated", True)
         self.result_controls = ResultControls(self.attempts, result_actions, self.settings,
-                                              key, 6, (7, 11, 12))
+                                              key, 6, (7, 12))
         header.setStretchLastSection(False)
         header.setFirstSectionMovable(False)
         if header.visualIndex(0) != 0:
