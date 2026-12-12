@@ -349,6 +349,11 @@ class Stage45Page(QWidget):
         self.gss_status = label(f"桌面 v{__version__} · GSS7000 未验证", "muted", True)
         self.phone_status = label("手机：USB 待检测", "muted", True)
         self.phone_status.setToolTip("USB 设备发现与手机采集服务 HELLO 检查是两个独立状态；APP 端口 18765 由程序自动转发。")
+        connection_row = QHBoxLayout()
+        connection_row.addWidget(label("测试模式"))
+        connection_row.addWidget(window.mode, 1)
+        connection_row.addWidget(self.button("设备管理", window.show_devices))
+        content.addLayout(connection_row)
         self.add_fields(content, {"host": CONNECTION["host"]}, compact=True)
         self.fields["scenario"] = QLineEdit(panel)
         self.fields["scenario"].setReadOnly(True)
@@ -399,6 +404,7 @@ class Stage45Page(QWidget):
         self.environment_dialog = self.settings_window("测试环境设置", panel, 650, 400, scrollable=True)
         self.environment_toggle = self.button("环境设置", self.show_environment)
         env_card, env_body = card()
+        self.environment_card = env_card
         env_body.setContentsMargins(7, 4, 7, 4)
         env_body.setSpacing(2)
         env_row = QHBoxLayout()
@@ -437,7 +443,7 @@ class Stage45Page(QWidget):
         self.test_tabs.setExpanding(False)
         mode_row.addWidget(self.test_tabs)
         self.power_label = self.compact_label("功率未确认")
-        mode_row.addWidget(self.power_label, 1)
+        mode_row.addStretch(1)
         self.advanced_toggle = self.button("高级参数", self.show_advanced)
         mode_row.addWidget(self.advanced_toggle)
         actions_layout.addLayout(mode_row)
@@ -467,13 +473,10 @@ class Stage45Page(QWidget):
         fields_row.setSpacing(12)
         self.inline_fields(fields_row, QUICK, ("起始功率 (dBm)",))
         self.fields["target"].setToolTip("自动搜索不另设上下限，使用高级参数中的已校准功率范围。")
+        self.field_group(fields_row, "步长", self.step)
+        self.field_group(fields_row, "次数", self.count)
         fields_row.addStretch(1)
         q.addLayout(fields_row)
-        sampling = QHBoxLayout()
-        self.field_group(sampling, "步长", self.step)
-        self.field_group(sampling, "次数", self.count)
-        sampling.addStretch(1)
-        q.addLayout(sampling)
         options = QHBoxLayout()
         options.addWidget(self.quick_sweep)
         options.addWidget(self.quick_single)
@@ -491,11 +494,11 @@ class Stage45Page(QWidget):
             if title == "开始快速测试":
                 button.setProperty("role", "primary")
             index = len(self.quick_actions) - 1
-            buttons.addWidget(button, index // 3, index % 3)
+            buttons.addWidget(button, index // 4, index % 4)
         self.quick_stop = self.button("停止快速测试", self.stop_quick)
         self.quick_stop.setProperty("role", "stop")
         self.quick_stop.setEnabled(False)
-        buttons.addWidget(self.quick_stop, 2, 0, 1, 3)
+        buttons.addWidget(self.quick_stop, 1, 2, 1, 2)
         q.addLayout(buttons)
         self.quick_candidate = None
         self.quick_candidate_label = self.compact_label("快速候选通过档 —")
@@ -512,16 +515,13 @@ class Stage45Page(QWidget):
         formal_row = QHBoxLayout()
         self.mode = self.combo("mode", ["固定功率", "自动临界点搜索"])
         formal_row.addWidget(self.mode)
+        self.inline_fields(formal_row, START, ("起始功率 (dBm)",))
         formal_row.addStretch(1)
         self.formal = self.button("开始正式测试", self.start_formal)
         self.formal.setProperty("role", "primary")
         self.stop_button = self.button("停止当前操作", self.stop)
         self.stop_button.setProperty("role", "stop")
         f.addLayout(formal_row)
-        formal_power = QHBoxLayout()
-        self.inline_fields(formal_power, START, ("起始功率 (dBm)",))
-        formal_power.addStretch(1)
-        f.addLayout(formal_power)
         f.addWidget(label(f"最多 {SAMPLES} 次 / {PASS_COUNT} PASS 或 {SAMPLES - PASS_COUNT + 1} FAIL 即结束", "muted", True))
         self.search_settings = QWidget()
         search = QHBoxLayout(self.search_settings)
@@ -553,11 +553,19 @@ class Stage45Page(QWidget):
         self.advanced.setToolTip("参考坐标用于水平误差计算；冷启动准备自动执行并记录，底层 HAL 清理效果待实机验证。")
         self.advanced_dialog = self.settings_window("高级参数", self.advanced, 740, 440, scrollable=True)
 
-        result, r = card("实时试验结果")
+        result, r = card()
         r.setContentsMargins(8, 5, 8, 5)
         r.setSpacing(3)
+        result_title = QHBoxLayout()
+        result_title.addWidget(label("实时试验结果", "heading"))
+        result_title.addStretch(1)
+        self.result_focus = self.button("最大化结果", self.toggle_result_focus)
+        self.result_focus.setCheckable(True)
+        result_title.addWidget(self.result_focus)
+        r.addLayout(result_title)
         self.status = self.compact_label("待开始")
         self.quick_status = self.formal_status = self.status
+        r.addWidget(self.status)
         self.counts = label("", "muted", True)
         self.elapsed = label("总用时 0 s", "muted")
         self.trial_elapsed = label("本次用时 —", "heading")
@@ -610,20 +618,42 @@ class Stage45Page(QWidget):
         result_actions.addWidget(details)
         result_actions.addStretch(1)
         r.addWidget(self.attempts, 1)
+        # One full-width parameter area above a full-width result table.
+        # Do not restore the v0.3 horizontal splitter orientation.
+        self.parameters_expanded = True
+        self.results_focused = False
+        self.pre_run_expanded = True
+        self.saved_config_height = self.settings.value("v040/config_height", 205, type=int)
+        control_strip, strip_body = card()
+        strip_body.setContentsMargins(7, 2, 7, 2)
+        strip_row = QHBoxLayout()
+        self.run_kind = label("快速测试", "heading")
+        self.run_kind.hide()
+        strip_row.addWidget(self.run_kind)
+        strip_row.addWidget(self.power_label, 1)
+        self.parameters_toggle = self.button("收起参数", self.toggle_parameters)
+        strip_row.addWidget(self.parameters_toggle)
+        self.run_stop = self.button("停止当前操作", self.stop)
+        self.run_stop.setProperty("role", "stop")
+        self.run_stop.hide()
+        strip_row.addWidget(self.run_stop)
+        strip_body.addLayout(strip_row)
+        body.addWidget(control_strip)
+        self.test_tabs.currentChanged.connect(self.update_run_kind)
         self.workspace_splitter = QSplitter(Qt.Orientation.Vertical)
         self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setHandleWidth(6)
         self.config_view = scroll(actions)
         self.config_view.setMinimumHeight(100)
         self.workspace_splitter.addWidget(self.config_view)
         self.workspace_splitter.addWidget(result)
+        self.workspace_splitter.setStretchFactor(0, 0)
         self.workspace_splitter.setStretchFactor(1, 1)
-        if saved := self.settings.value("v030/workbench_split"):
-            self.workspace_splitter.restoreState(saved)
-        self.workspace_splitter.splitterMoved.connect(lambda *_: self.settings.setValue(
-            "v030/workbench_split", self.workspace_splitter.saveState()))
+        self.workspace_splitter.splitterMoved.connect(self.remember_config_height)
         body.addWidget(self.workspace_splitter, 1)
 
         reports, rep = card()
+        self.report_bar = reports
         rep.setContentsMargins(6, 3, 6, 3)
         rep.setSpacing(3)
         files = QHBoxLayout()
@@ -632,7 +662,7 @@ class Stage45Page(QWidget):
         files.addWidget(self.open_report)
         files.addWidget(self.open_folder)
         files.addWidget(self.button("C/N₀ 趋势 / 历史结果", self.open_cn0_history))
-        files.insertWidget(0, self.status, 1)
+        files.insertStretch(0, 1)
         rep.addLayout(files)
         logs = QWidget()
         log_layout = QVBoxLayout(logs)
@@ -698,17 +728,54 @@ class Stage45Page(QWidget):
         if not self.result_widths_initialized:
             self.result_widths_initialized = True
             QTimer.singleShot(0, self.ensure_result_widths)
+            QTimer.singleShot(0, self.restore_config_height)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if not hasattr(self, "workspace_splitter"):
-            return
-        orientation = Qt.Orientation.Horizontal if self.width() >= 820 else Qt.Orientation.Vertical
-        self.body_widget.setMinimumHeight(290 if orientation == Qt.Orientation.Horizontal else 410)
-        if self.workspace_splitter.orientation() != orientation:
-            self.workspace_splitter.setOrientation(orientation)
-            left = min(390, self.width() * 42 // 100)
-            self.workspace_splitter.setSizes([left, self.width() - left] if orientation == Qt.Orientation.Horizontal else [140, 210])
+    def remember_config_height(self, *_):
+        if self.parameters_expanded and not self.results_focused:
+            sizes = self.workspace_splitter.sizes()
+            if sizes and sizes[0] > 0:
+                self.saved_config_height = sizes[0]
+                self.settings.setValue("v040/config_height", sizes[0])
+
+    def restore_config_height(self):
+        if self.parameters_expanded and not self.results_focused:
+            available = self.workspace_splitter.height()
+            height = min(max(100, self.saved_config_height), max(100, available - 175))
+            self.workspace_splitter.setSizes([height, max(175, available - height)])
+
+    def update_run_kind(self, *_):
+        running = self.worker is not None and self.worker.plan is not None
+        title = MODES.get(self.worker.action) if running else self.test_tabs.tabText(self.test_tabs.currentIndex())
+        self.run_kind.setText(title or "测试")
+        self.run_kind.setVisible(not self.parameters_expanded or self.results_focused)
+
+    def apply_workspace_layout(self):
+        expanded = self.parameters_expanded and not self.results_focused
+        self.config_view.setVisible(expanded)
+        self.parameters_toggle.setText("收起参数" if expanded else "展开参数")
+        self.parameters_toggle.setEnabled(not self.results_focused)
+        self.environment_card.setVisible(not self.results_focused)
+        self.report_bar.setVisible(not self.results_focused)
+        self.result_focus.setText("还原工作台" if self.results_focused else "最大化结果")
+        self.result_focus.setChecked(self.results_focused)
+        self.update_run_kind()
+        if expanded:
+            QTimer.singleShot(0, self.restore_config_height)
+
+    def set_parameters_expanded(self, expanded):
+        if not expanded:
+            self.remember_config_height()
+        self.parameters_expanded = expanded
+        self.apply_workspace_layout()
+
+    def toggle_parameters(self):
+        self.set_parameters_expanded(not self.parameters_expanded)
+
+    def toggle_result_focus(self):
+        if not self.results_focused:
+            self.remember_config_height()
+        self.results_focused = not self.results_focused
+        self.apply_workspace_layout()
 
     def ensure_result_widths(self):
         # The final Windows/DPI font may only be resolved after showing the widget.
@@ -923,6 +990,10 @@ class Stage45Page(QWidget):
             for name, value in values.items():
                 self.environment_tiles[name].setText(value)
                 self.environment_tiles[name].setToolTip(value)
+        if hasattr(self.window, "instrument_indicator"):
+            gss_verified = bool(self.gss_snapshot and self.fields["scenario"].text())
+            self.window.instrument_indicator.setText("仪表：已读取" if gss_verified else "仪表：待核验")
+            self.window.instrument_indicator.setToolTip(self.gss_status.text())
         summary = detail.split(" · ", 1)[0]
         summary = summary.replace("环境检查：", "").replace("环境检查 ", "")
         if summary.startswith("待检查"):
@@ -1112,6 +1183,8 @@ class Stage45Page(QWidget):
         self.advanced_dialog.hide()
         if plan:
             self.test_tabs.setCurrentIndex(0 if action == "quick" else 1)
+            self.pre_run_expanded = self.parameters_expanded
+            self.set_parameters_expanded(False)
             w.show_state("PRECHECK", MODES[action])
         if plan:
             self.started = monotonic()
@@ -1436,6 +1509,8 @@ class Stage45Page(QWidget):
             self.worker.cancel.set()
             self.quick_stop.setEnabled(False)
             self.stop_button.setEnabled(False)
+            self.run_stop.setEnabled(False)
+            self.window.stop.setEnabled(False)
             self.set_action_status("正在安全停止")
             if self.worker.plan:
                 self.window.show_state("STOPPING")
@@ -1444,6 +1519,7 @@ class Stage45Page(QWidget):
         worker, self.worker = self.worker, None
         worker.deleteLater()
         if worker.plan:
+            self.set_parameters_expanded(self.pre_run_expanded)
             self.refresh_clock()
             if self.trial_started is not None:
                 self.trial_elapsed.setText("本次用时 —（未完成）")
@@ -1485,6 +1561,8 @@ class Stage45Page(QWidget):
                        self.check_button, self.rf_stop, self.auto_time_sync, self.time_sync_button, self.formal,
                        self.environment_toggle, self.advanced_toggle, self.test_tabs, *self.quick_actions):
             widget.setEnabled(ready)
+        self.run_stop.setVisible(self.worker is not None)
+        self.run_stop.setEnabled(bool(self.worker and not self.worker.cancel.is_set()))
         self.stop_button.setEnabled(bool(self.worker and not self.worker.cancel.is_set()))
         self.quick_stop.setEnabled(bool(self.worker and self.worker.action == "quick" and not self.worker.cancel.is_set()))
         self.open_report.setEnabled(self.report is not None)
